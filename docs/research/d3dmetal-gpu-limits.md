@@ -127,6 +127,26 @@ for a recording recipe. Through `bx-cli run` the guest status is returned unchan
 Still to do for the issue's validation requirement: an independent run on CrossOver 26.3
 (D3DMetal 3.0) by another contributor.
 
+## Capability checks for translated console shaders (#671)
+
+A translator of console code needs four things from D3DMetal. Each has a synthetic check with
+one of three results: *runs correctly*, *workaround* (the translator can get the console's
+answer another way) or *blocked*. The checks talk to the host `d3d12.dll` directly, so they
+measure D3DMetal, not BetterXen. Expected values are computed on the CPU.
+
+Machine: Apple M5 (32 GB), macOS 27.2.1, CrossOver 26.3, D3DMetal; each check run twice in a
+row with the same result.
+
+| Need | Check | Result | What was measured |
+| --- | --- | --- | --- |
+| Descriptors fetched by index (SM 6.6 dynamic resources) | `test_d3dmetal_translator_caps` `heap_index` | **runs correctly** | Resource binding tier 3. A UAV, a raw SRV, a typed SRV, a texture and a sampler, all taken from the descriptor heaps by index (`ResourceDescriptorHeap`, `SamplerDescriptorHeap`, root signature flags `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and `SAMPLER_HEAP_DIRECTLY_INDEXED`): all 65 values correct. |
+| 64-lane waves | `test_d3dmetal_translator_caps` `wave64`, with `test_d3dmetal_gpu_limits` `wave` | **workaround** | The host runs 32-lane waves (`WaveLaneCountMin = Max = 32`), and a `[WaveSize(64)]` kernel is created but not run (above). A 64-thread group standing for one 64-lane wave gives the 64-lane ballot, exclusive prefix sum, read-lane and sum on all 64 lanes, both through groupshared memory and through the host's own wave operations merged across its two waves. |
+| 64-bit atomics on typed resources | `test_d3dmetal_gpu_limits` `atomic64`, `lock64` | **workaround** | D3DMetal reports `AtomicInt64OnTypedResourceSupported = 1` and `AtomicInt64OnDescriptorHeapResourceSupported = 1`, but kernels using 64-bit atomics, on typed and on raw resources, are created and not run: even their plain stores are missing. The per-texel lock over 32-bit words with a retry cap of 1024 is exact (0 of 512 updates dropped); with a cap of 64 it drops updates. A translator must not trust the reported support. |
+| Amplification and mesh shaders | `test_d3dmetal_translator_caps` `mesh` | **runs correctly** | `D3D12_MESH_SHADER_TIER_1` (enum value 10). An amplification shader passes a payload to two mesh groups through `DispatchMesh`; each draws half of a 4x4 target with a pixel shader: all 16 pixels correct. |
+
+No need is *blocked*, so no ADR is required by #671. The shaders are regenerated with
+`tests/conformance/test_d3dmetal_translator_caps/shaders/compile.sh` (same DXC release as below).
+
 ## Unverified reports (not evidence)
 
 Reported on #453 from local VIctory-macOS-based builds running a commercial title on one
