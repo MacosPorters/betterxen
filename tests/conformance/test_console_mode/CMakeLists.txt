@@ -1,0 +1,2 @@
+add_executable(test_console_mode main.cpp)
+target_link_libraries(test_console_mode PRIVATE xgameruntime advapi32 kernel32)

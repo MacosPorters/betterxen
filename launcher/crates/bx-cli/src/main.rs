@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use bx_probe::{ShimTrack, classify_dll, probe_pe32_plus};
@@ -1575,30 +1575,86 @@ fn cmd_run(args: &[String]) -> ExitCode {
         None => diag("warning: Xbox drive G: not mapped: the executable has no parent directory"),
     }
 
-    let mut cmd = if let Some(ref bname) = bottle {
-        let mut c = Command::new(&wine_wrapper);
-        c.args(["--bottle", bname])
-            .args(bottle_options(backend.as_deref()))
-            .arg(&abs_exe);
-        c
-    } else {
-        let _ = fs::create_dir_all(&resolved_prefix);
-        let mut c = Command::new(&wineloader);
-        c.arg(&abs_exe);
-        c
+    let guest_command = || {
+        let mut command = if let Some(ref bname) = bottle {
+            let mut command = Command::new(&wine_wrapper);
+            command
+                .args(["--bottle", bname])
+                .args(bottle_options(backend.as_deref()));
+            command
+        } else {
+            Command::new(&wineloader)
+        };
+        apply_host_env(&mut command, inherit_env);
+        if bottle.is_none() {
+            apply_prefix_env(&mut command, cx_root, &resolved_prefix, &wineloader);
+        }
+        command.env("WINEDEBUG", "-all");
+        command
     };
 
-    apply_host_env(&mut cmd, inherit_env);
-
-    if bottle.is_none() {
-        apply_prefix_env(&mut cmd, cx_root, &resolved_prefix, &wineloader);
+    if staged_names.iter().any(|name| name == "bx_runtime_veh.dll") {
+        // This title reads the console profile before it calls any shim entry point.
+        // Publish the same profile as XSystemGetDeviceType while the prefix is locked.
+        let mode = if profile == "anaconda" {
+            "0x64"
+        } else {
+            "0x60"
+        };
+        let mut registry = guest_command();
+        registry
+            .args([
+                "reg.exe",
+                "add",
+                r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM",
+                "/v",
+                "ConsoleMode",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                mode,
+                "/f",
+            ])
+            .stdout(Stdio::null());
+        let active = active_time(started.elapsed(), supervise::suspended_time());
+        let remaining = match guest_time_left(timeout, active) {
+            Ok(remaining) => remaining,
+            Err(e) => {
+                diag(format_args!("timed out before setting ConsoleMode: {e}"));
+                return ExitCode::from(124);
+            }
+        };
+        match supervise::supervise(registry, remaining, supervise::received_signal) {
+            Ok(Outcome::Exited(status)) if status.success() => {
+                diag(format_args!("bx-cli: ConsoleMode={mode} profile={profile}"));
+            }
+            Ok(Outcome::Exited(status)) => {
+                diag(format_args!("warning: could not set ConsoleMode: {status}"));
+            }
+            Ok(outcome @ Outcome::Stopped(stop)) => {
+                let failed = stop_environment(
+                    stop,
+                    cx_root,
+                    &environment_dir,
+                    bottle.as_deref(),
+                    inherit_env,
+                );
+                let code = outcome.exit_code();
+                return ExitCode::from(if failed { code.max(1) } else { code });
+            }
+            Err(e) => diag(format_args!("warning: could not set ConsoleMode: {e}")),
+        }
     }
 
+    if bottle.is_none() {
+        let _ = fs::create_dir_all(&resolved_prefix);
+    }
+    let mut cmd = guest_command();
+    cmd.arg(&abs_exe);
     cmd.env("ROSETTA_ADVERTISE_AVX", "1")
         .env("WINEDLLOVERRIDES", SHIM_DLL_OVERRIDES)
         .env("WINEPATH", &wine_shims_path)
-        .env("BX_PROFILE", &profile)
-        .env("WINEDEBUG", "-all");
+        .env("BX_PROFILE", &profile);
 
     let abs_log = log_file.map(|lf| {
         if lf.is_absolute() {
