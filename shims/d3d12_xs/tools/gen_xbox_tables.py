@@ -55,6 +55,7 @@ CUSTOM = {
                "CreatePlacedResourceX": "bx_xbox_device_create_placed_resource_x",
                "CreatePlacedResourceX1": "bx_xbox_device_create_placed_resource_x1",
                "GetFrameStatisticsX": "bx_xbox_device_get_frame_statistics_x",
+               "CreateCommittedResourceX": "bx_xbox_device_create_committed_resource_x",
                "CreateDescriptorHeap": "bx_xbox_device_create_descriptor_heap",
                "GetDescriptorHandleIncrementSize": "bx_xbox_device_get_descriptor_handle_increment_size",
                "CreateConstantBufferView": "bx_xbox_device_create_constant_buffer_view",

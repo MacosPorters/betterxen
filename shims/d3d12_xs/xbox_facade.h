@@ -323,6 +323,14 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_register_page_pool_x(void* self, D3D12_
 HRESULT STDMETHODCALLTYPE bx_xbox_device_unregister_page_pool_x(void* self, HANDLE handle);
 
 /* Committed resources with title-visible memory (committed.cpp). */
+// CreateCommittedResourceX takes D3D12XBOX_RESOURCE_DESC: the PC D3D12_RESOURCE_DESC followed by
+// DccOptions (authorized GDK header). DccOptions selects console colour compression, which the
+// host does not have; it is logged and otherwise ignored.
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource_x(void* self, const D3D12_HEAP_PROPERTIES* heap,
+                                                                     D3D12_HEAP_FLAGS flags, const void* xbox_desc,
+                                                                     D3D12_RESOURCE_STATES state,
+                                                                     const D3D12_CLEAR_VALUE* clear, REFIID riid,
+                                                                     void** ppv);
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource(void* self, const D3D12_HEAP_PROPERTIES* heap,
                                                                    D3D12_HEAP_FLAGS flags, const D3D12_RESOURCE_DESC* desc,
                                                                    D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,

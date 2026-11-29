@@ -187,8 +187,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_69(void*) { BX_VTABLE_STUB_LOG("XboxDe
 /* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_Device_72(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 72u, "SetGpuMemoryPriorityX"); return E_NOTIMPL; }
 /* Xbox-only method */
-static HRESULT STDMETHODCALLTYPE x_Device_76(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 76u, "CreateCommittedResourceX"); return E_NOTIMPL; }
-/* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_Device_77(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 77u, "CreateComponentPlacedResourceX1"); return E_NOTIMPL; }
 /* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_Device_82(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 82u, "CreateCounterSetX"); return E_NOTIMPL; }
@@ -478,7 +476,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_device_create_command_list_x),
     reinterpret_cast<const void*>(&bx_xbox_device_register_page_pool_x),
     reinterpret_cast<const void*>(&bx_xbox_device_unregister_page_pool_x),
-    reinterpret_cast<const void*>(&x_Device_76),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_committed_resource_x),
     reinterpret_cast<const void*>(&x_Device_77),
     reinterpret_cast<const void*>(&bx_xbox_device_set_frame_interval_x),
     reinterpret_cast<const void*>(&bx_xbox_device_schedule_frame_event_x),
@@ -559,7 +557,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (54 forwarded, 45 shared, 40 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (54 forwarded, 46 shared, 39 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {
