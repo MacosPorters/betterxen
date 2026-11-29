@@ -15,12 +15,14 @@ VOID WINAPI XMemFreeDefault(PVOID, uint64_t);
 PVOID WINAPI XMemVirtualAlloc(PVOID, SIZE_T, DWORD, uint64_t, DWORD);
 SIZE_T WINAPI XMemVirtualQuery(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T);
 BOOL WINAPI XMemTransferMemory(PVOID, LPCVOID, SIZE_T, uint64_t);
-BOOL WINAPI XMemGetWorkingSetStatistics(PVOID, SIZE_T);
+BOOL WINAPI XMemGetWorkingSetStatistics(DWORD, PVOID);
 BOOL WINAPI XMemIsToolsMemAvailable();
 }
 
 /* XMEM_CPU from the authorized GDK documentation of XMemVirtualAlloc. */
 constexpr uint64_t kXMemCpu = 0x1;
+/* XMEM_WORKING_SET_TITLE from the authorized GDK header (test_xmem_working_set covers the rest). */
+constexpr DWORD kXMemWorkingSetTitle = 0x20000001;
 
 #define CHECK(condition)                                                        \
     do {                                                                        \
@@ -38,7 +40,8 @@ int main() {
     const auto* config = bx_get_runtime_config();
 
     bx_xmem_stats_t stats{};
-    CHECK(config && XMemGetWorkingSetStatistics(&stats, sizeof(stats)));
+    CHECK(config);
+    bx_xmem_get_internal_stats(&stats);
     char profile[16]{};
     GetEnvironmentVariableA("BX_PROFILE", profile, sizeof(profile));
     const uint64_t expected_limit = std::strcmp(profile, "anaconda") == 0
@@ -48,14 +51,22 @@ int main() {
     CHECK(stats.title_limit_bytes == config->title_memory_limit_bytes);
     CHECK(stats.committed_virtual_bytes == 0 && stats.allocated_physical_bytes == 0);
     CHECK(!XMemIsToolsMemAvailable());
-    CHECK(!XMemGetWorkingSetStatistics(&stats, sizeof(stats) - 1));
+    SetLastError(0);
+    CHECK(!XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, nullptr));
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
 
-    unsigned char large_stats[sizeof(bx_xmem_stats_t) + 16];
-    std::memset(large_stats, 0xCC, sizeof(large_stats));
-    CHECK(XMemGetWorkingSetStatistics(large_stats, sizeof(large_stats)));
-    for (size_t i = sizeof(bx_xmem_stats_t); i < sizeof(large_stats); ++i) {
-        CHECK(large_stats[i] == 0);
+    // XMEM_WORKING_SET_STATISTICS is 120 bytes on x64; GameLimit is its first SIZE_T and GameUsed
+    // its second. Nothing past the structure is written.
+    alignas(8) unsigned char working_set[120 + 16];
+    std::memset(working_set, 0xCC, sizeof(working_set));
+    CHECK(XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, working_set));
+    uint64_t game_limit = 0;
+    uint64_t game_used = 0;
+    std::memcpy(&game_limit, working_set, sizeof(game_limit));
+    std::memcpy(&game_used, working_set + 8, sizeof(game_used));
+    CHECK(game_limit == stats.title_limit_bytes && game_used == 0);
+    for (size_t i = 120; i < sizeof(working_set); ++i) {
+        CHECK(working_set[i] == 0xCC);
     }
 
     auto* ordinary = XMemAlloc(73, 0);

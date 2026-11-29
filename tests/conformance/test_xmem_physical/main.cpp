@@ -8,8 +8,10 @@
  */
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "bx_xmem_internal.h"
 
@@ -21,7 +23,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(uint64_t, PULONG_PTR, PULONG_PTR);
 BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR, PULONG_PTR);
 PVOID WINAPI XMemMapPhysicalPages(PVOID, ULONG_PTR, PULONG_PTR);
 BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID*, ULONG_PTR, PULONG_PTR);
-BOOL WINAPI XMemGetWorkingSetStatistics(PVOID, SIZE_T);
+BOOL WINAPI XMemGetWorkingSetStatistics(DWORD, PVOID);
 }
 
 namespace {
@@ -37,6 +39,11 @@ constexpr uint64_t kXMemGraphics32BitAddress = 0x7;
 constexpr DWORD kMemReservePlaceholder = 0x40000;
 constexpr DWORD kMemReplacePlaceholder = 0x4000;
 constexpr DWORD kPageGraphicsReadWrite = 0x2000;
+// XMEM_WORKING_SET_TITLE; in the 120-byte XMEM_WORKING_SET_STATISTICS (x64),
+// GameAllocatedPhysicalPageCount is the UINT32 at byte 0x24.
+constexpr DWORD kXMemWorkingSetTitle = 0x20000001;
+constexpr size_t kWorkingSetSize = 120;
+constexpr size_t kGameAllocatedPhysicalPageCount = 0x24;
 
 #define CHECK(condition)                                                        \
     do {                                                                        \
@@ -54,7 +61,7 @@ DWORD state_of(const void* address) {
 
 bool check_physical_pages() {
     bx_xmem_stats_t stats{};
-    CHECK(XMemGetWorkingSetStatistics(&stats, sizeof(stats)));
+    bx_xmem_get_internal_stats(&stats);
     CHECK(stats.allocated_physical_bytes == 0);
 
     // Flags outside 2 MB clusters and the bandwidth values are refused before anything changes.
@@ -76,9 +83,11 @@ bool check_physical_pages() {
     CHECK((pages[0] >> 4) != (pages[1] >> 4) && (pages[1] >> 4) != (pages[2] >> 4) && (pages[2] >> 4) != (pages[3] >> 4));
     bx_xmem_get_internal_stats(&stats);
     CHECK(stats.allocated_physical_bytes == 4 * kPage);
-    bx_xmem_stats_t ws_stats{};
-    CHECK(XMemGetWorkingSetStatistics(&ws_stats, sizeof(ws_stats)));
-    CHECK(ws_stats.allocated_physical_bytes == 4 * kPage);
+    alignas(8) unsigned char working_set[kWorkingSetSize]{};
+    CHECK(XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, working_set));
+    uint32_t working_set_pages = 0;
+    std::memcpy(&working_set_pages, working_set + kGameAllocatedPhysicalPageCount, sizeof(working_set_pages));
+    CHECK(working_set_pages == 4);
 
     ULONG_PTR cap_pages = static_cast<ULONG_PTR>(stats.title_limit_bytes / kPage);
     CHECK(!XMemAllocatePhysicalPages(0, &cap_pages, pages));
@@ -101,8 +110,11 @@ bool check_physical_pages() {
     ULONG_PTR reversed[] = {pages[3], pages[2], pages[1], pages[0]};
     CHECK(XMemMapPhysicalPages(base + 4 * kPage, 4, reversed) == base + 4 * kPage);
     CHECK(base[4 * kPage + 9] == 0x43 && base[7 * kPage + 9] == 0x40);
-    base[5 * kPage + 1] = 0x7e;
-    CHECK(base[2 * kPage + 1] == 0x7e);
+    // Slots 2 and 5 now alias one physical page, which the compiler cannot know: write and read
+    // through volatile, or the read may be scheduled before the write.
+    volatile BYTE* const view = base;
+    view[5 * kPage + 1] = 0x7e;
+    CHECK(view[2 * kPage + 1] == 0x7e);
 
     bx_xmem_region_info_t info{};
     CHECK(bx_xmem_query_region(reinterpret_cast<uintptr_t>(base + 4 * kPage + 3), &info));

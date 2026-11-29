@@ -85,6 +85,53 @@ void update_peak() {
     peak_bytes = std::max(peak_bytes, heap_bytes + virtual_bytes + physical_bytes + external_bytes);
 }
 
+// The accounting as the internal ABI reports it. The caller holds usage_lock.
+bx_xmem_stats_t stats_locked() {
+    return {title_limit(), heap_bytes + virtual_bytes + external_bytes, physical_bytes, peak_bytes};
+}
+
+// XMEM_WORKING_SET_STATISTICS as the authorized GDK header lays it out for x64: SIZE_T fields
+// are 8 bytes and UINT32 fields 4, in declaration order with natural alignment.
+struct WorkingSetStatistics {
+    uint64_t game_limit;
+    uint64_t game_used;
+    uint64_t tools_limit;
+    uint64_t tools_used;
+    uint32_t stack_used;
+    uint32_t game_allocated_physical_page_count;
+    uint64_t gpu_optimal_bandwidth_limit;
+    uint64_t gpu_optimal_bandwidth_used;
+    uint64_t tools_gpu_optimal_bandwidth_limit;
+    uint64_t tools_gpu_optimal_bandwidth_used;
+    uint32_t kernel_pool_used;
+    uint32_t kernel_pool_limit;
+    uint32_t direct_storage_used;
+    uint32_t frame_preserve_buffer_size;
+    uint64_t game_used_peak;
+    uint32_t gpu_page_table_size;
+    uint32_t cpu_page_table_size;
+    uint64_t reserved[2];
+};
+static_assert(offsetof(WorkingSetStatistics, stack_used) == 0x20);
+static_assert(offsetof(WorkingSetStatistics, gpu_optimal_bandwidth_limit) == 0x28);
+static_assert(offsetof(WorkingSetStatistics, kernel_pool_used) == 0x48);
+static_assert(offsetof(WorkingSetStatistics, game_used_peak) == 0x58);
+static_assert(offsetof(WorkingSetStatistics, reserved) == 0x68);
+static_assert(sizeof(WorkingSetStatistics) == 0x78);
+
+// XMEM_WORKING_SET_TITLE, _TOOLS, _STACK, _KERNEL_POOL and _CPU_PTE are 0x20000001, 0x20000002,
+// 0x20000004, 0x20000008 and 0x20000010: a shared 0x20000000 bit and one bit per category.
+constexpr DWORD working_set_marker = 0x20000000;
+constexpr DWORD working_set_categories = 0x1F;
+
+bool valid_working_set_flags(DWORD flags) {
+    return (flags & working_set_marker) && (flags & working_set_categories)
+        && !(flags & ~(working_set_marker | working_set_categories));
+}
+
+// Physical pages are always 64 KiB (physical_pages.cpp).
+constexpr uint64_t physical_page_bytes = 64 * 1024;
+
 uintptr_t region_end(const MEMORY_BASIC_INFORMATION& region) {
     return reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
 }
@@ -365,19 +412,47 @@ BOOL WINAPI XMemTransferMemory(PVOID dst, LPCVOID src, SIZE_T bytes, uint64_t /*
     return TRUE;
 }
 
-BOOL WINAPI XMemGetWorkingSetStatistics(PVOID out_stats, SIZE_T stats_size) {
-    if (!out_stats || stats_size < sizeof(bx_xmem_stats_t)) {
+/*
+ * XMemGetWorkingSetStatistics(WorkingSetFlags, Statistics), as the authorized GDK header declares
+ * it. The whole structure is written, whichever categories the flags select, from xmem's own
+ * accounting:
+ *   - GameLimit: the title memory cap.
+ *   - GameUsed: everything the cap counts (XMem heap, virtual commits, physical pages and
+ *     external charges); GameUsedPeak is its highest value so far.
+ *   - GameAllocatedPhysicalPageCount: the 64 KiB physical pages allocated.
+ *   - Tools fields: 0, since tools memory is unavailable (XMemIsToolsMemAvailable).
+ *   - Every other field: 0. The host has no console kernel pool, GPU or CPU page tables,
+ *     frame-preserve buffer or separate GPU-optimal memory, and xmem does not count thread
+ *     stacks or DirectStorage buffers.
+ * A NULL Statistics, or flags outside the five XMEM_WORKING_SET_* values, is refused.
+ */
+BOOL WINAPI XMemGetWorkingSetStatistics(DWORD flags, PVOID statistics) {
+    if (!statistics || !valid_working_set_flags(flags)) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "refused flags=0x%lx statistics=%p",
+                      static_cast<unsigned long>(flags), statistics);
+        bx_log_emit(BX_LOG_WARN, "xmem", "working_set_statistics", detail);
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::lock_guard guard(usage_lock);
-    if (!refresh_virtual_commits()) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
+    bx_xmem_stats_t stats;
+    {
+        std::lock_guard guard(usage_lock);
+        if (!refresh_virtual_commits()) {
+            bx_log_emit(BX_LOG_ERROR, "xmem", "working_set_statistics",
+                        "refresh_virtual_commits failed; statistics not reported");
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        stats = stats_locked();
     }
-    const bx_xmem_stats_t stats{title_limit(), heap_bytes + virtual_bytes + external_bytes, physical_bytes, peak_bytes};
-    std::memset(out_stats, 0, stats_size);
-    std::memcpy(out_stats, &stats, sizeof(stats));
+    WorkingSetStatistics out{};
+    out.game_limit = stats.title_limit_bytes;
+    out.game_used = stats.committed_virtual_bytes + stats.allocated_physical_bytes;
+    out.game_used_peak = stats.peak_committed_bytes;
+    out.game_allocated_physical_page_count = static_cast<uint32_t>(std::min<uint64_t>(
+        stats.allocated_physical_bytes / physical_page_bytes, std::numeric_limits<uint32_t>::max()));
+    std::memcpy(statistics, &out, sizeof(out));
     return TRUE;
 }
 
@@ -387,12 +462,11 @@ BOOL WINAPI XMemIsToolsMemAvailable(void) {
 
 void bx_xmem_get_internal_stats(bx_xmem_stats_t* out_stats) {
     if (!out_stats) return;
-    if (!XMemGetWorkingSetStatistics(out_stats, sizeof(*out_stats))) {
-        // The internal ABI has no error return. Preserve the most recent
-        // accounting snapshot if refreshing it runs out of bookkeeping memory.
-        std::lock_guard guard(usage_lock);
-        *out_stats = {title_limit(), heap_bytes + virtual_bytes + external_bytes, physical_bytes, peak_bytes};
-    }
+    std::lock_guard guard(usage_lock);
+    // The internal ABI has no error return. If refreshing runs out of bookkeeping memory, the
+    // tracked commits are left as they were and the most recent snapshot is reported.
+    (void)refresh_virtual_commits();
+    *out_stats = stats_locked();
 }
 
 int bx_xmem_try_charge_external(uint64_t bytes) {

@@ -31,16 +31,12 @@ __declspec(dllimport) VOID WINAPI XMemFree(PVOID address, uint64_t attributes);
 __declspec(dllimport) BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR count, PULONG_PTR pages);
 __declspec(dllimport) BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR pages);
 __declspec(dllimport) PVOID WINAPI XMemMapPhysicalPages(PVOID base, ULONG_PTR count, PULONG_PTR pages);
-__declspec(dllimport) BOOL WINAPI XMemGetWorkingSetStatistics(PVOID out_stats, SIZE_T stats_size);
+__declspec(dllimport) BOOL WINAPI XMemGetWorkingSetStatistics(DWORD flags, PVOID statistics);
 }
 
-struct bx_xmem_stats_t {
-    uint64_t title_limit_bytes;
-    uint64_t committed_virtual_bytes;
-    uint64_t allocated_physical_bytes;
-    uint64_t peak_committed_bytes;
-};
-static_assert(sizeof(bx_xmem_stats_t) == 32, "xmem stats struct is 32 bytes");
+/* XMEM_WORKING_SET_TITLE; XMEM_WORKING_SET_STATISTICS is 120 bytes on x64 (authorized GDK header). */
+constexpr DWORD kXMemWorkingSetTitle = 0x20000001;
+constexpr size_t kXMemWorkingSetStatisticsSize = 120;
 
 /* D3D12XboxCreateDevice requires a D3D12XBOX_CREATE_DEVICE_PARAMETERS block (80 bytes on Xbox
    Series); a zeroed one asks for defaults. Only its Version field is read by the shim. */
@@ -515,8 +511,8 @@ void check_graphics_xmem_pairing(ID3D12Device* device, uint64_t cap) {
         return;
     }
 
-    bx_xmem_stats_t stats{};
-    check(XMemGetWorkingSetStatistics(&stats, sizeof(stats)) != 0, "pairing: xmem stats readable");
+    alignas(8) unsigned char stats[kXMemWorkingSetStatisticsSize]{};
+    check(XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, stats) != 0, "pairing: xmem stats readable");
 
     /* 300 MiB heap + 300 MiB xmem = 600 MiB > 512 MiB cap. */
     void* too_much = XMemAlloc(300ull << 20, 0);
