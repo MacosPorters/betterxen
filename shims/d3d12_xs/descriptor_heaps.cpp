@@ -13,6 +13,7 @@
  * other titles' descriptor writes on the out-of-line path, which reaches the host heap.
  */
 #include "xbox_facade.h"
+#include "console_translate.h"
 
 #include <atomic>
 #include <cstdio>
@@ -187,6 +188,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, co
         host_desc.BufferLocation = bx_xbox_host_gpu_va(desc->BufferLocation);
     }
     bx_xbox_host<ID3D12Device>(self)->CreateConstantBufferView(desc ? &host_desc : nullptr, bx_xbox_host_cpu_handle(dest));
+    if (desc) bx_console_note_cbv(dest.ptr, desc->BufferLocation, desc->SizeInBytes);
+    if (desc) bx_console_mark_cbv(dest.ptr, host_desc, desc->BufferLocation);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,
@@ -198,6 +201,17 @@ void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ran
     if (!dst) return;
     D3D12_CPU_DESCRIPTOR_HANDLE* src = dst + dest_ranges;
     for (UINT i = 0; i < dest_ranges; ++i) dst[i] = bx_xbox_host_cpu_handle(dest_starts[i]);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dest_starts && src_starts) {
+        // console descriptors are bytes: copy the title's too (range by range, sizes default to 1)
+        UINT di = 0, dn = 0, si = 0, sn = 0;
+        auto dsize = [&](UINT i) { return dest_sizes ? dest_sizes[i] : 1u; };
+        auto ssize = [&](UINT i) { return src_sizes ? src_sizes[i] : 1u; };
+        while (di < dest_ranges && si < src_ranges) {
+            bx_console_copy_title(dest_starts[di].ptr + 32ull * dn, src_starts[si].ptr + 32ull * sn, 1);
+            if (++dn >= dsize(di)) { ++di; dn = 0; }
+            if (++sn >= ssize(si)) { ++si; sn = 0; }
+        }
+    }
     for (UINT i = 0; i < src_ranges; ++i) src[i] = bx_xbox_host_cpu_handle(src_starts[i]);
     bx_xbox_host<ID3D12Device>(self)->CopyDescriptors(dest_ranges, dst, dest_sizes, src_ranges, src, src_sizes, type);
     delete[] dst;
@@ -212,6 +226,10 @@ void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count
     const D3D12_CPU_DESCRIPTOR_HANDLE host_dsv = dsv ? bx_xbox_host_cpu_handle(*dsv) : D3D12_CPU_DESCRIPTOR_HANDLE{};
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->OMSetRenderTargets(n, rtvs ? host_rtvs : nullptr, single_range,
                                                                        dsv ? &host_dsv : nullptr);
+    if (bx_console_translation_enabled()) {
+        bx_console_list_set_render_targets(bx_xbox_host<ID3D12GraphicsCommandList>(self), n, rtvs ? host_rtvs : nullptr,
+                                           single_range, dsv ? &host_dsv : nullptr);
+    }
 }
 
 namespace {
@@ -254,11 +272,13 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->IASetVertexBuffers(start, n, views ? host : nullptr);
     bx_xbox_rect_note_vertex_buffers(bx_xbox_host<ID3D12GraphicsCommandList>(self), start, n, views);
+    bx_console_note_vb(bx_xbox_host<ID3D12GraphicsCommandList>(self), start, n, views);
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_ia_set_index_buffer(void* self, const D3D12_INDEX_BUFFER_VIEW* view) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetIndexBuffer");
     D3D12_INDEX_BUFFER_VIEW host{};
+    bx_console_note_ib(bx_xbox_host<ID3D12GraphicsCommandList>(self), view);
     if (view) {
         host = *view;
         if (view->BufferLocation &&

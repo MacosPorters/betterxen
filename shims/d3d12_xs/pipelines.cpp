@@ -18,12 +18,17 @@
 
 #include "proxy.h"
 #include "shader_gate.h"
+#include "console_translate.h"
+#include "console_formats.h"
 
+#include <algorithm>
 #include <atomic>
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -38,10 +43,37 @@ bool null_render_enabled() {
     return enabled;
 }
 
+/* BX_PSO_PROFILE=1 (local diagnostics, off by default): each null pipeline gets an id, its
+   creation is described in a `pso_profile` record, and skipped draws and dispatches name the id
+   they were recorded with. The records hold title-derived sizes and hashes: they belong in
+   private evidence, never in the repository. */
+bool pso_profile_enabled() {
+    static const bool enabled = [] {
+        char value[8] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_PSO_PROFILE", value, sizeof(value));
+        return n > 0 && n < sizeof(value) && value[0] == '1';
+    }();
+    return enabled;
+}
+thread_local const char* t_pending_profile = nullptr;   // description of the pipeline being refused
+thread_local std::shared_ptr<BxTranslated> t_pending_translated;   // translation for the pipeline being refused
+struct DrawArgs {
+    UINT count, instances, start;
+    INT base;
+    bool indexed;
+};
+thread_local DrawArgs t_draw{};   // diagnostic: arguments of the draw being recorded
+thread_local std::shared_ptr<BxTranslated> t_applied;   // the translated pipeline list_skips just bound, if any
+std::atomic<uint32_t> g_next_null_id{1};
+
 /* A pipeline-state object with no host pipeline behind it. */
 class NullPipelineState final : public ID3D12PipelineState {
 public:
-    explicit NullPipelineState(ID3D12Device* device) : device_(device) { device_->AddRef(); }
+    explicit NullPipelineState(ID3D12Device* device) : device_(device), id_(g_next_null_id.fetch_add(1)) {
+        device_->AddRef();
+    }
+    uint32_t id() const { return id_; }
+    std::shared_ptr<BxTranslated> translated;   // console stages with translated shaders, if any
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -78,6 +110,7 @@ public:
 
 private:
     ID3D12Device* device_;
+    uint32_t id_;
     std::atomic<ULONG> refs_{1};
 };
 
@@ -88,6 +121,9 @@ size_t g_null_capacity = 0;
 ID3D12GraphicsCommandList** g_lists = nullptr;   // lists whose bound pipeline is a null pipeline
 size_t g_list_count = 0;
 size_t g_list_capacity = 0;
+std::unordered_map<const void*, uint32_t> g_list_pso;   // profile: null pipeline id bound per list
+std::unordered_map<uint32_t, uint64_t> g_pso_uses;      // profile: skipped work per null pipeline id
+std::unordered_map<const void*, std::shared_ptr<BxTranslated>> g_list_translated;   // translated pipeline bound per list
 
 template <typename T>
 bool push(T**& items, size_t& count, size_t& capacity, T* item) {
@@ -124,24 +160,71 @@ bool contains(T* const* items, size_t count, const T* item) {
 }
 
 /* Returns the host pipeline for a title pipeline, or nullptr for a null pipeline. */
-ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null) {
+ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null, uint32_t* null_id = nullptr,
+                                   std::shared_ptr<BxTranslated>* translated = nullptr) {
     ID3D12PipelineState* host = bx_xbox_unwrap_as(title);
     std::lock_guard<std::mutex> guard(g_lock);
-    *is_null = host && contains(g_nulls, g_null_count, static_cast<NullPipelineState*>(static_cast<void*>(host)));
+    auto* as_null = static_cast<NullPipelineState*>(static_cast<void*>(host));
+    *is_null = host && contains(g_nulls, g_null_count, as_null);
+    if (null_id) *null_id = *is_null ? as_null->id() : 0;
+    if (translated) *translated = *is_null ? as_null->translated : nullptr;
     return *is_null ? nullptr : host;
 }
 
-void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound) {
+void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound, uint32_t null_id = 0,
+                   std::shared_ptr<BxTranslated> translated = nullptr) {
     std::lock_guard<std::mutex> guard(g_lock);
+    if (translated) {
+        g_list_translated[list] = std::move(translated);
+    } else {
+        g_list_translated.erase(list);
+    }
+    if (pso_profile_enabled()) g_list_pso[list] = null_bound ? null_id : 0;
     const bool present = contains(g_lists, g_list_count, list);
     if (null_bound && !present) push(g_lists, g_list_count, g_list_capacity, list);
     if (!null_bound && present) erase(g_lists, g_list_count, list);
 }
 
-bool list_skips(ID3D12GraphicsCommandList* list, const char* what) {
+bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool is_draw = false) {
+    uint32_t id = 0;
+    uint64_t uses = 0;
+    std::shared_ptr<BxTranslated> translated;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         if (!contains(g_lists, g_list_count, list)) return false;
+        if (is_draw) {
+            auto it = g_list_translated.find(list);
+            if (it != g_list_translated.end()) translated = it->second;
+        }
+    }
+    t_applied.reset();
+    if (translated && bx_console_apply(translated.get(), list)) {
+        t_applied = translated;
+        bx_console_evidence(bx_console_key(translated.get()), list, 0);
+        bx_console_draw_state(bx_console_key(translated.get()), list, t_draw.count, t_draw.instances, t_draw.start, t_draw.base,
+                              t_draw.indexed);
+        bx_console_record_draw(translated, list);
+        static std::atomic<uint64_t> drawn{0};
+        const uint64_t k = ++drawn;
+        if ((k & (k - 1)) == 0) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "%s with a translated console pipeline; total=%llu", what,
+                          static_cast<unsigned long long>(k));
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_draw", detail);
+        }
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        if (pso_profile_enabled()) {
+            id = g_list_pso[list];
+            uses = ++g_pso_uses[id];
+        }
+    }
+    if (pso_profile_enabled() && (uses & (uses - 1)) == 0) {   // each id's 1st, 2nd, 4th, ... use
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "use id=%u %s uses=%llu", id, what, static_cast<unsigned long long>(uses));
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", detail);
     }
     static std::atomic<uint64_t> skipped{0};
     const uint64_t n = ++skipped;
@@ -169,6 +252,15 @@ HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid,
             return E_OUTOFMEMORY;
         }
     }
+    if (pso_profile_enabled()) {
+        char detail[1800];
+        std::snprintf(detail, sizeof(detail), "create id=%u kind=%s %s", null_pso->id(), kind,
+                      t_pending_profile ? t_pending_profile : "");
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", detail);
+    }
+    t_pending_profile = nullptr;
+    null_pso->translated = std::move(t_pending_translated);
+    t_pending_translated.reset();
     *ppv = static_cast<ID3D12PipelineState*>(null_pso);
     return bx_xbox_wrap_result(S_OK, riid, ppv);
 }
@@ -226,6 +318,9 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
+void dump_blob(const char* name, uint64_t hash, const char* part, const void* data, size_t size);
+uint64_t fnv1a(const void* data, size_t size);
+
 HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
@@ -246,16 +341,48 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         ID3D12RootSignature* root = nullptr;
         std::memcpy(&root, &stream[root_offset], sizeof(root));
         root = bx_xbox_unwrap_as(root);
+        if (pso_profile_enabled()) {
+            char d[64];
+            std::snprintf(d, sizeof(d), "stream pipeline root=%p", static_cast<void*>(root));
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", d);
+        }
         std::memcpy(&stream[root_offset], &root, sizeof(root));
     }
     BxShaderGate gate;
-    for (size_t i = 0; i < offsets.size() && SUCCEEDED(hr); ++i) {
+    HRESULT first_failure = S_OK;
+    D3D12_SHADER_BYTECODE vs{}, ps{};
+    bool other_stage = false;
+    thread_local char stream_profile[400];
+    size_t described = 0;
+    stream_profile[0] = 0;
+    ID3D12RootSignature* host_root = nullptr;
+    if (root_offset != SIZE_MAX) std::memcpy(&host_root, &stream[root_offset], sizeof(host_root));
+    for (size_t i = 0; i < offsets.size(); ++i) {
         D3D12_SHADER_BYTECODE in{};
         std::memcpy(&in, &stream[offsets[i]], sizeof(in));
         D3D12_SHADER_BYTECODE out = in;
+        if (in.pShaderBytecode && in.BytecodeLength) {
+            const uint64_t h = fnv1a(in.pShaderBytecode, in.BytecodeLength);
+            dump_blob(names[i], h, "container", in.pShaderBytecode, in.BytecodeLength);
+            if (std::strcmp(names[i], "VS") == 0) {
+                vs = in;
+            } else if (std::strcmp(names[i], "PS") == 0) {
+                ps = in;
+            } else {
+                other_stage = true;
+            }
+            if (pso_profile_enabled() && described < sizeof(stream_profile)) {
+                const int k = std::snprintf(stream_profile + described, sizeof(stream_profile) - described, " %s=%llu#%016llx",
+                                            names[i], static_cast<unsigned long long>(in.BytecodeLength),
+                                            static_cast<unsigned long long>(h));
+                if (k > 0) described += static_cast<size_t>(k);
+            }
+        }
         hr = gate.admit("stream", names[i], in, out);
         if (SUCCEEDED(hr)) std::memcpy(&stream[offsets[i]], &out, sizeof(out));
+        else if (SUCCEEDED(first_failure)) first_failure = hr;
     }
+    hr = first_failure;
     const size_t topology_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY);
     if (topology_at != SIZE_MAX) {
         D3D12_PRIMITIVE_TOPOLOGY_TYPE type{};
@@ -266,7 +393,136 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
     D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
     admitted.pPipelineStateSubobjectStream = stream.data();
     if (SUCCEEDED(hr)) hr = device->CreatePipelineState(&admitted, riid, ppv);
-    if (FAILED(hr)) return refused(device, hr, "stream", riid, ppv);
+    if (FAILED(hr)) {
+        if (pso_profile_enabled() && described) t_pending_profile = stream_profile;
+        // Console shader containers: a VS/PS pair with translated shaders in the cache (opt-in).
+        if (bx_console_translation_enabled() && !other_stage && vs.pShaderBytecode && ps.pShaderBytecode && host_root) {
+            t_pending_translated = bx_console_translate_graphics(device, host_root, vs.pShaderBytecode, vs.BytecodeLength,
+                                                                 ps.pShaderBytecode, ps.BytecodeLength);
+            if (bx_console_uses_stream_layout(t_pending_translated.get())) {
+                // The title's own stream with three substitutions: the translated shaders, an
+                // input layout whose semantics are ATTR<k> in element order, and host formats.
+                std::vector<uint8_t> host_stream = stream;
+                std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    const bool pixel = std::strcmp(names[i], "PS") == 0;
+                    // Only the two translated stages: the stream also carries (empty) entries for
+                    // the tessellation and geometry stages, which must stay empty.
+                    if (!pixel && std::strcmp(names[i], "VS") != 0) continue;
+                    D3D12_SHADER_BYTECODE code{};
+                    size_t size = 0;
+                    code.pShaderBytecode = bx_console_shader(t_pending_translated.get(), pixel, &size);
+                    code.BytecodeLength = size;
+                    std::memcpy(&host_stream[offsets[i]], &code, sizeof(code));
+                }
+                const size_t layout_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+                if (layout_at != SIZE_MAX) {
+                    D3D12_INPUT_LAYOUT_DESC layout{};
+                    std::memcpy(&layout, &host_stream[layout_at], sizeof(layout));
+                    for (UINT k = 0; layout.pInputElementDescs && k < layout.NumElements; ++k) {
+                        D3D12_INPUT_ELEMENT_DESC e = layout.pInputElementDescs[k];
+                        e.SemanticName = "ATTR";
+                        e.SemanticIndex = k;
+                        e.Format = bx_host_format(e.Format);
+                        elements.push_back(e);
+                    }
+                    layout.pInputElementDescs = elements.data();
+                    std::memcpy(&host_stream[layout_at], &layout, sizeof(layout));
+                }
+                const size_t rt_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
+                D3D12_RT_FORMAT_ARRAY formats{};
+                if (rt_at != SIZE_MAX) {
+                    std::memcpy(&formats, &host_stream[rt_at], sizeof(formats));
+                    for (UINT k = 0; k < 8; ++k) formats.RTFormats[k] = bx_host_format(formats.RTFormats[k]);
+                    std::memcpy(&host_stream[rt_at], &formats, sizeof(formats));
+                }
+                const size_t ds_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
+                DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
+                if (ds_at != SIZE_MAX) {
+                    std::memcpy(&depth, &host_stream[ds_at], sizeof(depth));
+                    depth = bx_host_format(depth);
+                    std::memcpy(&host_stream[ds_at], &depth, sizeof(depth));
+                }
+                const size_t topology_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY);
+                bx_console_set_stream(t_pending_translated.get(), std::vector<uint8_t>(host_stream), std::move(elements), layout_at,
+                                      rt_at, ds_at, topology_at);
+                {
+                    char text[600];
+                    int at = 0;
+                    auto add = [&](const char* fmt, auto... args) {
+                        if (at < static_cast<int>(sizeof(text)) - 1) at += std::snprintf(text + at, sizeof(text) - at, fmt, args...);
+                    };
+                    const size_t blend_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND);
+                    if (blend_at != SIZE_MAX) {
+                        D3D12_BLEND_DESC b{};
+                        std::memcpy(&b, &host_stream[blend_at], sizeof(b));
+                        add("blend0 enable=%d src=%d dst=%d op=%d srcA=%d dstA=%d mask=0x%x a2c=%d indep=%d; ", b.RenderTarget[0].BlendEnable,
+                            b.RenderTarget[0].SrcBlend, b.RenderTarget[0].DestBlend, b.RenderTarget[0].BlendOp, b.RenderTarget[0].SrcBlendAlpha,
+                            b.RenderTarget[0].DestBlendAlpha, b.RenderTarget[0].RenderTargetWriteMask, b.AlphaToCoverageEnable,
+                            b.IndependentBlendEnable);
+                    } else add("no blend; ");
+                    const size_t mask_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK);
+                    if (mask_at != SIZE_MAX) {
+                        UINT m = 0;
+                        std::memcpy(&m, &host_stream[mask_at], sizeof(m));
+                        add("sample_mask=0x%x; ", m);
+                    } else add("no sample mask; ");
+                    const size_t rs_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER);
+                    if (rs_at != SIZE_MAX) {
+                        D3D12_RASTERIZER_DESC r{};
+                        std::memcpy(&r, &host_stream[rs_at], sizeof(r));
+                        add("fill=%d cull=%d ccw=%d clip=%d ms=%d forced=%u cons=%d; ", r.FillMode, r.CullMode, r.FrontCounterClockwise,
+                            r.DepthClipEnable, r.MultisampleEnable, r.ForcedSampleCount, r.ConservativeRaster);
+                    } else add("no rasterizer; ");
+                    for (auto type : {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1}) {
+                        const size_t ds = bx_stream_payload(host_stream, type);
+                        if (ds == SIZE_MAX) continue;
+                        D3D12_DEPTH_STENCIL_DESC d{};
+                        std::memcpy(&d, &host_stream[ds], sizeof(d));
+                        add("depth%d enable=%d write=%d func=%d stencil=%d rmask=0x%x front(func=%d); ",
+                            type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, d.DepthEnable, d.DepthWriteMask, d.DepthFunc,
+                            d.StencilEnable, d.StencilReadMask, d.FrontFace.StencilFunc);
+                    }
+                    const size_t topo_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY);
+                    if (topo_at != SIZE_MAX) {
+                        UINT topo = 0;
+                        std::memcpy(&topo, &host_stream[topo_at], sizeof(topo));
+                        add("topology_type=%u; ", topo);
+                    } else add("no topology type; ");
+                    const size_t sd_at = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC);
+                    if (sd_at != SIZE_MAX) {
+                        DXGI_SAMPLE_DESC sd{};
+                        std::memcpy(&sd, &host_stream[sd_at], sizeof(sd));
+                        add("samples=%u/%u", sd.Count, sd.Quality);
+                    } else add("no sample desc");
+                    bx_console_stream_state(bx_console_key(t_pending_translated.get()), text);
+                    {   // every subobject in the stream: type and the first words of its payload
+                        char list_text[640];
+                        int lt = 0;
+                        for (uint32_t type = 0; type < 32 && lt < static_cast<int>(sizeof(list_text)) - 60; ++type) {
+                            const size_t at = bx_stream_payload(host_stream, type);
+                            if (at == SIZE_MAX) continue;
+                            uint32_t w[4] = {};
+                            std::memcpy(w, &host_stream[at], std::min<size_t>(sizeof(w), host_stream.size() - at));
+                            lt += std::snprintf(list_text + lt, sizeof(list_text) - lt, " t%u@%zu[%x %x %x %x]", type, at, w[0], w[1], w[2], w[3]);
+                        }
+                        std::string k = std::string(bx_console_key(t_pending_translated.get())) + "#subobjects";
+                        bx_console_stream_state(k.c_str(), list_text);
+                        const size_t ds1 = bx_stream_payload(host_stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1);
+                        if (ds1 != SIZE_MAX) {
+                            D3D12_DEPTH_STENCIL_DESC1 d1{};
+                            std::memcpy(&d1, &host_stream[ds1], sizeof(d1));
+                            char dt[120];
+                            std::snprintf(dt, sizeof(dt), "depth bounds test enable=%d (size of stream %zu)", d1.DepthBoundsTestEnable, host_stream.size());
+                            k = std::string(bx_console_key(t_pending_translated.get())) + "#depthbounds";
+                            bx_console_stream_state(k.c_str(), dt);
+                        }
+                    }
+                }
+            }
+        }
+        return refused(device, hr, "stream", riid, ppv);
+    }
     {
         D3D12_INPUT_LAYOUT_DESC layout{};
         const size_t layout_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
@@ -297,6 +553,7 @@ void bx_xbox_pipeline_forget(IUnknown* host) {
 
 void bx_xbox_list_forget(IUnknown* host) {
     bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
+    bx_console_list_reset(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     std::lock_guard<std::mutex> guard(g_lock);
     erase(g_lists, g_list_count, static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
 }
@@ -307,6 +564,7 @@ void STDMETHODCALLTYPE bx_xbox_list_ia_set_primitive_topology(void* self, D3D12_
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetPrimitiveTopology");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     list->IASetPrimitiveTopology(bx_xbox_rect_note_topology(list, topology));
+    bx_console_note_topology(list, topology);
 }
 
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_compute_pipeline_state(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
@@ -341,8 +599,10 @@ void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12Pipelin
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetPipelineState");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null);
-    set_list_null(list, is_null);
+    uint32_t null_id = 0;
+    std::shared_ptr<BxTranslated> translated;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id, &translated);
+    set_list_null(list, is_null, null_id, std::move(translated));
     bx_xbox_rect_note_pipeline(list, host);
     if (!is_null) list->SetPipelineState(host);
 }
@@ -351,11 +611,14 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     BX_D3D_TRACE("XboxGraphicsCommandList", "Reset");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null);
-    set_list_null(list, is_null);
+    uint32_t null_id = 0;
+    std::shared_ptr<BxTranslated> translated;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id, &translated);
+    set_list_null(list, is_null, null_id, std::move(translated));
     bx_xbox_gpu_writes_reset(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
+    bx_console_list_reset(list);
     return list->Reset(bx_xbox_unwrap_as(allocator), host);
 }
 
@@ -363,7 +626,8 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UI
                                                    UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (list_skips(list, "DrawInstanced")) return;
+    t_draw = {vertices, instances, first_vertex, 0, false};
+    if (list_skips(list, "DrawInstanced", true)) return;
     if (!bx_xbox_draw_rect_list(list, vertices, instances, first_vertex, first_instance)) {
         list->DrawInstanced(vertices, instances, first_vertex, first_instance);
     }
@@ -373,7 +637,8 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indi
                                                            INT base_vertex, UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawIndexedInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (list_skips(list, "DrawIndexedInstanced")) return;
+    t_draw = {indices, instances, first_index, base_vertex, true};
+    if (list_skips(list, "DrawIndexedInstanced", true)) return;
     if (bx_xbox_rect_list_bound(list)) {
         BX_STUB_LOG("d3d12_xs.dll", "DrawIndexedInstanced(rectangle list)");
         return;
@@ -476,6 +741,85 @@ void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void*, void* callback, U
 
 } // extern "C"
 
+namespace {
+/* Layouts from the authorized GDK header (D3D12XBOX_DESERIALIZE_*_PIPELINE_STATE). */
+struct DeserializeShader {
+    const void* instructions;
+    SIZE_T instructions_size;
+    const void* metadata;
+    SIZE_T metadata_size;
+};
+struct DeserializeGraphics {
+    ID3D12RootSignature* root;
+    void* packet;
+    SIZE_T packet_size;
+    void* metadata;
+    SIZE_T metadata_size;
+    DeserializeShader stages[7];   // PS, VS, GS, ES, HS, LS, FS
+};
+struct DeserializeCompute {
+    ID3D12RootSignature* root;
+    void* packet;
+    SIZE_T packet_size;
+    void* metadata;
+    SIZE_T metadata_size;
+    DeserializeShader cs;
+};
+
+uint64_t fnv1a(const void* data, size_t size) {
+    uint64_t h = 1469598103934665603ull;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; data && i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+/* BX_PSO_DUMP=<folder> with BX_PSO_DUMP_HASHES=<hex,hex,...>: writes the stages whose
+   instruction hash is listed (local evidence only). */
+void dump_blob(const char* name, uint64_t hash, const char* part, const void* data, size_t size) {
+    static char folder[512] = {};
+    static char hashes[1024] = {};
+    static const bool on = [] {
+        return GetEnvironmentVariableA("BX_PSO_DUMP", folder, sizeof(folder)) > 0 &&
+               GetEnvironmentVariableA("BX_PSO_DUMP_HASHES", hashes, sizeof(hashes)) > 0;
+    }();
+    if (!on || !data || !size) return;
+    char hex[20];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
+    if (!std::strstr(hashes, hex)) return;
+    char path[640];
+    std::snprintf(path, sizeof(path), "%s\\%s_%s.%s.bin", folder, hex, name, part);
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(data, 1, size, f);
+        std::fclose(f);
+    }
+}
+
+size_t describe_stage(char* out, size_t room, const char* name, const DeserializeShader& s) {
+    if (!s.instructions || !s.instructions_size || room < 2) return 0;
+    {
+        const uint64_t h = fnv1a(s.instructions, s.instructions_size);
+        dump_blob(name, h, "code", s.instructions, s.instructions_size);
+        dump_blob(name, h, "meta", s.metadata, s.metadata_size);
+    }
+    const int n = std::snprintf(out, room, " %s=%llu/%llu#%016llx", name,
+                                static_cast<unsigned long long>(s.instructions_size),
+                                static_cast<unsigned long long>(s.metadata_size),
+                                static_cast<unsigned long long>(fnv1a(s.instructions, s.instructions_size)));
+    return n > 0 && static_cast<size_t>(n) < room ? static_cast<size_t>(n) : 0;
+}
+
+thread_local char t_profile_buffer[1600];
+
+size_t describe_header(const void* packet, SIZE_T packet_size, SIZE_T metadata_size) {
+    dump_blob("pipeline", fnv1a(packet, packet_size), "packet", packet, packet_size);
+    const int n = std::snprintf(t_profile_buffer, sizeof(t_profile_buffer), "packet=%llu#%016llx meta=%llu",
+                                static_cast<unsigned long long>(packet_size),
+                                static_cast<unsigned long long>(fnv1a(packet, packet_size)),
+                                static_cast<unsigned long long>(metadata_size));
+    return n > 0 ? static_cast<size_t>(n) : 0;
+}
+} // namespace
+
 /*
  * DeserializeGraphics/ComputePipelineStateX create a pipeline from a serialized console pipeline
  * (console shader code), which has no host form. They always fail with E_NOTIMPL and log
@@ -509,7 +853,16 @@ namespace {
 HRESULT derived(ID3D12PipelineState* source, void** ppv, const char* kind) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    const bool from_null = bx_xbox_pipeline_is_null(source);
+    bool from_null = false;
+    uint32_t source_id = 0;
+    std::shared_ptr<BxTranslated> inherited;
+    host_pipeline(source, &from_null, &source_id, &inherited);
+    t_pending_translated = std::move(inherited);   // a derived pipeline runs the same shaders
+    thread_local char derived_profile[48];
+    if (pso_profile_enabled()) {
+        std::snprintf(derived_profile, sizeof(derived_profile), "source=%u", source_id);
+        t_pending_profile = derived_profile;
+    }
     if (!from_null) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 4) {

@@ -17,6 +17,7 @@
  */
 #include "console_formats.h"
 #include "xbox_facade.h"
+#include "console_translate.h"
 
 #include <atomic>
 #include <cstdio>
@@ -216,6 +217,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
     device->CreateShaderResourceView(resource, host.of(&pc, "CreatePlacedRawShaderResourceViewX"), bx_xbox_host_cpu_handle(dest));
+    bx_console_mark_srv(dest.ptr, resource, &pc, view_location(xbox_desc), resource_desc->Width);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
@@ -239,6 +241,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Reso
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(
         bx_xbox_unwrap_as(resource), xbox_desc ? host.of(&pc, "CreatePlacedShaderResourceViewX") : nullptr,
         bx_xbox_host_cpu_handle(dest));
+    bx_console_mark_srv(dest.ptr, bx_xbox_unwrap_as(resource), xbox_desc ? &pc : nullptr);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
@@ -370,6 +373,50 @@ D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {
         if (title >= s.title_va && title < s.title_va + s.size) return s.host->GetGPUVirtualAddress() + (title - s.title_va);
     }
     return title;   // not a title address this layer knows: a host address already, or untranslated
+}
+
+/* Plain title memory bound as index or vertex data: a CPU-writable host buffer of the same size
+   is created for the range (once; later ranges inside it reuse it) and refreshed at submission. */
+bool bx_xbox_back_title_buffer(ID3D12Device* device, uint64_t va, uint64_t size) {
+    if (!device || !va || !size) return false;
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (bx_xbox_try_host_gpu_va(va, &host) && bx_xbox_try_host_gpu_va(va + size - 1, &host)) return true;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = size;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* resource = nullptr;
+    return SUCCEEDED(make_shadow(device, va, desc, "host buffer for bound title memory", &resource)) && resource;
+}
+
+/* The title address a host shadow resource was created for (0 when it is not a shadow). */
+uint64_t bx_xbox_shadow_title_va(ID3D12Resource* host) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = 0; i < g_count; ++i) {
+        if (g_shadows[i].host == host) return g_shadows[i].title_va;
+    }
+    return 0;
+}
+
+/* Copies [title_va, title_va + size) from title memory to the host shadow that
+   bx_xbox_host_gpu_va resolves the address to (first match). False when there is none. */
+bool bx_xbox_sync_title_range(uint64_t title_va, uint64_t size) {
+    if (!title_va || !size) return false;
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = 0; i < g_count; ++i) {
+        const Shadow& s = g_shadows[i];
+        if (title_va >= s.title_va && title_va < s.title_va + s.size) {
+            const uint64_t begin = title_va - s.title_va;
+            const uint64_t end = begin + size > s.size ? s.size : begin + size;
+            if (!readable(reinterpret_cast<const void*>(title_va), end - begin)) return false;
+            return copy_buffer(s, true, begin, end);
+        }
+    }
+    return false;
 }
 
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes) {

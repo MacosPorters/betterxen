@@ -8,6 +8,7 @@
  * writes are therefore synchronous (logged once); executes without writes are not changed.
  */
 #include "xbox_facade.h"
+#include "console_translate.h"
 
 #include <atomic>
 #include <cstdio>
@@ -159,6 +160,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     for (const Write& w : pending) {
         if (w.wait) apply_wait(queue, w);
     }
+    bx_console_submit(host.data(), count);
     queue->ExecuteCommandLists(count, host.data());
     bool any_write = false;
     for (const Write& w : pending) any_write = any_write || !w.wait;

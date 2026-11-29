@@ -12,6 +12,7 @@
  * destination rectangles, colour spaces and scaling are not applied (logged once).
  */
 #include "xbox_facade.h"
+#include "console_translate.h"
 
 #include <dxgi1_4.h>
 
@@ -186,9 +187,10 @@ UINT64 dump_every() {
     return every;
 }
 
-void dump_frame(ID3D12CommandQueue* queue, ID3D12Resource* source, const D3D12_RESOURCE_DESC& desc, UINT64 frame) {
+void dump_frame(ID3D12CommandQueue* queue, ID3D12Resource* source, const D3D12_RESOURCE_DESC& desc, UINT64 frame,
+                const wchar_t* tag = L"frame") {
     static int written = 0;
-    if (written >= 32 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+    if (written >= 160 || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
     const DXGI_FORMAT f = desc.Format;
     const bool bgra = f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const bool rgba = f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -255,7 +257,7 @@ void dump_frame(ID3D12CommandQueue* queue, ID3D12Resource* source, const D3D12_R
             }
             readback->Unmap(0, nullptr);
             wchar_t path[MAX_PATH];
-            std::swprintf(path, MAX_PATH, L"%ls\\frame_%06llu.bmp", dump_folder(), static_cast<unsigned long long>(frame));
+            std::swprintf(path, MAX_PATH, L"%ls\\%ls_%06llu.bmp", dump_folder(), tag, static_cast<unsigned long long>(frame));
             HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file != INVALID_HANDLE_VALUE) {
                 DWORD wrote = 0;
@@ -304,6 +306,18 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
     std::lock_guard<std::mutex> guard(g.lock);
     if (g.failed) return S_OK;
     const D3D12_RESOURCE_DESC desc = source->GetDesc();
+    {   // diagnostic: which buffer is presented
+        static ID3D12Resource* last = nullptr;
+        static std::atomic<int> shown{0};
+        if (source != last && shown.fetch_add(1) < 12) {
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), "presented buffer %p %llux%u format=%d planes=%u resources=%u", static_cast<void*>(source),
+                          static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<int>(desc.Format), plane_count,
+                          planes[0].ResourceCount);
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_target", detail);
+        }
+        last = source;
+    }
     if (!g.swapchain && !create_locked(queue, desc)) {
         g.failed = true;
         return S_OK;   // the title keeps running; frames are not shown (logged)
@@ -355,6 +369,16 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
     g.queue->Signal(g.fence, g.fence_values[index]);
     const UINT64 n = ++g.presents;
     if (dump_folder() && copyable && n % dump_every() == 0) dump_frame(g.queue, source, desc, n);
+    if (dump_folder() && n % dump_every() == 0) {   // diagnostic: the targets translated draws went into
+        ID3D12Resource* targets[8];
+        const int count = bx_console_debug_targets(targets, 8);
+        for (int k = 0; k < count; ++k) {
+            if (targets[k] == source) continue;
+            wchar_t tag[32];
+            std::swprintf(tag, 32, L"target%d", k);
+            dump_frame(g.queue, targets[k], targets[k]->GetDesc(), n, tag);
+        }
+    }
     if ((n & (n - 1)) == 0) {
         char detail[96];
         std::snprintf(detail, sizeof(detail), "frames presented=%llu last hr=0x%08lx", static_cast<unsigned long long>(n),
