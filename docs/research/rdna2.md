@@ -137,8 +137,10 @@ not define the patterns.
 
 `scarlett-tex-layouts` returns HTTP 200 with only the membership gate; all
 `/windows/win32/api/xg/*` paths 404. The numeric `XG_SWIZZLE_MODE` values are
-not public, so BetterXen's `BX_XG_LAYOUT_*` values 1/2/3 are **local** constants,
-not the console's.
+not public. BetterXen's earlier local `BX_XG_LAYOUT_*` constants and clean-room XG
+interface have been retired: `xg_xs.dll` now follows the documented XG contract
+titles call, with values from the authorized GDK documentation recorded as derived
+facts in `shims/xg_xs/xg_xbox.cpp`.
 
 ### Element sizes and the derived masks
 
@@ -164,11 +166,15 @@ distinct offsets, each block-aligned and inside the tile).
 ### Verification
 
 The three masks above were expanded and their bijectivity checked against an
-independently written `pdep` reference, outside the shim. `test_xg_xs.exe`
-re-derives its expected offsets from those masks (and, at 32 bpp, from the
-D3D12 page) rather than reading them back from the shim: one test per block
-size, covering intra-block offsets (the 16 texels of a BC block share one byte
-offset), independently derived absolute offsets, and an offset -> texel -> offset
-round trip. It keeps asserting `E_NOTIMPL` for `SW_64KB_D`, `SW_64KB_R`, 1D/3D,
-MSAA, and every multi-mip or multi-slice case. Synthetic evidence only; no
+independently written `pdep` reference, outside the shim. `test_xg_xbox.exe`
+(which replaced the retired `test_xg_xs.exe`) does not read its expected values
+back from the shim:
+- at 32 bpp it compares every offset of a one-tile texture with the public D3D12
+  standard swizzle, and checks the offset -> texel inverse and a copy round trip;
+- at 8 and 16 bytes per element (the 8-byte case as BC1 blocks) it checks that
+  the offsets are a bijection of aligned slots inside the 64 KiB tile;
+- it checks that the 16 texels of a BC block share one byte offset.
+
+Requested modes the shim does not implement (`SW_64KB_D`, multi-tile, multi-mip)
+are laid out linearly and reported as `LINEAR`. Synthetic evidence only; no
 Xbox-hardware claim.
