@@ -604,6 +604,31 @@ size_t describe_stage(char* out, size_t room, const char* name, const Deserializ
 
 thread_local char t_profile_buffer[1600];
 
+/* BX_DESERIALIZE_FAIL=1 (experiment): the serialized-pipeline calls fail with E_NOTIMPL and a null
+   object even in null-render mode, so a title falls back to creating pipelines from shader
+   containers, as it does when its serialized cache does not apply. */
+bool deserialize_fails() {
+    static const bool on = [] {
+        char v[4] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_DESERIALIZE_FAIL", v, sizeof(v));
+        return n > 0 && n < sizeof(v) && v[0] == '1';
+    }();
+    return on;
+}
+HRESULT deserialize_failed(const char* what) {
+    static std::atomic<uint64_t> count{0};
+    const uint64_t n = ++count;
+    if ((n & (n - 1)) == 0) {
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "%s refused with E_NOTIMPL (BX_DESERIALIZE_FAIL); total=%llu", what,
+                      static_cast<unsigned long long>(n));
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "pipeline_deserialize_refused", detail);
+    }
+    t_pending_profile = nullptr;
+    t_pending_translated.reset();
+    return E_NOTIMPL;
+}
+
 size_t describe_header(const void* packet, SIZE_T packet_size, SIZE_T metadata_size) {
     dump_blob("pipeline", fnv1a(packet, packet_size), "packet", packet, packet_size);
     const int n = std::snprintf(t_profile_buffer, sizeof(t_profile_buffer), "packet=%llu#%016llx meta=%llu",
@@ -649,6 +674,7 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_graphics_pipelin
                                                                  ps.instructions_size);
         }
     }
+    if (deserialize_fails()) return deserialize_failed("DeserializeGraphicsPipelineStateX");
     return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, "deserialized graphics (console code)", riid, ppv);
 }
 
@@ -665,6 +691,7 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_compute_pipeline
         }
         t_pending_profile = t_profile_buffer;
     }
+    if (deserialize_fails()) return deserialize_failed("DeserializeComputePipelineStateX");
     return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, "deserialized compute (console code)", riid, ppv);
 }
 
@@ -695,6 +722,7 @@ HRESULT derived(void* self, ID3D12PipelineState* source, REFIID riid, void** ppv
                         "deriving from a host pipeline is not implemented (its creation description is not kept)");
         }
     }
+    if (deserialize_fails() && !t_pending_translated) return deserialize_failed(kind);
     return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, kind, riid, ppv);
 }
 } // namespace
