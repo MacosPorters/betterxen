@@ -55,12 +55,15 @@ struct Request {
     UINT compression;
     ID3D12Resource* resource = nullptr;
     UINT64 resource_offset = 0;
+    DWORD output_size = 0;   // compression_zlib: bytes the stream inflates to at `destination`
 };
 
 inline constexpr UINT compression_none = 0;
 inline constexpr UINT compression_lz = 1;
 inline constexpr UINT compression_bcpack = 2;
 inline constexpr UINT compression_gdeflate = 3;
+// RFC 1950 zlib streams (Xbox DSTORAGE_REQUEST_OPTIONS.ZlibDecompress); decoded by zlib_inflate.cpp.
+inline constexpr UINT compression_zlib = 4;
 
 struct ErrorRecord {
     HRESULT first_error;
