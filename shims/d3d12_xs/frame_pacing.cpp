@@ -7,10 +7,17 @@
  * FLIP events, and IntervalOffsetInMicroseconds later the ORIGIN event, which also produces a
  * new frame pipeline token. Each signal also sets the ancillary events given to
  * ScheduleFrameEventX. Timing follows the host's Sleep granularity; no display is involved.
+ *
+ * GetFrameStatisticsX (authorized GDK documentation) answers from a history of the last 17
+ * frames, kept per pipeline token: the ORIGIN event (wait call, signal and wait return times)
+ * and PresentX (call and return times), in QueryPerformanceCounter ticks as documented. The
+ * other statistics types (interval, power scaling, render, display, input) have no host source
+ * and are never reported; a query for only those answers S_FALSE, "not available yet".
  */
 #include "xbox_facade.h"
 
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -43,6 +50,35 @@ UINT64 g_next_token = 1;
 UINT64 g_last_origin_token = 0;
 bool g_thread_started = false;
 
+// Frame statistics history (GetFrameStatisticsX): the runtime keeps the last 17 frames.
+constexpr UINT kHistory = 17;
+struct FrameRecord {
+    UINT64 token = 0;
+    UINT64 wait_call = 0, signal = 0, wait_return = 0;
+    UINT offset_us = 0;
+    bool signaled = false;
+    bool waited = false;
+    bool presented = false;
+    UINT64 present_call = 0, present_return = 0;
+};
+FrameRecord g_history[kHistory];
+
+UINT64 qpc_now() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return static_cast<UINT64>(t.QuadPart);
+}
+
+// The record for `token`, created when `create` (replacing the one 17 frames older); else null.
+FrameRecord* record_for(UINT64 token, bool create) {
+    FrameRecord& r = g_history[token % kHistory];
+    if (r.token == token) return &r;
+    if (!create) return nullptr;
+    r = FrameRecord{};
+    r.token = token;
+    return &r;
+}
+
 void close_ancillary(Scheduled& e) {
     for (UINT i = 0; i < e.ancillary_count; ++i) CloseHandle(e.ancillary[i]);
     e.ancillary_count = 0;
@@ -52,7 +88,13 @@ void signal(UINT type) {
     std::lock_guard<std::mutex> guard(g_lock);
     const Scheduled& e = g_events[type];
     if (!e.active) return;
-    if (type == kOrigin) g_last_origin_token = g_next_token++;
+    if (type == kOrigin) {
+        g_last_origin_token = g_next_token++;
+        FrameRecord* r = record_for(g_last_origin_token, true);
+        r->signal = qpc_now();
+        r->offset_us = e.offset_us;
+        r->signaled = true;
+    }
     SetEvent(g_signal[type]);
     for (UINT i = 0; i < e.ancillary_count; ++i) SetEvent(e.ancillary[i]);
 }
@@ -156,6 +198,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void*, UINT type, UI
     }
     const UINT ancillary = waits ? waits->Count : 0;
     for (UINT i = 0; i < ancillary; ++i) handles[1 + i] = waits->pObjects[i];
+    const UINT64 wait_call = qpc_now();
     const DWORD result = WaitForMultipleObjects(1 + ancillary, handles, (flags & kWaitAll) != 0,
                                                 timeout_ms == kInfinite ? INFINITE : timeout_ms);
     const bool satisfied = result < WAIT_OBJECT_0 + 1 + ancillary;
@@ -166,8 +209,68 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void*, UINT type, UI
     if (type == kOrigin && token && (satisfied || (flags & kWaitProcessTokenOnTimeout))) {
         std::lock_guard<std::mutex> guard(g_lock);
         *token = satisfied ? g_last_origin_token : g_next_token++;
+        if (FrameRecord* r = record_for(*token, true)) {
+            r->wait_call = wait_call;
+            r->wait_return = qpc_now();
+            r->waited = true;
+        }
     }
     return satisfied ? S_OK : S_FALSE;
+}
+
+void bx_xbox_frame_stats_present(UINT64 token, UINT64 call_time, UINT64 return_time) {
+    if (!token) return;
+    std::lock_guard<std::mutex> guard(g_lock);
+    if (FrameRecord* r = record_for(token, false)) {
+        r->presented = true;
+        r->present_call = call_time;
+        r->present_return = return_time;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_get_frame_statistics_x(void*, UINT64 token, UINT type_set, UINT* count,
+                                                                 void* statistics) {
+    BX_D3D_TRACE("XboxDevice", "GetFrameStatisticsX");
+    if (!count || type_set == 0 || (type_set & ~kStatsKnownTypes) != 0 || (*count && !statistics)) return E_INVALIDARG;
+    BxXboxFrameStatistics found[2];
+    UINT n = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        if (token == 0 || token >= g_next_token) return E_INVALIDARG;   // documented: unknown pipeline token
+        if (const FrameRecord* r = record_for(token, false)) {
+            if ((type_set & kStatsFrameEvent) && (r->signaled || r->waited)) {
+                BxXboxFrameStatistics& out = found[n++];
+                std::memset(&out, 0, sizeof(out));
+                out.Type = kStatsFrameEvent;
+                out.Event.EventType = kOrigin;
+                out.Event.WaitCallTime = r->wait_call;
+                out.Event.SignalTime = r->signal;
+                out.Event.WaitReturnTime = r->wait_return;
+                out.Event.IntervalOffsetInMicroseconds = r->offset_us;
+                out.Event.StatisticsFlags = r->signaled ? 0 : kEventSignalPending;
+            }
+            if ((type_set & kStatsPresent) && r->presented) {
+                BxXboxFrameStatistics& out = found[n++];
+                std::memset(&out, 0, sizeof(out));
+                out.Type = kStatsPresent;
+                out.Present.PlaneIndex = 0;
+                out.Present.PlaneCount = 1;
+                out.Present.ViewCount = 1;
+                out.Present.PresentCallTime = r->present_call;
+                out.Present.PresentQueueTime = r->present_call;   // queued in the call itself
+                out.Present.PresentReturnTime = r->present_return;
+                out.Present.PlaneSwapMask = 1;                    // GPUProcessTime: not measured, 0
+            }
+        }
+    }
+    if (!statistics) {   // a size query
+        *count = n;
+        return n ? S_OK : S_FALSE;
+    }
+    const UINT written = n < *count ? n : *count;
+    std::memcpy(statistics, found, written * sizeof(BxXboxFrameStatistics));
+    *count = written;
+    return n ? S_OK : S_FALSE;
 }
 
 } // extern "C"

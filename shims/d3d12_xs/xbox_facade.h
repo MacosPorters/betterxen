@@ -154,6 +154,48 @@ struct BxXboxFrameObjectList {
     UINT Count;
     HANDLE* pObjects;
 };
+// GetFrameStatisticsX (authorized GDK header): D3D12XBOX_FRAME_STATISTICS is a 32-bit Type and,
+// 8 bytes in, a union of the per-type structures; the two this layer fills are mirrored here.
+constexpr UINT kStatsFrameEvent = 0x2, kStatsPresent = 0x1000;
+constexpr UINT kStatsKnownTypes = 0x1 | 0x2 | 0x4 | 0x100 | 0x1000 | 0x10000 | 0x100000;
+constexpr UINT kEventSignalPending = 0x1;   // D3D12XBOX_FRAME_EVENT_STATISTICS_FLAG_SIGNAL_PENDING
+struct BxXboxFrameEventStatistics {   // D3D12XBOX_FRAME_EVENT_STATISTICS
+    UINT32 EventType;
+    UINT64 WaitCallTime;
+    UINT64 SignalTime;
+    UINT64 WaitReturnTime;
+    UINT32 IntervalOffsetInMicroseconds;
+    UINT32 SignalFlags;
+    UINT32 StatisticsFlags;
+};
+struct BxXboxPresentStatistics {   // D3D12XBOX_PRESENT_STATISTICS
+    UINT8 PlaneIndex;
+    UINT8 PlaneCount;
+    UINT8 ViewCount;
+    UINT64 PresentCallTime;
+    UINT64 PresentQueueTime;
+    UINT64 PresentReturnTime;
+    UINT64 GPUProcessTime;
+    UINT8 QueuedFrameCount;
+    UINT16 PlaneSwapMask;
+    UINT32 Flags;
+};
+struct BxXboxFrameStatistics {   // D3D12XBOX_FRAME_STATISTICS
+    UINT32 Type;
+    union {
+        BxXboxFrameEventStatistics Event;
+        BxXboxPresentStatistics Present;
+        UINT8 Bytes[48];   // the union's size: its largest members are 48 bytes
+    };
+};
+static_assert(sizeof(BxXboxFrameEventStatistics) == 48 && sizeof(BxXboxPresentStatistics) == 48, "statistics layout");
+static_assert(sizeof(BxXboxFrameStatistics) == 56 && offsetof(BxXboxFrameStatistics, Event) == 8, "frame statistics layout");
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_get_frame_statistics_x(void* self, UINT64 token, UINT type_set, UINT* count,
+                                                                 void* statistics);
+// Records PresentX for its frame pipeline token (frame_pacing.cpp keeps the history).
+void bx_xbox_frame_stats_present(UINT64 token, UINT64 call_time, UINT64 return_time);
+
 struct BxXboxFrameWaitList {
     UINT Count;
     HANDLE* pObjects;

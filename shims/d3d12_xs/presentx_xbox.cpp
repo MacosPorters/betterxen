@@ -281,6 +281,21 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
                                                             const void* parameters) {
     BX_D3D_TRACE("XboxCommandQueue", "PresentX");
     (void)parameters;
+    // Call and return times for GetFrameStatisticsX, kept for the first plane's pipeline token.
+    struct PresentTimes {
+        UINT64 token;
+        UINT64 call;
+        ~PresentTimes() {
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            bx_xbox_frame_stats_present(token, call, static_cast<UINT64>(now.QuadPart));
+        }
+    } times{plane_count && planes_raw ? static_cast<const PlaneParameters*>(planes_raw)[0].Token : 0, 0};
+    {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        times.call = static_cast<UINT64>(now.QuadPart);
+    }
     const auto* planes = static_cast<const PlaneParameters*>(planes_raw);
     if (plane_count == 0 || !planes || planes[0].ResourceCount == 0 || !planes[0].ppResources) return S_OK;
     ID3D12Resource* source = bx_xbox_unwrap_as(planes[0].ppResources[0]);

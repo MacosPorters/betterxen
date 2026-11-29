@@ -191,8 +191,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_76(void*) { BX_VTABLE_STUB_LOG("XboxDe
 /* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_Device_77(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 77u, "CreateComponentPlacedResourceX1"); return E_NOTIMPL; }
 /* Xbox-only method */
-static HRESULT STDMETHODCALLTYPE x_Device_81(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 81u, "GetFrameStatisticsX"); return E_NOTIMPL; }
-/* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_Device_82(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 82u, "CreateCounterSetX"); return E_NOTIMPL; }
 static HRESULT STDMETHODCALLTYPE x_Device_83(void* self, const void * a0, SIZE_T a1, REFIID a2, void ** a3) {
     BX_D3D_TRACE("XboxDevice", "CreatePipelineLibrary");
@@ -485,7 +483,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_device_set_frame_interval_x),
     reinterpret_cast<const void*>(&bx_xbox_device_schedule_frame_event_x),
     reinterpret_cast<const void*>(&bx_xbox_device_wait_frame_event_x),
-    reinterpret_cast<const void*>(&x_Device_81),
+    reinterpret_cast<const void*>(&bx_xbox_device_get_frame_statistics_x),
     reinterpret_cast<const void*>(&x_Device_82),
     reinterpret_cast<const void*>(&x_Device_83),
     reinterpret_cast<const void*>(&x_Device_84),
@@ -561,7 +559,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (54 forwarded, 44 shared, 41 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (54 forwarded, 45 shared, 40 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {
