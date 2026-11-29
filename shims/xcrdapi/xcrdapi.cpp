@@ -525,7 +525,6 @@ CopyResult fulfill_to_pages(HANDLE file, const Request& request) {
                       request.destination_page_count, request.destination_page_offset, out, static_cast<unsigned long>(result.hr));
         bx_log_emit(FAILED(result.hr) ? BX_LOG_WARN : BX_LOG_INFO, "xcrdapi", "dstorage_physical_pages", detail);
     }
-    HeapFree(GetProcessHeap(), 0, request.destination_pages);
     return result;
 }
 
@@ -1623,14 +1622,13 @@ public:
         if (request->options & kXboxRequestDestinationPagesBit) {
             page_offset = static_cast<UINT32>(request->destination_pad & 0xFFFF);
             page_count = (page_offset + static_cast<SIZE_T>(request->destination_size) + 0xFFFF) / 0x10000;
-            const auto* array = static_cast<const ULONG_PTR*>(request->destination);
-            pages = array && page_count ? static_cast<ULONG_PTR*>(HeapAlloc(GetProcessHeap(), 0, page_count * sizeof(ULONG_PTR)))
-                                        : nullptr;
-            if (!pages) {
-                reject(array ? E_OUTOFMEMORY : E_INVALIDARG, Kind::request, "EnqueueRequest");
+            // The array is read when the request executes, as the console does: a title may fill
+            // in its page table after enqueueing (observed: entries still 0 at enqueue time).
+            pages = static_cast<ULONG_PTR*>(request->destination);
+            if (!pages || !page_count) {
+                reject(E_INVALIDARG, Kind::request, "EnqueueRequest");
                 return;
             }
-            std::memcpy(pages, array, page_count * sizeof(ULONG_PTR));
         }
         const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
         if (!request->destination || (zlib ? request->source_size >= request->destination_size

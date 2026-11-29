@@ -872,6 +872,27 @@ extern "C" BOOL bx_xmem_write_physical_pages(const ULONG_PTR* pages, SIZE_T coun
         Page* page = find_page(pages[i]);
         if (!page) page = find_page(pages[i] * kFramesPerPage);
         if (!page) {
+            static LONG logged = 0;
+            if (InterlockedIncrement(&logged) <= 12) {   // LOCAL DIAGNOSTIC
+                char detail[200];
+                ULONG_PTR lo = 0, hi = 0;
+                for (PageBlock* b = blocks; b; b = b->next) {
+                    if (!lo || b->first_tag < lo) lo = b->first_tag;
+                    const ULONG_PTR end = b->first_tag + b->count * kFramesPerPage;
+                    if (end > hi) hi = end;
+                }
+                bool freed = false;
+                for (PageBlock* b = blocks; b; b = b->next) {
+                    if (pages[i] >= b->first_tag && pages[i] < b->first_tag + b->count * kFramesPerPage &&
+                        (pages[i] - b->first_tag) % kFramesPerPage == 0) {
+                        freed = !b->entries[(pages[i] - b->first_tag) / kFramesPerPage].allocated;
+                    }
+                }
+                std::snprintf(detail, sizeof(detail), "unknown page number 0x%llx (entry %llu of %llu; known tags 0x%llx..0x%llx; %s)",
+                              (unsigned long long)pages[i], (unsigned long long)i, (unsigned long long)count,
+                              (unsigned long long)lo, (unsigned long long)hi, freed ? "in a block but freed" : "not in any block");
+                bx_log_emit(BX_LOG_WARN, "xmem", "write_physical_pages", detail);
+            }
             SetLastError(ERROR_INVALID_ADDRESS);
             return FALSE;
         }
