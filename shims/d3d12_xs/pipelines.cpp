@@ -24,6 +24,7 @@
 #include <cstring>
 #include <vector>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 
@@ -38,10 +39,28 @@ bool null_render_enabled() {
     return enabled;
 }
 
+/* BX_PSO_PROFILE=1 (local diagnostics, off by default): each null pipeline gets an id, its
+   creation is described in a `pso_profile` record, and skipped draws and dispatches name the id
+   they were recorded with. The records hold title-derived sizes and hashes: they belong in
+   private evidence, never in the repository. */
+bool pso_profile_enabled() {
+    static const bool enabled = [] {
+        char value[8] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_PSO_PROFILE", value, sizeof(value));
+        return n > 0 && n < sizeof(value) && value[0] == '1';
+    }();
+    return enabled;
+}
+thread_local const char* t_pending_profile = nullptr;   // description of the pipeline being refused
+std::atomic<uint32_t> g_next_null_id{1};
+
 /* A pipeline-state object with no host pipeline behind it. */
 class NullPipelineState final : public ID3D12PipelineState {
 public:
-    explicit NullPipelineState(ID3D12Device* device) : device_(device) { device_->AddRef(); }
+    explicit NullPipelineState(ID3D12Device* device) : device_(device), id_(g_next_null_id.fetch_add(1)) {
+        device_->AddRef();
+    }
+    uint32_t id() const { return id_; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -78,6 +97,7 @@ public:
 
 private:
     ID3D12Device* device_;
+    uint32_t id_;
     std::atomic<ULONG> refs_{1};
 };
 
@@ -88,6 +108,8 @@ size_t g_null_capacity = 0;
 ID3D12GraphicsCommandList** g_lists = nullptr;   // lists whose bound pipeline is a null pipeline
 size_t g_list_count = 0;
 size_t g_list_capacity = 0;
+std::unordered_map<const void*, uint32_t> g_list_pso;   // profile: null pipeline id bound per list
+std::unordered_map<uint32_t, uint64_t> g_pso_uses;      // profile: skipped work per null pipeline id
 
 template <typename T>
 bool push(T**& items, size_t& count, size_t& capacity, T* item) {
@@ -124,24 +146,38 @@ bool contains(T* const* items, size_t count, const T* item) {
 }
 
 /* Returns the host pipeline for a title pipeline, or nullptr for a null pipeline. */
-ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null) {
+ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null, uint32_t* null_id = nullptr) {
     ID3D12PipelineState* host = bx_xbox_unwrap_as(title);
     std::lock_guard<std::mutex> guard(g_lock);
-    *is_null = host && contains(g_nulls, g_null_count, static_cast<NullPipelineState*>(static_cast<void*>(host)));
+    auto* as_null = static_cast<NullPipelineState*>(static_cast<void*>(host));
+    *is_null = host && contains(g_nulls, g_null_count, as_null);
+    if (null_id) *null_id = *is_null ? as_null->id() : 0;
     return *is_null ? nullptr : host;
 }
 
-void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound) {
+void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound, uint32_t null_id = 0) {
     std::lock_guard<std::mutex> guard(g_lock);
+    if (pso_profile_enabled()) g_list_pso[list] = null_bound ? null_id : 0;
     const bool present = contains(g_lists, g_list_count, list);
     if (null_bound && !present) push(g_lists, g_list_count, g_list_capacity, list);
     if (!null_bound && present) erase(g_lists, g_list_count, list);
 }
 
 bool list_skips(ID3D12GraphicsCommandList* list, const char* what) {
+    uint32_t id = 0;
+    uint64_t uses = 0;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         if (!contains(g_lists, g_list_count, list)) return false;
+        if (pso_profile_enabled()) {
+            id = g_list_pso[list];
+            uses = ++g_pso_uses[id];
+        }
+    }
+    if (pso_profile_enabled() && (uses & (uses - 1)) == 0) {   // each id's 1st, 2nd, 4th, ... use
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "use id=%u %s uses=%llu", id, what, static_cast<unsigned long long>(uses));
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", detail);
     }
     static std::atomic<uint64_t> skipped{0};
     const uint64_t n = ++skipped;
@@ -169,6 +205,13 @@ HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid,
             return E_OUTOFMEMORY;
         }
     }
+    if (pso_profile_enabled()) {
+        char detail[512];
+        std::snprintf(detail, sizeof(detail), "create id=%u kind=%s %s", null_pso->id(), kind,
+                      t_pending_profile ? t_pending_profile : "");
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", detail);
+    }
+    t_pending_profile = nullptr;
     *ppv = static_cast<ID3D12PipelineState*>(null_pso);
     return bx_xbox_wrap_result(S_OK, riid, ppv);
 }
@@ -312,8 +355,9 @@ void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12Pipelin
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetPipelineState");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null);
-    set_list_null(list, is_null);
+    uint32_t null_id = 0;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id);
+    set_list_null(list, is_null, null_id);
     if (!is_null) list->SetPipelineState(host);
 }
 
@@ -321,8 +365,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     BX_D3D_TRACE("XboxGraphicsCommandList", "Reset");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null);
-    set_list_null(list, is_null);
+    uint32_t null_id = 0;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id);
+    set_list_null(list, is_null, null_id);
     bx_xbox_gpu_writes_reset(list);
     return list->Reset(bx_xbox_unwrap_as(allocator), host);
 }
@@ -438,6 +483,85 @@ void STDMETHODCALLTYPE bx_xbox_allocator_set_callback_x(void*, void* callback, U
 
 } // extern "C"
 
+namespace {
+/* Layouts from the authorized GDK header (D3D12XBOX_DESERIALIZE_*_PIPELINE_STATE). */
+struct DeserializeShader {
+    const void* instructions;
+    SIZE_T instructions_size;
+    const void* metadata;
+    SIZE_T metadata_size;
+};
+struct DeserializeGraphics {
+    ID3D12RootSignature* root;
+    void* packet;
+    SIZE_T packet_size;
+    void* metadata;
+    SIZE_T metadata_size;
+    DeserializeShader stages[7];   // PS, VS, GS, ES, HS, LS, FS
+};
+struct DeserializeCompute {
+    ID3D12RootSignature* root;
+    void* packet;
+    SIZE_T packet_size;
+    void* metadata;
+    SIZE_T metadata_size;
+    DeserializeShader cs;
+};
+
+uint64_t fnv1a(const void* data, size_t size) {
+    uint64_t h = 1469598103934665603ull;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; data && i < size; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+/* BX_PSO_DUMP=<folder> with BX_PSO_DUMP_HASHES=<hex,hex,...>: writes the stages whose
+   instruction hash is listed (local evidence only). */
+void dump_blob(const char* name, uint64_t hash, const char* part, const void* data, size_t size) {
+    static char folder[512] = {};
+    static char hashes[1024] = {};
+    static const bool on = [] {
+        return GetEnvironmentVariableA("BX_PSO_DUMP", folder, sizeof(folder)) > 0 &&
+               GetEnvironmentVariableA("BX_PSO_DUMP_HASHES", hashes, sizeof(hashes)) > 0;
+    }();
+    if (!on || !data || !size) return;
+    char hex[20];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
+    if (!std::strstr(hashes, hex)) return;
+    char path[640];
+    std::snprintf(path, sizeof(path), "%s\\%s_%s.%s.bin", folder, hex, name, part);
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(data, 1, size, f);
+        std::fclose(f);
+    }
+}
+
+size_t describe_stage(char* out, size_t room, const char* name, const DeserializeShader& s) {
+    if (!s.instructions || !s.instructions_size || room < 2) return 0;
+    {
+        const uint64_t h = fnv1a(s.instructions, s.instructions_size);
+        dump_blob(name, h, "code", s.instructions, s.instructions_size);
+        dump_blob(name, h, "meta", s.metadata, s.metadata_size);
+    }
+    const int n = std::snprintf(out, room, " %s=%llu/%llu#%016llx", name,
+                                static_cast<unsigned long long>(s.instructions_size),
+                                static_cast<unsigned long long>(s.metadata_size),
+                                static_cast<unsigned long long>(fnv1a(s.instructions, s.instructions_size)));
+    return n > 0 && static_cast<size_t>(n) < room ? static_cast<size_t>(n) : 0;
+}
+
+thread_local char t_profile_buffer[400];
+
+size_t describe_header(const void* packet, SIZE_T packet_size, SIZE_T metadata_size) {
+    dump_blob("pipeline", fnv1a(packet, packet_size), "packet", packet, packet_size);
+    const int n = std::snprintf(t_profile_buffer, sizeof(t_profile_buffer), "packet=%llu#%016llx meta=%llu",
+                                static_cast<unsigned long long>(packet_size),
+                                static_cast<unsigned long long>(fnv1a(packet, packet_size)),
+                                static_cast<unsigned long long>(metadata_size));
+    return n > 0 ? static_cast<size_t>(n) : 0;
+}
+} // namespace
+
 /*
  * DeserializeGraphics/ComputePipelineStateX create a pipeline from a serialized console pipeline
  * (console shader code), which has no host form. They always fail with E_NOTIMPL and log
@@ -471,7 +595,14 @@ namespace {
 HRESULT derived(ID3D12PipelineState* source, void** ppv, const char* kind) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
-    const bool from_null = bx_xbox_pipeline_is_null(source);
+    bool from_null = false;
+    uint32_t source_id = 0;
+    host_pipeline(source, &from_null, &source_id);
+    thread_local char derived_profile[48];
+    if (pso_profile_enabled()) {
+        std::snprintf(derived_profile, sizeof(derived_profile), "source=%u", source_id);
+        t_pending_profile = derived_profile;
+    }
     if (!from_null) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 4) {
