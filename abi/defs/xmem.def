@@ -17,3 +17,5 @@ EXPORTS
     bx_xmem_get_internal_stats
     bx_xmem_try_charge_external
     bx_xmem_release_charge_external
+    bx_xmem_remap_guard_enter @18
+    bx_xmem_remap_guard_leave @19

@@ -100,6 +100,40 @@ bool wait_complete(IXboxDStorageStatusArray* status, UINT32 index) {
     return false;
 }
 
+using GuardCounts = uint64_t (*)();
+
+struct GuardObserver {
+    HMODULE module = nullptr;
+    GuardCounts counts = nullptr;
+
+    bool load() {
+        wchar_t executable[MAX_PATH]{};
+        const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+        if (!length || length >= MAX_PATH || GetModuleHandleW(L"xmem.dll")) return false;
+        const std::wstring path(executable, length);
+        const size_t separator = path.find_last_of(L"\\/");
+        if (separator == std::wstring::npos) return false;
+        const std::wstring library = path.substr(0, separator + 1) + L"xcrdapi_guard_fixture\\xmem.dll";
+        module = LoadLibraryExW(library.c_str(), nullptr,
+                                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return false;
+        counts = reinterpret_cast<GuardCounts>(reinterpret_cast<void*>(GetProcAddress(module, "bx_test_guard_counts")));
+        return counts != nullptr;
+    }
+
+    ~GuardObserver() {
+        if (module) FreeLibrary(module);
+    }
+
+    void expect(uint64_t before, uint32_t expected, const char* operation) const {
+        const uint64_t after = counts();
+        const auto entered = static_cast<uint32_t>((after >> 32) - (before >> 32));
+        const auto left = static_cast<uint32_t>(after) - static_cast<uint32_t>(before);
+        check(entered == expected && left == expected, "%s guard count: enter=%u leave=%u expected=%u",
+              operation, entered, left, expected);
+    }
+};
+
 /* Reads only what this run appended: bx-cli run appends to a supplied BX_LOG_FILE,
  * so records from an earlier run must not satisfy these checks. */
 long g_log_start = 0;
@@ -161,6 +195,12 @@ int main() {
         return 1;
     }
     g_log_start = log_size(log_path);
+
+    GuardObserver guard;
+    if (!guard.load() || !SetEnvironmentVariableW(L"BX_DSTORAGE_TRACE", L"1")) {
+        std::fprintf(stderr, "FAIL: unable to initialize the DirectStorage guard observer\n");
+        return 1;
+    }
 
     IXboxDStorageFactory* factory = nullptr;
     HRESULT hr = DStorageGetFactory(kXboxFactoryIid, reinterpret_cast<void**>(&factory));
@@ -247,6 +287,7 @@ int main() {
         req.source_ptr = file;
         req.file_offset = 64;
         req.source_size = sizeof(dest);
+        const uint64_t file_read_guards = guard.counts();
         file_q->EnqueueRequest(&req);
         file_q->EnqueueStatus(status, 0);
         file_q->Submit();
@@ -254,6 +295,7 @@ int main() {
         check(status->GetHResult(0) == S_OK, "file read status must be S_OK (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(0)));
         check(std::memcmp(dest, payload + 64, sizeof(dest)) == 0, "file read bytes must match payload[64..192]");
+        guard.expect(file_read_guards, 2, "file read and destination trace");
 
         /* DSTORAGE_REQUEST_OPTIONS.BcpackMode (bits 1-4) has no decoder: E_NOTIMPL and a stub log. */
         XboxRequest bcpack_req = req;
@@ -308,6 +350,7 @@ int main() {
             fz.source_ptr = zfile;
             fz.file_offset = 100;
             fz.source_size = sizeof(kZlibStream);
+            const uint64_t file_inflate_guards = guard.counts();
             file_q->EnqueueRequest(&fz);
             file_q->EnqueueStatus(status, 1);
             file_q->Submit();
@@ -315,6 +358,7 @@ int main() {
                   "file-source zlib request must succeed (hr=0x%08lx)", static_cast<unsigned long>(status->GetHResult(1)));
             check(std::memcmp(file_inflated, expected_text, kZlibPlainSize) == 0,
                   "file-source zlib request must inflate to the expected text");
+            guard.expect(file_inflate_guards, 2, "file-source inflate and destination trace");
             zfile->Close();
             zfile->Release();
         }
@@ -372,12 +416,14 @@ int main() {
         zreq.destination_size = kZlibPlainSize;
         zreq.source_ptr = const_cast<uint8_t*>(kZlibStream);
         zreq.source_size = sizeof(kZlibStream);
+        const uint64_t mem_inflate_guards = guard.counts();
         mem_q->EnqueueRequest(&zreq);
         mem_q->EnqueueStatus(status, 1);
         mem_q->Submit();
         check(wait_complete(status, 1) && status->GetHResult(1) == S_OK, "zlib request must succeed (hr=0x%08lx)",
               static_cast<unsigned long>(status->GetHResult(1)));
         check(std::memcmp(inflated, expected, kZlibPlainSize) == 0, "zlib request must inflate to the expected text");
+        guard.expect(mem_inflate_guards, 3, "compressed memory read, inflate, and destination trace");
 
         /* DSTORAGE_QUEUE_OPTIONS.AutoSubmitDisabled (flags bit 0, authorized GDK documentation):
          * enqueued work waits for Submit. Without it the queue submits by itself once half full

@@ -97,6 +97,17 @@ struct Lock {
     ~Lock() { ReleaseSRWLockExclusive(&memory_lock); }
 };
 
+// Replacing part of a mapped view can leave a temporary gap across that view
+// while its remaining runs are restored. DirectStorage holds remap_lock shared
+// while accessing title memory. Mapping and freeing take it exclusively during
+// replacement. Acquire it before memory_lock to keep the lock order consistent.
+SRWLOCK remap_lock = SRWLOCK_INIT;
+
+struct RemapExclusive {
+    RemapExclusive() { AcquireSRWLockExclusive(&remap_lock); }
+    ~RemapExclusive() { ReleaseSRWLockExclusive(&remap_lock); }
+};
+
 using ReservePlaceholder = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
                                            MEM_EXTENDED_PARAMETER*, ULONG);
 using ReplacePlaceholder = PVOID (WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG,
@@ -690,6 +701,7 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
         return FALSE;
     }
 
+    RemapExclusive remap;
     Lock lock;
     SIZE_T validated = 0;
     for (; validated < count; ++validated) {
@@ -741,6 +753,7 @@ extern "C" PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PUL
         return nullptr;
     }
     if (!have_placeholder_api()) return nullptr;
+    RemapExclusive remap;
     Lock lock;
     auto* base = static_cast<BYTE*>(address);
     const auto begin = reinterpret_cast<uintptr_t>(address);
@@ -799,6 +812,7 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
         return FALSE;
     }
     if (!have_placeholder_api()) return FALSE;
+    RemapExclusive remap;
     Lock lock;
     for (ULONG_PTR i = 0; i < count; ++i) {
         const auto slot = reinterpret_cast<uintptr_t>(addresses[i]);
@@ -836,6 +850,14 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
         i = j;
     }
     return TRUE;
+}
+
+extern "C" void bx_xmem_remap_guard_enter(void) {
+    AcquireSRWLockShared(&remap_lock);
+}
+
+extern "C" void bx_xmem_remap_guard_leave(void) {
+    ReleaseSRWLockShared(&remap_lock);
 }
 
 extern "C" int bx_xmem_query_region(uint64_t va, bx_xmem_region_info_t* out_info) {
