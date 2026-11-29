@@ -18,6 +18,7 @@
 
 #include "proxy.h"
 #include "shader_gate.h"
+#include "console_translate.h"
 
 #include <atomic>
 #include <cstdio>
@@ -52,6 +53,7 @@ bool pso_profile_enabled() {
     return enabled;
 }
 thread_local const char* t_pending_profile = nullptr;   // description of the pipeline being refused
+thread_local std::shared_ptr<BxTranslated> t_pending_translated;   // translation for the pipeline being refused
 std::atomic<uint32_t> g_next_null_id{1};
 
 /* A pipeline-state object with no host pipeline behind it. */
@@ -61,6 +63,7 @@ public:
         device_->AddRef();
     }
     uint32_t id() const { return id_; }
+    std::shared_ptr<BxTranslated> translated;   // console stages with translated shaders, if any
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -110,6 +113,7 @@ size_t g_list_count = 0;
 size_t g_list_capacity = 0;
 std::unordered_map<const void*, uint32_t> g_list_pso;   // profile: null pipeline id bound per list
 std::unordered_map<uint32_t, uint64_t> g_pso_uses;      // profile: skipped work per null pipeline id
+std::unordered_map<const void*, std::shared_ptr<BxTranslated>> g_list_translated;   // translated pipeline bound per list
 
 template <typename T>
 bool push(T**& items, size_t& count, size_t& capacity, T* item) {
@@ -146,29 +150,58 @@ bool contains(T* const* items, size_t count, const T* item) {
 }
 
 /* Returns the host pipeline for a title pipeline, or nullptr for a null pipeline. */
-ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null, uint32_t* null_id = nullptr) {
+ID3D12PipelineState* host_pipeline(ID3D12PipelineState* title, bool* is_null, uint32_t* null_id = nullptr,
+                                   std::shared_ptr<BxTranslated>* translated = nullptr) {
     ID3D12PipelineState* host = bx_xbox_unwrap_as(title);
     std::lock_guard<std::mutex> guard(g_lock);
     auto* as_null = static_cast<NullPipelineState*>(static_cast<void*>(host));
     *is_null = host && contains(g_nulls, g_null_count, as_null);
     if (null_id) *null_id = *is_null ? as_null->id() : 0;
+    if (translated) *translated = *is_null ? as_null->translated : nullptr;
     return *is_null ? nullptr : host;
 }
 
-void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound, uint32_t null_id = 0) {
+void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound, uint32_t null_id = 0,
+                   std::shared_ptr<BxTranslated> translated = nullptr) {
     std::lock_guard<std::mutex> guard(g_lock);
+    if (translated) {
+        g_list_translated[list] = std::move(translated);
+    } else {
+        g_list_translated.erase(list);
+    }
     if (pso_profile_enabled()) g_list_pso[list] = null_bound ? null_id : 0;
     const bool present = contains(g_lists, g_list_count, list);
     if (null_bound && !present) push(g_lists, g_list_count, g_list_capacity, list);
     if (!null_bound && present) erase(g_lists, g_list_count, list);
 }
 
-bool list_skips(ID3D12GraphicsCommandList* list, const char* what) {
+bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool is_draw = false) {
     uint32_t id = 0;
     uint64_t uses = 0;
+    std::shared_ptr<BxTranslated> translated;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         if (!contains(g_lists, g_list_count, list)) return false;
+        if (is_draw) {
+            auto it = g_list_translated.find(list);
+            if (it != g_list_translated.end()) translated = it->second;
+        }
+    }
+    if (translated && bx_console_apply(translated.get(), list)) {
+        bx_console_evidence(bx_console_key(translated.get()), list, 0);
+        bx_console_record_draw(translated, list);
+        static std::atomic<uint64_t> drawn{0};
+        const uint64_t k = ++drawn;
+        if ((k & (k - 1)) == 0) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "%s with a translated console pipeline; total=%llu", what,
+                          static_cast<unsigned long long>(k));
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_draw", detail);
+        }
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
         if (pso_profile_enabled()) {
             id = g_list_pso[list];
             uses = ++g_pso_uses[id];
@@ -206,12 +239,14 @@ HRESULT refused(ID3D12Device* device, HRESULT hr, const char* kind, REFIID riid,
         }
     }
     if (pso_profile_enabled()) {
-        char detail[512];
+        char detail[1800];
         std::snprintf(detail, sizeof(detail), "create id=%u kind=%s %s", null_pso->id(), kind,
                       t_pending_profile ? t_pending_profile : "");
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", detail);
     }
     t_pending_profile = nullptr;
+    null_pso->translated = std::move(t_pending_translated);
+    t_pending_translated.reset();
     *ppv = static_cast<ID3D12PipelineState*>(null_pso);
     return bx_xbox_wrap_result(S_OK, riid, ppv);
 }
@@ -273,16 +308,37 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         ID3D12RootSignature* root = nullptr;
         std::memcpy(&root, &stream[root_offset], sizeof(root));
         root = bx_xbox_unwrap_as(root);
+        if (pso_profile_enabled()) {
+            char d[64];
+            std::snprintf(d, sizeof(d), "stream pipeline root=%p", static_cast<void*>(root));
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_profile", d);
+        }
         std::memcpy(&stream[root_offset], &root, sizeof(root));
     }
     BxShaderGate gate;
-    for (size_t i = 0; i < offsets.size() && SUCCEEDED(hr); ++i) {
+    HRESULT first_failure = S_OK;
+    for (size_t i = 0; i < offsets.size(); ++i) {
         D3D12_SHADER_BYTECODE in{};
         std::memcpy(&in, &stream[offsets[i]], sizeof(in));
         D3D12_SHADER_BYTECODE out = in;
+        {   // BX_PSO_DUMP=<folder>: stream shader blobs (local evidence only)
+            static char folder[512] = {};
+            static const bool on = GetEnvironmentVariableA("BX_PSO_DUMP", folder, sizeof(folder)) > 0;
+            static std::atomic<int> n{0};
+            if (on && in.pShaderBytecode && in.BytecodeLength && n.load() < 64) {
+                char path[640];
+                std::snprintf(path, sizeof(path), "%s\\stream_%02d_%s.bin", folder, n.fetch_add(1), names[i]);
+                if (FILE* f = std::fopen(path, "wb")) {
+                    std::fwrite(in.pShaderBytecode, 1, in.BytecodeLength, f);
+                    std::fclose(f);
+                }
+            }
+        }
         hr = gate.admit("stream", names[i], in, out);
         if (SUCCEEDED(hr)) std::memcpy(&stream[offsets[i]], &out, sizeof(out));
+        else if (SUCCEEDED(first_failure)) first_failure = hr;
     }
+    hr = first_failure;
     D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
     admitted.pPipelineStateSubobjectStream = stream.data();
     if (SUCCEEDED(hr)) hr = device->CreatePipelineState(&admitted, riid, ppv);
@@ -349,8 +405,9 @@ void STDMETHODCALLTYPE bx_xbox_list_set_pipeline_state(void* self, ID3D12Pipelin
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
     uint32_t null_id = 0;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id);
-    set_list_null(list, is_null, null_id);
+    std::shared_ptr<BxTranslated> translated;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id, &translated);
+    set_list_null(list, is_null, null_id, std::move(translated));
     if (!is_null) list->SetPipelineState(host);
 }
 
@@ -359,9 +416,11 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bool is_null = false;
     uint32_t null_id = 0;
-    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id);
-    set_list_null(list, is_null, null_id);
+    std::shared_ptr<BxTranslated> translated;
+    ID3D12PipelineState* host = host_pipeline(pso, &is_null, &null_id, &translated);
+    set_list_null(list, is_null, null_id, std::move(translated));
     bx_xbox_gpu_writes_reset(list);
+    bx_console_list_reset(list);
     return list->Reset(bx_xbox_unwrap_as(allocator), host);
 }
 
@@ -369,14 +428,14 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UI
                                                    UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (!list_skips(list, "DrawInstanced")) list->DrawInstanced(vertices, instances, first_vertex, first_instance);
+    if (!list_skips(list, "DrawInstanced", true)) list->DrawInstanced(vertices, instances, first_vertex, first_instance);
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indices, UINT instances, UINT first_index,
                                                            INT base_vertex, UINT first_instance) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DrawIndexedInstanced");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (!list_skips(list, "DrawIndexedInstanced")) {
+    if (!list_skips(list, "DrawIndexedInstanced", true)) {
         list->DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
     }
 }
@@ -543,7 +602,7 @@ size_t describe_stage(char* out, size_t room, const char* name, const Deserializ
     return n > 0 && static_cast<size_t>(n) < room ? static_cast<size_t>(n) : 0;
 }
 
-thread_local char t_profile_buffer[400];
+thread_local char t_profile_buffer[1600];
 
 size_t describe_header(const void* packet, SIZE_T packet_size, SIZE_T metadata_size) {
     dump_blob("pipeline", fnv1a(packet, packet_size), "packet", packet, packet_size);
@@ -572,7 +631,23 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_deserialize_graphics_pipelin
         for (int i = 0; i < 7 && used < sizeof(t_profile_buffer); ++i) {
             used += describe_stage(t_profile_buffer + used, sizeof(t_profile_buffer) - used, names[i], d->stages[i]);
         }
+        if (used + 2 < sizeof(t_profile_buffer)) {
+            std::snprintf(t_profile_buffer + used, sizeof(t_profile_buffer) - used, " root=%p",
+                          static_cast<void*>(bx_xbox_unwrap_as(d->root)));
+        }
         t_pending_profile = t_profile_buffer;
+    }
+    if (state && bx_console_translation_enabled()) {
+        const auto* d = static_cast<const DeserializeGraphics*>(state);
+        const DeserializeShader& ps = d->stages[0];
+        const DeserializeShader& vs = d->stages[1];
+        bool other_stages = false;
+        for (int i = 2; i < 7; ++i) other_stages |= d->stages[i].instructions_size != 0;
+        if (!other_stages && vs.instructions_size && ps.instructions_size) {
+            t_pending_translated = bx_console_translate_graphics(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as(d->root),
+                                                                 vs.instructions, vs.instructions_size, ps.instructions,
+                                                                 ps.instructions_size);
+        }
     }
     return refused(bx_xbox_host<ID3D12Device>(self), E_NOTIMPL, "deserialized graphics (console code)", riid, ppv);
 }
@@ -605,7 +680,9 @@ HRESULT derived(void* self, ID3D12PipelineState* source, REFIID riid, void** ppv
     *ppv = nullptr;
     bool from_null = false;
     uint32_t source_id = 0;
-    host_pipeline(source, &from_null, &source_id);
+    std::shared_ptr<BxTranslated> inherited;
+    host_pipeline(source, &from_null, &source_id, &inherited);
+    t_pending_translated = std::move(inherited);   // a derived pipeline runs the same shaders
     thread_local char derived_profile[48];
     if (pso_profile_enabled()) {
         std::snprintf(derived_profile, sizeof(derived_profile), "source=%u", source_id);

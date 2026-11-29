@@ -185,13 +185,31 @@ public:
     Queue(DispatchMode work, DispatchMode completion) : lanes{{this, work}, {this, completion}} {}
 
     Lane lanes[2];
+    // A composite queue (XTaskQueueCreateComposite) has no lanes of its own in use: each port
+    // forwards to a port of another queue.
+    QueueRef forward[2];
+    Port forward_port[2] = {Port::work, Port::completion};
 };
+
+// Follows composite forwarding to the queue and port that hold the lane.
+static void resolve_lane(QueueRef& queue, Port& port) {
+    for (int depth = 0; depth < 8 && queue; ++depth) {
+        const auto index = static_cast<uint32_t>(port);
+        if (!queue->forward[index]) return;
+        const Port next_port = queue->forward_port[index];
+        queue = queue->forward[index];
+        port = next_port;
+    }
+}
 
 namespace {
 
 std::mutex queues_mutex;
 std::unordered_map<uintptr_t, QueueRef> handles;
 uintptr_t next_handle = 1;
+// XTaskQueuePortHandle values (even numbers, so they never collide with queue handles).
+std::unordered_map<uintptr_t, std::pair<QueueRef, Port>> port_handles;
+uintptr_t next_port_handle = 2;
 QueueRef process_queue;
 
 HRESULT make_queue(DispatchMode work, DispatchMode completion, QueueRef& queue) {
@@ -238,7 +256,9 @@ QueueRef acquire_queue(void* handle) {
 }
 
 bool submit(const QueueRef& queue, Port port, std::unique_ptr<Task> task, bool is_completion) {
-    return queue->lanes[static_cast<uint32_t>(port)].push(std::move(task), is_completion);
+    QueueRef target = queue;
+    resolve_lane(target, port);
+    return target->lanes[static_cast<uint32_t>(port)].push(std::move(task), is_completion);
 }
 
 
@@ -275,6 +295,10 @@ void WINAPI XTaskQueueCloseHandle(void* handle) {
         queue = std::move(it->second);
         close_queue = queue != process_queue;
         handles.erase(it);
+        // Duplicated handles share the queue: only the last close shuts its lanes down.
+        for (const auto& other : handles) {
+            if (other.second == queue) close_queue = false;
+        }
     }
     // The frozen ABI exposes no termination or duplicate-handle API. Drain manual
     // completion callbacks on close and let accepted pool work finish normally.
@@ -285,8 +309,64 @@ void WINAPI XTaskQueueCloseHandle(void* handle) {
 
 bool WINAPI XTaskQueueDispatch(void* handle, Port port, uint32_t timeout) {
     if (!handle || port > Port::completion) return false;
+    auto queue = acquire_queue(handle);
+    if (!queue) return false;
+    resolve_lane(queue, port);
+    return queue->lanes[static_cast<uint32_t>(port)].dispatch(timeout);
+}
+
+// Not exported: reached through IXGameRuntimeCore (com_dispatch.cpp).
+HRESULT WINAPI bx_xtq_duplicate_handle(void* handle, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
     const auto queue = acquire_queue(handle);
-    return queue && queue->lanes[static_cast<uint32_t>(port)].dispatch(timeout);
+    if (!queue) return E_HANDLE;
+    try {
+        std::lock_guard lock(queues_mutex);
+        *out = add_handle(queue);
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+}
+
+HRESULT WINAPI bx_xtq_get_port(void* handle, Port port, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (port > Port::completion) return E_INVALIDARG;
+    const auto queue = acquire_queue(handle);
+    if (!queue) return E_HANDLE;
+    try {
+        std::lock_guard lock(queues_mutex);
+        const auto id = next_port_handle;
+        next_port_handle += 2;
+        port_handles.emplace(id, std::make_pair(queue, port));
+        *out = reinterpret_cast<void*>(id);
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+}
+
+HRESULT WINAPI bx_xtq_create_composite(void* work_port, void* completion_port, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    try {
+        std::lock_guard lock(queues_mutex);
+        const auto work = port_handles.find(reinterpret_cast<uintptr_t>(work_port));
+        const auto completion = port_handles.find(reinterpret_cast<uintptr_t>(completion_port));
+        if (work == port_handles.end() || completion == port_handles.end()) return E_HANDLE;
+        // Immediate lanes: never used, every submit and dispatch is forwarded.
+        auto queue = std::make_shared<Queue>(DispatchMode::immediate, DispatchMode::immediate);
+        queue->forward[0] = work->second.first;
+        queue->forward_port[0] = work->second.second;
+        queue->forward[1] = completion->second.first;
+        queue->forward_port[1] = completion->second.second;
+        *out = add_handle(queue);
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
 }
 
 HRESULT WINAPI XTaskQueueSubmitDelayedCallback(void* handle, Port port, uint32_t delay_ms, void* context,

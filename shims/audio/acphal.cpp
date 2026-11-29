@@ -9,44 +9,148 @@
 
 #include "bx_log.h"
 
+extern "C" void* WINAPI ApuMapApuAddress(uint32_t address);
+
 namespace {
 // IAcpHal (authorized GDK documentation; slot order derived from it): not a COM interface. Its
 // six methods are Connect(numCommands, numMessages), Disconnect(), SubmitCommand(command,
 // commandId, audioFrame, data, notification), PopMessage(ACP_MESSAGE*), GetNumMessages() and
-// Release(). BetterXen has no audio control processor: commands are accepted and logged once,
-// and no message ever arrives.
+// Release().
+//
+// BetterXen has no audio control processor. Every command completes at once and is
+// acknowledged the way titles wait for: message registrations take effect, a flowgraph load is
+// reported complete, a command submitted with an id gets a command-completed message, and a
+// notification word in the APU heap is set. SHAPE processing itself (XMA decoding, rate
+// conversion, mixing) is not done, so SHAPE voices stay silent; each command kind is logged once.
+// The acknowledgement behaviour, the command and message numbers and the 28-byte message layout
+// follow VIctory's audio module (GPL-3.0-or-later; see docs/research/upstream-registry.md).
+constexpr UINT32 kLoadFlowgraph = 1;
+constexpr UINT32 kRegisterMessages = 2;
+constexpr UINT32 kUnregisterMessages = 3;
+constexpr UINT32 kMessageFlowgraphCompleted = 0x02;
+constexpr UINT32 kMessageCommandCompleted = 0x10;
+constexpr UINT32 kMessageDisconnected = 0x80;
+constexpr UINT64 kAudioFramesPerSecond = 375;   // 128-sample frames at 48 kHz
+
+#pragma pack(push, 1)
+struct AcpMessage {
+    UINT32 kind;
+    UINT32 dropped;
+    UINT32 usec;
+    UINT8 data[16];
+};
+#pragma pack(pop)
+static_assert(sizeof(AcpMessage) == 28, "ACP_MESSAGE size");
+
 class AcpHal {
-    UINT32 commands_ = 0, messages_ = 0;
+    std::mutex lock_;
     bool connected_ = false;
+    UINT32 mask_ = 0;
+    UINT32 capacity_ = 0;
+    UINT32 dropped_ = 0;
+    UINT32 count_ = 0, head_ = 0;
+    AcpMessage* queue_ = nullptr;
+    LARGE_INTEGER start_{}, frequency_{};
+
+    UINT64 usec() const {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        return static_cast<UINT64>(now.QuadPart - start_.QuadPart) * 1000000ull / static_cast<UINT64>(frequency_.QuadPart);
+    }
+    // Queues a registered message; a full queue drops it and counts it in the next one that fits.
+    void post(UINT32 kind, const void* data, size_t size) {
+        if (!(mask_ & kind) || !queue_) return;
+        if (count_ >= capacity_) {
+            if (dropped_ != UINT32_MAX) ++dropped_;
+            return;
+        }
+        AcpMessage& m = queue_[(head_ + count_) % capacity_];
+        m = {};
+        m.kind = kind;
+        m.dropped = dropped_;
+        dropped_ = 0;
+        m.usec = static_cast<UINT32>(usec());
+        if (data && size) std::memcpy(m.data, data, size > sizeof(m.data) ? sizeof(m.data) : size);
+        ++count_;
+    }
+
 public:
     virtual HRESULT WINAPI Connect(UINT32 num_commands, UINT32 num_messages) {
+        if (num_commands == 0) return E_INVALIDARG;
+        std::lock_guard<std::mutex> guard(lock_);
         if (connected_) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-        commands_ = num_commands;
-        messages_ = num_messages;
+        delete[] queue_;
+        queue_ = num_messages ? new (std::nothrow) AcpMessage[num_messages] : nullptr;
+        if (num_messages && !queue_) return E_OUTOFMEMORY;
+        capacity_ = num_messages;
+        count_ = head_ = dropped_ = 0;
+        QueryPerformanceFrequency(&frequency_);
+        QueryPerformanceCounter(&start_);
         connected_ = true;
-        char detail[96];
-        std::snprintf(detail, sizeof(detail), "commands=%u messages=%u (no ACP processing)", num_commands, num_messages);
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "commands=%u messages=%u (commands are acknowledged, SHAPE is not processed)",
+                      num_commands, num_messages);
         bx_log_emit(BX_LOG_INFO, "acphal", "connect", detail);
         return S_OK;
     }
     virtual HRESULT WINAPI Disconnect() {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (!connected_) return E_FAIL;
+        post(kMessageDisconnected, nullptr, 0);
         connected_ = false;
         return S_OK;
     }
-    virtual HRESULT WINAPI SubmitCommand(UINT32 command, UINT64, UINT32, const void*, UINT32) {
+    virtual HRESULT WINAPI SubmitCommand(UINT32 command, UINT64 id, UINT32, const void* data, UINT32 notification) {
+        static LONG64 seen = 0;
+        if (command < 64 && !(InterlockedOr64(&seen, 1ll << command) & (1ll << command))) {
+            char detail[112];
+            std::snprintf(detail, sizeof(detail), "first command of type %u: acknowledged%s", command,
+                          command >= 1 && command <= 3 ? "" : ", not carried out (no SHAPE processing)");
+            bx_log_emit(command >= 1 && command <= 3 ? BX_LOG_INFO : BX_LOG_WARN, "acphal", "submit_command", detail);
+        }
+        std::lock_guard<std::mutex> guard(lock_);
         if (!connected_) return E_UNEXPECTED;
-        static LONG logged = 0;
-        if (InterlockedIncrement(&logged) == 1) {
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), "first command type %u accepted; ACP commands are not processed", command);
-            bx_log_emit(BX_LOG_WARN, "acphal", "submit_command", detail);
+        auto word = [data](size_t at) {
+            UINT32 value = 0;
+            if (data) std::memcpy(&value, static_cast<const UINT8*>(data) + at * 4, sizeof(value));
+            return value;
+        };
+        if (command == kRegisterMessages) mask_ |= word(0);
+        else if (command == kUnregisterMessages) mask_ &= ~word(0);
+        else if (command == kLoadFlowgraph) {
+            const UINT32 flowgraph = word(1);
+            post(kMessageFlowgraphCompleted, &flowgraph, sizeof(flowgraph));
+        }
+        if (id != 0) {
+            UINT8 done[16];
+            const UINT32 frame = static_cast<UINT32>(usec() * kAudioFramesPerSecond / 1000000ull);
+            std::memcpy(done, &command, 4);
+            std::memcpy(done + 4, &id, 8);
+            std::memcpy(done + 12, &frame, 4);
+            post(kMessageCommandCompleted, done, sizeof(done));
+        }
+        if (notification != 0) {
+            if (void* target = ApuMapApuAddress(notification)) {
+                const UINT32 one = 1;
+                std::memcpy(target, &one, sizeof(one));
+            }
         }
         return S_OK;
     }
-    virtual bool WINAPI PopMessage(void*) { return false; }
-    virtual UINT32 WINAPI GetNumMessages() { return 0; }
+    virtual bool WINAPI PopMessage(void* out) {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (!count_) return false;
+        if (out) std::memcpy(out, &queue_[head_], sizeof(AcpMessage));
+        head_ = (head_ + 1) % capacity_;
+        --count_;
+        return true;
+    }
+    virtual UINT32 WINAPI GetNumMessages() {
+        std::lock_guard<std::mutex> guard(lock_);
+        return count_;
+    }
     virtual void WINAPI Release() { delete this; }
-    virtual ~AcpHal() = default;
+    virtual ~AcpHal() { delete[] queue_; }
 };
 
 // Sorted synthetic address ranges. Zero is reserved for failed lookups.

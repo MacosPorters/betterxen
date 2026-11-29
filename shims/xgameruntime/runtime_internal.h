@@ -85,6 +85,10 @@ HRESULT WINAPI create_container(void* self, void* provider, const char* name, vo
 void WINAPI close_container(void* self, void* container);
 HRESULT WINAPI enumerate_container_info(void* self, void* provider, void* context,
                                         GameSaveContainerInfoCallback callback);
+HRESULT WINAPI get_container_info(void* self, void* provider, const char* name, void* context,
+                                  GameSaveContainerInfoCallback callback);
+HRESULT WINAPI enumerate_container_info_by_name(void* self, void* provider, const char* prefix, void* context,
+                                                GameSaveContainerInfoCallback callback);
 HRESULT WINAPI read_blob_data(void* self, void* container, const char** names, uint32_t* count, size_t size,
                               void* blobs);
 HRESULT WINAPI read_blob_data_async(void* self, void* container, const char** names, uint32_t count, void* async);

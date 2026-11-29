@@ -841,7 +841,34 @@ HRESULT WINAPI read_blob_data_result(void*, void* async, size_t size, void* blob
     });
 }
 
+namespace {
+// name == nullptr: every container; exact: the container called `name`; otherwise: containers
+// whose name starts with `name`.
+HRESULT enumerate_containers_filtered(void* provider, const char* name, bool exact, void* context,
+                                      GameSaveContainerInfoCallback callback);
+} // namespace
+
+// XGameSaveGetContainerInfo: the callback gets the named container's info, or is not called
+// when no such container exists (the call still succeeds; inferred, see the PR notes).
+HRESULT WINAPI get_container_info(void*, void* provider, const char* name, void* context,
+                                  GameSaveContainerInfoCallback callback) {
+    if (!name) return E_INVALIDARG;
+    return enumerate_containers_filtered(provider, name, true, context, callback);
+}
+
+// XGameSaveEnumerateContainerInfoByName: containers whose name starts with the prefix.
+HRESULT WINAPI enumerate_container_info_by_name(void*, void* provider, const char* prefix, void* context,
+                                                GameSaveContainerInfoCallback callback) {
+    return enumerate_containers_filtered(provider, prefix ? prefix : "", false, context, callback);
+}
+
 HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, GameSaveContainerInfoCallback callback) {
+    return enumerate_containers_filtered(provider, nullptr, false, context, callback);
+}
+
+namespace {
+HRESULT enumerate_containers_filtered(void* provider, const char* name, bool exact, void* context,
+                                      GameSaveContainerInfoCallback callback) {
     if (!callback) return E_INVALIDARG;
     const auto typed = reinterpret_cast<ContainerInfoCallback>(callback);
     const auto generation = active_runtime_generation();
@@ -864,6 +891,10 @@ HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, Ga
     std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
     // No lock is held here, so the callback may call back into XGameSave.
     for (const auto& data : list) {
+        if (name) {
+            const std::string wanted(name);
+            if (exact ? data.name != wanted : data.name.compare(0, wanted.size(), wanted) != 0) continue;
+        }
         const ContainerInfo info{data.name.c_str(), data.display_name.c_str(),
                                  static_cast<uint32_t>(data.blobs.size()), data.total_size,
                                  static_cast<time_t>(data.last_modified), false};
@@ -871,6 +902,7 @@ HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, Ga
     }
     return S_OK;
 }
+} // namespace
 
 // Synchronous public slots. Each one runs the async operation above on the process task
 // queue (a null XAsyncBlock queue) and waits. syncOnDemand is passed through and has no

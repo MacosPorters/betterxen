@@ -37,6 +37,9 @@ HRESULT WINAPI XTaskQueueSubmitCallback(void*, bx::gdk::Port, void*, void (CALLB
 HRESULT WINAPI XTaskQueueSubmitDelayedCallback(void*, bx::gdk::Port, uint32_t, void*,
                                                            void (CALLBACK*)(void*, bool));
 bool WINAPI XTaskQueueGetCurrentProcessTaskQueue(void**);
+HRESULT WINAPI bx_xtq_duplicate_handle(void*, void**);
+HRESULT WINAPI bx_xtq_get_port(void*, bx::gdk::Port, void**);
+HRESULT WINAPI bx_xtq_create_composite(void*, void*, void**);
 
 HRESULT WINAPI XAsyncGetStatus(void*, bool);
 HRESULT WINAPI XAsyncGetResultSize(void*, size_t*);
@@ -45,6 +48,8 @@ void WINAPI XAsyncCancel(void*);
 HRESULT WINAPI XUserAddAsync(uint32_t, void*);
 HRESULT WINAPI XUserAddResult(void*, void**);
 void WINAPI XUserCloseHandle(void*);
+HRESULT WINAPI bx_xuser_duplicate_handle(void*, void**);
+bool WINAPI bx_xuser_is_handle(void*);
 HRESULT WINAPI XUserGetId(void*, uint64_t*);
 HRESULT WINAPI XUserGetGamertag(void*, uint32_t, size_t, char*, size_t*);
 HRESULT WINAPI XUserGetTokenAndSignatureAsync(void*, uint32_t, const char*, const char*, size_t, const void*, size_t,
@@ -176,6 +181,32 @@ HRESULT WINAPI core_async_get_result_size(void*, void* async, size_t* size) {
 void WINAPI core_async_cancel(void*, void* async) {
     XAsyncCancel(async);
 }
+// XAsyncRun: the title's work callback runs on the block's work port and its return value
+// completes the block (no result payload).
+struct AsyncRunOp final : bx::gdk::AsyncOp {
+    using Work = HRESULT (CALLBACK*)(void*);
+    Work work;
+    void* block;
+    AsyncRunOp(Work work, void* block) : work(work), block(block) {}
+    uint32_t kind() const override { return 0x4E5552u; }   // "RUN"
+    HRESULT execute() override { return work(block); }
+    size_t result_size() const override { return 0; }
+};
+HRESULT WINAPI core_async_run(void*, void* async, AsyncRunOp::Work work) {
+    if (!async || !work) return E_INVALIDARG;
+    auto op = std::unique_ptr<bx::gdk::AsyncOp>(new (std::nothrow) AsyncRunOp(work, async));
+    if (!op) return E_OUTOFMEMORY;
+    return bx::gdk::begin_async_op(async, std::move(op));
+}
+HRESULT WINAPI core_tq_create_composite(void*, void* work_port, void* completion_port, void** out) {
+    return bx_xtq_create_composite(work_port, completion_port, out);
+}
+HRESULT WINAPI core_tq_get_port(void*, void* queue, Port port, void** out) {
+    return bx_xtq_get_port(queue, port, out);
+}
+HRESULT WINAPI core_tq_duplicate(void*, void* queue, void** out) {
+    return bx_xtq_duplicate_handle(queue, out);
+}
 HRESULT WINAPI core_tq_create(void*, DispatchMode work, DispatchMode comp, void** out) {
     return XTaskQueueCreate(work, comp, out);
 }
@@ -220,7 +251,11 @@ const std::array<const void*, 36> kCoreVtbl = [] {
     v[3] = reinterpret_cast<const void*>(&core_async_get_status);
     v[4] = reinterpret_cast<const void*>(&core_async_get_result_size);
     v[5] = reinterpret_cast<const void*>(&core_async_cancel);
+    v[6] = reinterpret_cast<const void*>(&core_async_run);
     v[12] = reinterpret_cast<const void*>(&core_tq_create);
+    v[13] = reinterpret_cast<const void*>(&core_tq_create_composite);
+    v[14] = reinterpret_cast<const void*>(&core_tq_get_port);
+    v[15] = reinterpret_cast<const void*>(&core_tq_duplicate);
     v[16] = reinterpret_cast<const void*>(&core_tq_dispatch);
     v[17] = reinterpret_cast<const void*>(&core_tq_close);
     v[18] = reinterpret_cast<const void*>(&core_tq_submit);
@@ -433,8 +468,16 @@ std::unordered_set<uint64_t> user_event_tokens;
 void WINAPI user_close_handle(void*, void* h) {
     XUserCloseHandle(h);
 }
+HRESULT WINAPI user_duplicate_handle(void*, void* user, void** out) {
+    const HRESULT hr = bx_xuser_duplicate_handle(user, out);
+    bx_log_emit(SUCCEEDED(hr) ? BX_LOG_INFO : BX_LOG_WARN, "xgameruntime", "XUserDuplicateHandle",
+                SUCCEEDED(hr) ? "duplicate handle for the offline user" : "invalid user handle");
+    return hr;
+}
 int32_t WINAPI user_compare(void*, void* u1, void* u2) {
     if (u1 == u2) return 0;
+    // One offline user: every valid handle (duplicates included) names the same user.
+    if (bx_xuser_is_handle(u1) && bx_xuser_is_handle(u2)) return 0;
     return reinterpret_cast<uintptr_t>(u1) < reinterpret_cast<uintptr_t>(u2) ? -1 : 1;
 }
 HRESULT WINAPI user_get_max_users(void*, uint32_t* max_users) {
@@ -517,6 +560,7 @@ HRESULT WINAPI user_get_gamertag(void*, void* user, uint32_t comp, size_t sz, ch
 
 const std::array<const void*, 64> kUserVtbl = [] {
     auto v = make_default_vtbl<64>();
+    v[3] = reinterpret_cast<const void*>(&user_duplicate_handle);
     v[4] = reinterpret_cast<const void*>(&user_close_handle);
     v[5] = reinterpret_cast<const void*>(&user_compare);
     v[6] = reinterpret_cast<const void*>(&user_get_max_users);
@@ -742,8 +786,6 @@ BX_HR(gs_quota_result, "IXGameSaveImpl", 9, "XGameSaveGetRemainingQuotaResult")
 BX_HR(gs_delete, "IXGameSaveImpl", 10, "XGameSaveDeleteContainer")
 BX_HR(gs_delete_async, "IXGameSaveImpl", 11, "XGameSaveDeleteContainerAsync")
 BX_HR(gs_delete_result, "IXGameSaveImpl", 12, "XGameSaveDeleteContainerResult")
-BX_HR(gs_container_info, "IXGameSaveImpl", 13, "XGameSaveGetContainerInfo")
-BX_HR(gs_enum_by_name, "IXGameSaveImpl", 15, "XGameSaveEnumerateContainerInfoByName")
 BX_HR(gs_enum_blobs, "IXGameSaveImpl", 18, "XGameSaveEnumerateBlobInfo")
 BX_HR(gs_enum_blobs_by_name, "IXGameSaveImpl", 19, "XGameSaveEnumerateBlobInfoByName")
 BX_HR(gs_blob_delete, "IXGameSaveImpl", 26, "XGameSaveSubmitBlobDelete")
@@ -851,9 +893,9 @@ const std::array<const void*, 33> kGameSaveVtbl = [] {
     v[10] = reinterpret_cast<const void*>(&gs_delete);
     v[11] = reinterpret_cast<const void*>(&gs_delete_async);
     v[12] = reinterpret_cast<const void*>(&gs_delete_result);
-    v[13] = reinterpret_cast<const void*>(&gs_container_info);
+    v[13] = reinterpret_cast<const void*>(&get_container_info);
     v[14] = reinterpret_cast<const void*>(&enumerate_container_info);
-    v[15] = reinterpret_cast<const void*>(&gs_enum_by_name);
+    v[15] = reinterpret_cast<const void*>(&enumerate_container_info_by_name);
     v[16] = reinterpret_cast<const void*>(&create_container);
     v[17] = reinterpret_cast<const void*>(&close_container);
     v[18] = reinterpret_cast<const void*>(&gs_enum_blobs);

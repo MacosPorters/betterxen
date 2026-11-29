@@ -643,6 +643,21 @@ HRESULT WINAPI XUserAddResult(AsyncBlock* block, void** out) {
     return result;
 }
 
+// Not exported: XUserDuplicateHandle is reached through IXUser (com_dispatch.cpp). A duplicate is
+// a new handle to the same (single, offline) user; each handle is closed separately.
+HRESULT WINAPI bx_xuser_duplicate_handle(void* user, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    std::lock_guard lock(state_mutex);
+    if (!users.contains(user)) return runtime_invalid_handle;
+    return create_handle(users, out);
+}
+
+bool WINAPI bx_xuser_is_handle(void* user) {
+    std::lock_guard lock(state_mutex);
+    return users.contains(user);
+}
+
 void WINAPI XUserCloseHandle(void* user) {
     std::lock_guard lock(state_mutex);
     users.erase(user);
