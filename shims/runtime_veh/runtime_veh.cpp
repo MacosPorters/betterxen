@@ -1,3 +1,4 @@
+#include <mutex>
 #include <windows.h>
 #include <tlhelp32.h>
 #include <atomic>
@@ -1340,6 +1341,39 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_BREAKPOINT || code == kStatusAssertionFailure) {
         log_breakpoint(*ep->ExceptionRecord);
+        // LOCAL DIAGNOSTIC (BX_CONTINUE_ASSERTS=1): a title's continuable assert is an int3 followed
+        // by code that carries on. Step over the int3 in the main executable instead of letting
+        // the crash reporter end the process. Each address is logged once.
+        static const bool continue_asserts = [] {
+            char v[4];
+            const DWORD n = GetEnvironmentVariableA("BX_CONTINUE_ASSERTS", v, sizeof(v));
+            return n > 0 && n < sizeof(v) && v[0] == '1';
+        }();
+        if (continue_asserts && code == EXCEPTION_BREAKPOINT) {
+            const auto at = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+            const auto exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+            MEMORY_BASIC_INFORMATION region{};
+            if (VirtualQuery(reinterpret_cast<void*>(at), &region, sizeof(region)) &&
+                reinterpret_cast<uintptr_t>(region.AllocationBase) == exe && *reinterpret_cast<const uint8_t*>(at) == 0xCC) {
+                static std::mutex seen_lock;
+                static uintptr_t seen[256];
+                static size_t seen_count = 0;
+                bool first = true;
+                {
+                    std::lock_guard<std::mutex> guard(seen_lock);
+                    for (size_t i = 0; i < seen_count; ++i) first = first && seen[i] != at;
+                    if (first && seen_count < 256) seen[seen_count++] = at;
+                }
+                if (first) {
+                    char detail[96];
+                    std::snprintf(detail, sizeof(detail), "title assert at rva 0x%llx stepped over",
+                                  static_cast<unsigned long long>(at - exe));
+                    bx_log_emit(BX_LOG_WARN, "runtime_veh", "assert_continued", detail);
+                }
+                ep->ContextRecord->Rip = at + 1;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION) {

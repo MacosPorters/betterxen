@@ -1,3 +1,4 @@
+#include <cstring>
 #include <windows.h>
 
 #include <cstdint>
@@ -848,6 +849,41 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
             publish(view);
         }
         i = j;
+    }
+    return TRUE;
+}
+
+/* Writes `size` bytes of `data` into physical pages, starting `offset` bytes into the first page
+   (DirectStorage DestinationIsPhysicalPages). `pages` holds the page numbers
+   XMemAllocatePhysicalPages returned (4 KiB frame numbers, a multiple of 16 per 64 KiB page); a
+   64 KiB page index (the number divided by 16) is accepted as well. Each page is written through
+   a short-lived view of its block's section, so the memory is the same wherever the page is
+   mapped. Returns FALSE (SetLastError) when a page is unknown or a view cannot be made. */
+extern "C" BOOL bx_xmem_write_physical_pages(const ULONG_PTR* pages, SIZE_T count, SIZE_T offset, const void* data,
+                                             SIZE_T size) {
+    if (!pages || !data || offset >= small_page || offset + size > count * small_page) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    Lock lock;
+    const auto* in = static_cast<const BYTE*>(data);
+    SIZE_T done = 0;
+    for (SIZE_T i = 0; done < size; ++i) {
+        Page* page = find_page(pages[i]);
+        if (!page) page = find_page(pages[i] * kFramesPerPage);
+        if (!page) {
+            SetLastError(ERROR_INVALID_ADDRESS);
+            return FALSE;
+        }
+        const SIZE_T start = i == 0 ? offset : 0;
+        const SIZE_T chunk = (small_page - start) < (size - done) ? (small_page - start) : (size - done);
+        const ULONG64 at = page_offset(page);
+        void* view = MapViewOfFile(page->block->section, FILE_MAP_WRITE, static_cast<DWORD>(at >> 32),
+                                   static_cast<DWORD>(at), small_page);
+        if (!view) return FALSE;
+        std::memcpy(static_cast<BYTE*>(view) + start, in + done, chunk);
+        UnmapViewOfFile(view);
+        done += chunk;
     }
     return TRUE;
 }

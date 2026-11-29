@@ -493,7 +493,44 @@ bool dstorage_trace_enabled() {
     return on;
 }
 
+/* Physical-page destinations: the request is fulfilled into a temporary buffer, which xmem then
+   writes into the pages (bx_xmem_write_physical_pages). */
+CopyResult fulfill_to_pages(HANDLE file, const Request& request) {
+    using WritePages = BOOL (*)(const ULONG_PTR*, SIZE_T, SIZE_T, const void*, SIZE_T);
+    static const WritePages write_pages = [] {
+        const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+        return xmem ? reinterpret_cast<WritePages>(reinterpret_cast<void*>(GetProcAddress(xmem, "bx_xmem_write_physical_pages")))
+                    : nullptr;
+    }();
+    const DWORD out = request.compression == compression_zlib ? request.output_size : request.size;
+    CopyResult result{E_NOTIMPL, false};
+    void* staging = write_pages && out ? HeapAlloc(GetProcessHeap(), 0, out) : nullptr;
+    if (staging) {
+        Request staged = request;
+        staged.destination = staging;
+        staged.destination_pages = nullptr;
+        result = fulfill_request(file, staged);
+        if (SUCCEEDED(result.hr) &&
+            !write_pages(request.destination_pages, request.destination_page_count, request.destination_page_offset, staging, out)) {
+            result.hr = HRESULT_FROM_WIN32(GetLastError());
+        }
+        HeapFree(GetProcessHeap(), 0, staging);
+    } else if (write_pages) {
+        result.hr = E_OUTOFMEMORY;
+    }
+    static std::atomic<UINT> logged{0};
+    if (logged.fetch_add(1) < 8 || FAILED(result.hr)) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "request to %zu physical page(s) at offset %u, %lu bytes: hr=0x%08lx",
+                      request.destination_page_count, request.destination_page_offset, out, static_cast<unsigned long>(result.hr));
+        bx_log_emit(FAILED(result.hr) ? BX_LOG_WARN : BX_LOG_INFO, "xcrdapi", "dstorage_physical_pages", detail);
+    }
+    HeapFree(GetProcessHeap(), 0, request.destination_pages);
+    return result;
+}
+
 CopyResult fulfill(HANDLE file, const Request& request) {
+    if (request.destination_pages) return fulfill_to_pages(file, request);
     const CopyResult result = fulfill_request(file, request);
     if (!dstorage_trace_enabled() || request.resource) return result;
     static std::atomic<UINT> traced{0};
@@ -1573,10 +1610,27 @@ public:
             reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
             return;
         }
-        if (request->options & (kXboxRequestDestinationPagesBit | kXboxRequestSourcePagesBit)) {
-            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_physical_pages");
+        if (request->options & kXboxRequestSourcePagesBit) {
+            BX_VTABLE_STUB_LOG("IDStorageQueueX", 3u, "EnqueueRequest_source_physical_pages");
             reject(E_NOTIMPL, Kind::request, "EnqueueRequest");
             return;
+        }
+        // DestinationIsPhysicalPages (GDK dstorage_xs.h): +0x08 DestinationPageArray (64 KiB pages),
+        // +0x10 DestinationPageOffset (UINT16).
+        ULONG_PTR* pages = nullptr;
+        SIZE_T page_count = 0;
+        UINT32 page_offset = 0;
+        if (request->options & kXboxRequestDestinationPagesBit) {
+            page_offset = static_cast<UINT32>(request->destination_pad & 0xFFFF);
+            page_count = (page_offset + static_cast<SIZE_T>(request->destination_size) + 0xFFFF) / 0x10000;
+            const auto* array = static_cast<const ULONG_PTR*>(request->destination);
+            pages = array && page_count ? static_cast<ULONG_PTR*>(HeapAlloc(GetProcessHeap(), 0, page_count * sizeof(ULONG_PTR)))
+                                        : nullptr;
+            if (!pages) {
+                reject(array ? E_OUTOFMEMORY : E_INVALIDARG, Kind::request, "EnqueueRequest");
+                return;
+            }
+            std::memcpy(pages, array, page_count * sizeof(ULONG_PTR));
         }
         const bool zlib = (request->options & kXboxRequestCompressedBit) != 0;
         if (!request->destination || (zlib ? request->source_size >= request->destination_size
@@ -1588,6 +1642,9 @@ public:
         Request translated{};
         translated.destination = request->destination;
         translated.size = request->source_size;
+        translated.destination_pages = pages;
+        translated.destination_page_count = page_count;
+        translated.destination_page_offset = page_offset;
         if (zlib) {
             translated.compression = compression_zlib;
             translated.output_size = request->destination_size;

@@ -19,3 +19,4 @@ EXPORTS
     bx_xmem_release_charge_external
     bx_xmem_remap_guard_enter @18
     bx_xmem_remap_guard_leave @19
+    bx_xmem_write_physical_pages @20

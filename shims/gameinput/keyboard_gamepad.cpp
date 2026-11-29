@@ -1,6 +1,9 @@
 #include "keyboard_gamepad.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
@@ -188,8 +191,50 @@ void sample_stick(int left, int right, int down, int up, float& x, float& y) {
     }
 }
 
+/* LOCAL DIAGNOSTIC (not for review): BX_INPUT_SCRIPT="A@40,A@46,DOWN@50" presses a button for
+   300 ms at the given second after the first reading, regardless of window focus. Buttons: A B X Y
+   UP DOWN LEFT RIGHT MENU VIEW. Each press is logged. */
+uint32_t scripted_buttons() {
+    struct Press { uint32_t button; uint64_t at_ms; };
+    static std::vector<Press> presses = [] {
+        std::vector<Press> out;
+        char spec[512] = {};
+        if (!GetEnvironmentVariableA("BX_INPUT_SCRIPT", spec, sizeof(spec))) return out;
+        const struct { const char* name; uint32_t bit; } names[] = {
+            {"MENU", 0x1}, {"VIEW", 0x2}, {"A", 0x4}, {"B", 0x8}, {"X", 0x10}, {"Y", 0x20},
+            {"UP", 0x40}, {"DOWN", 0x80}, {"LEFT", 0x100}, {"RIGHT", 0x200}};
+        for (char* item = std::strtok(spec, ","); item; item = std::strtok(nullptr, ",")) {
+            char* at = std::strchr(item, '@');
+            if (!at) continue;
+            *at = 0;
+            for (const auto& n : names) {
+                if (std::strcmp(n.name, item) == 0) out.push_back({n.bit, static_cast<uint64_t>(std::atof(at + 1) * 1000)});
+            }
+        }
+        return out;
+    }();
+    if (presses.empty()) return 0;
+    static const uint64_t start = GetTickCount64();
+    static std::vector<bool> logged(presses.size(), false);
+    const uint64_t now = GetTickCount64() - start;
+    uint32_t buttons = 0;
+    for (size_t i = 0; i < presses.size(); ++i) {
+        if (now >= presses[i].at_ms && now < presses[i].at_ms + 300) {
+            buttons |= presses[i].button;
+            if (!logged[i]) {
+                logged[i] = true;
+                char detail[80];
+                std::snprintf(detail, sizeof(detail), "scripted press 0x%x at %.1f s", presses[i].button, now / 1000.0);
+                bx_log_emit(BX_LOG_INFO, "gameinput", "input_script", detail);
+            }
+        }
+    }
+    return buttons;
+}
+
 GamepadState sample_keyboard() {
     GamepadState state{};
+    state.buttons = scripted_buttons();
     if (!owns_foreground()) return state;
 
     constexpr struct KeyBinding { int key; uint32_t button; } buttons[] = {
@@ -205,7 +250,9 @@ GamepadState sample_keyboard() {
     state.right_trigger = pressed('C') ? 1.0f : 0.0f;
     sample_stick('A', 'D', 'S', 'W', state.left_x, state.left_y);
     sample_stick('J', 'L', 'K', 'I', state.right_x, state.right_y);
-    return owns_foreground() ? state : GamepadState{};
+    if (!owns_foreground()) state = GamepadState{};
+    state.buttons |= scripted_buttons();
+    return state;
 }
 
 struct Sample {

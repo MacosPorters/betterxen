@@ -56,6 +56,12 @@ struct Request {
     ID3D12Resource* resource = nullptr;
     UINT64 resource_offset = 0;
     DWORD output_size = 0;   // compression_zlib: bytes the stream inflates to at `destination`
+    // Xbox DestinationIsPhysicalPages: the result goes to these physical pages (owned by the
+    // request: HeapAlloc'd, freed when it is fulfilled), starting `destination_page_offset` bytes
+    // into the first; `destination` then only marks the request as having a destination.
+    ULONG_PTR* destination_pages = nullptr;
+    SIZE_T destination_page_count = 0;
+    UINT32 destination_page_offset = 0;
 };
 
 inline constexpr UINT compression_none = 0;
