@@ -11,6 +11,7 @@
 #include "console_formats.h"
 
 #include "xbox_facade.h"
+#include "console_translate.h"
 
 #include <atomic>
 #include <cstdio>
@@ -138,6 +139,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(bx_xbox_unwrap_as<ID3D12Resource>(resource),
                                                                host.of(desc, "CreateShaderResourceView"),
                                                                bx_xbox_host_cpu_handle(dest));
+    bx_console_note_srv(dest.ptr, bx_xbox_unwrap_as<ID3D12Resource>(resource), desc);
+    bx_console_mark_srv(dest.ptr, bx_xbox_unwrap_as<ID3D12Resource>(resource), desc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, ID3D12Resource* resource, ID3D12Resource* counter,
@@ -157,6 +160,11 @@ void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D
     bx_xbox_host<ID3D12Device>(self)->CreateRenderTargetView(bx_xbox_unwrap_as<ID3D12Resource>(resource),
                                                              host.of(desc, "CreateRenderTargetView"),
                                                              bx_xbox_host_cpu_handle(dest));
+    if (bx_console_translation_enabled()) {
+        DXGI_FORMAT f = desc ? bx_host_format(desc->Format) : DXGI_FORMAT_UNKNOWN;
+        if (f == DXGI_FORMAT_UNKNOWN && resource) f = bx_xbox_unwrap_as<ID3D12Resource>(resource)->GetDesc().Format;
+        bx_console_rtv_created(bx_xbox_host_cpu_handle(dest).ptr, f, bx_xbox_unwrap_as<ID3D12Resource>(resource));
+    }
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D12Resource* resource,
@@ -167,6 +175,11 @@ void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D
     bx_xbox_host<ID3D12Device>(self)->CreateDepthStencilView(bx_xbox_unwrap_as<ID3D12Resource>(resource),
                                                              host.of(desc, "CreateDepthStencilView"),
                                                              bx_xbox_host_cpu_handle(dest));
+    if (bx_console_translation_enabled()) {
+        DXGI_FORMAT f = desc ? bx_host_format(desc->Format) : DXGI_FORMAT_UNKNOWN;
+        if (f == DXGI_FORMAT_UNKNOWN && resource) f = bx_xbox_unwrap_as<ID3D12Resource>(resource)->GetDesc().Format;
+        bx_console_dsv_created(bx_xbox_host_cpu_handle(dest).ptr, f);
+    }
 }
 
 } // extern "C"

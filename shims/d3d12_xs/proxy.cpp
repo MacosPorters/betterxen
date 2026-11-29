@@ -559,6 +559,19 @@ HRESULT copy_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<ui
     return S_OK;
 }
 
+size_t bx_stream_payload(const std::vector<uint8_t>& stream, uint32_t type) {
+    size_t offset = 0;
+    while (offset + sizeof(SIZE_T) <= stream.size()) {
+        uint32_t raw = 0;
+        std::memcpy(&raw, &stream[offset], sizeof(raw));
+        const StreamSubobject* entry = find_subobject(raw);
+        if (!entry) return SIZE_MAX;
+        if (raw == type) return offset + entry->payload_offset;
+        offset += entry->record_size;
+    }
+    return SIZE_MAX;
+}
+
 HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreatePipelineState(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppv) {
     BX_D3D_TRACE("ID3D12Device2", "CreatePipelineState");
     if (!h_ID3D12Device2) {

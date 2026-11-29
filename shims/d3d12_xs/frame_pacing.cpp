@@ -10,7 +10,9 @@
  */
 #include "xbox_facade.h"
 
+#include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -43,6 +45,22 @@ UINT64 g_next_token = 1;
 UINT64 g_last_origin_token = 0;
 bool g_thread_started = false;
 
+/* Origin occurrences by token, for GetFrameStatisticsX (host QueryPerformanceCounter ticks). */
+struct OriginRecord {
+    UINT64 token = 0;
+    UINT64 signal_qpc = 0;
+    UINT64 wait_call_qpc = 0;
+    UINT64 wait_return_qpc = 0;
+};
+constexpr size_t kOriginRing = 256;
+OriginRecord g_origins[kOriginRing];
+
+UINT64 qpc_now() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return static_cast<UINT64>(t.QuadPart);
+}
+
 void close_ancillary(Scheduled& e) {
     for (UINT i = 0; i < e.ancillary_count; ++i) CloseHandle(e.ancillary[i]);
     e.ancillary_count = 0;
@@ -52,7 +70,13 @@ void signal(UINT type) {
     std::lock_guard<std::mutex> guard(g_lock);
     const Scheduled& e = g_events[type];
     if (!e.active) return;
-    if (type == kOrigin) g_last_origin_token = g_next_token++;
+    if (type == kOrigin) {
+        g_last_origin_token = g_next_token++;
+        OriginRecord& r = g_origins[g_last_origin_token % kOriginRing];
+        r = {};
+        r.token = g_last_origin_token;
+        r.signal_qpc = qpc_now();
+    }
     SetEvent(g_signal[type]);
     for (UINT i = 0; i < e.ancillary_count; ++i) SetEvent(e.ancillary[i]);
 }
@@ -156,6 +180,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void*, UINT type, UI
     }
     const UINT ancillary = waits ? waits->Count : 0;
     for (UINT i = 0; i < ancillary; ++i) handles[1 + i] = waits->pObjects[i];
+    const UINT64 wait_call = qpc_now();
     const DWORD result = WaitForMultipleObjects(1 + ancillary, handles, (flags & kWaitAll) != 0,
                                                 timeout_ms == kInfinite ? INFINITE : timeout_ms);
     const bool satisfied = result < WAIT_OBJECT_0 + 1 + ancillary;
@@ -166,8 +191,115 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void*, UINT type, UI
     if (type == kOrigin && token && (satisfied || (flags & kWaitProcessTokenOnTimeout))) {
         std::lock_guard<std::mutex> guard(g_lock);
         *token = satisfied ? g_last_origin_token : g_next_token++;
+        OriginRecord& r = g_origins[*token % kOriginRing];
+        if (r.token != *token) {
+            r = {};
+            r.token = *token;
+            r.signal_qpc = wait_call;
+        }
+        r.wait_call_qpc = wait_call;
+        r.wait_return_qpc = qpc_now();
     }
     return satisfied ? S_OK : S_FALSE;
+}
+
+/*
+ * GetFrameStatisticsX (structures from the authorized GDK header; semantics inferred, there is
+ * no documentation text for this call): one D3D12XBOX_FRAME_STATISTICS element per requested
+ * type, at most *pCount, with host QueryPerformanceCounter ticks for every time. There is no
+ * display here: the vertical sync and flip are reported one frame interval after the origin,
+ * and GPU durations as half an interval. Each first request per type set is logged.
+ */
+struct BxFrameStatistics {
+    UINT type;
+    UINT pad;
+    union {
+        struct { UINT length_us, period, flags; } interval;
+        struct { UINT event_type; UINT pad; UINT64 wait_call, signal, wait_return; UINT offset_us, signal_flags, stat_flags; } event;
+        struct { UINT64 context, origin, available, query; } input;
+        struct { UINT8 plane; UINT8 pad[7]; UINT64 write_complete, busy; } render;
+        struct { UINT8 plane, plane_count, view_count; UINT8 pad[5]; UINT64 call, queue, ret, gpu; UINT8 queued; UINT8 pad2;
+                 UINT16 swap_mask; UINT flags; } present;
+        struct { UINT8 plane; UINT8 pad[7]; UINT64 vsync, flip; FLOAT scanned; } display;
+        struct { UINT8 plane; UINT8 pad[7]; UINT64 busy_scaled; double factor; } power;
+    };
+};
+static_assert(sizeof(BxFrameStatistics) == 56, "D3D12XBOX_FRAME_STATISTICS size");
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_get_frame_statistics_x(void*, UINT64 token, UINT type_set, UINT* count,
+                                                                BxFrameStatistics* stats) {
+    BX_D3D_TRACE("XboxDevice", "GetFrameStatisticsX");
+    if (!count) return E_INVALIDARG;
+    const UINT capacity = *count;
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    OriginRecord origin;
+    UINT interval_us, period;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        origin = g_origins[token % kOriginRing];
+        interval_us = g_interval_us ? g_interval_us : 16667;
+        period = g_period ? g_period : 1;
+    }
+    const UINT64 now = qpc_now();
+    if (origin.token != token || !origin.signal_qpc) {
+        origin = {};
+        origin.token = token;
+        origin.signal_qpc = origin.wait_call_qpc = origin.wait_return_qpc = now;
+    }
+    const UINT64 frame_ticks = static_cast<UINT64>(freq.QuadPart) * interval_us * period / 1000000ull;
+    UINT written = 0;
+    auto next = [&](UINT type) -> BxFrameStatistics* {
+        if (!(type_set & type) || written >= capacity || !stats) return nullptr;
+        BxFrameStatistics* s = &stats[written++];
+        std::memset(s, 0, sizeof(*s));
+        s->type = type;
+        return s;
+    };
+    if (BxFrameStatistics* s = next(0x1)) {
+        s->interval.length_us = interval_us;
+        s->interval.period = period;
+    }
+    if (BxFrameStatistics* s = next(0x2)) {
+        s->event.event_type = kOrigin;
+        s->event.wait_call = origin.wait_call_qpc ? origin.wait_call_qpc : origin.signal_qpc;
+        s->event.signal = origin.signal_qpc;
+        s->event.wait_return = origin.wait_return_qpc ? origin.wait_return_qpc : origin.signal_qpc;
+    }
+    if (BxFrameStatistics* s = next(0x4)) {
+        s->power.busy_scaled = frame_ticks / 2;
+        s->power.factor = 1.0;
+    }
+    if (BxFrameStatistics* s = next(0x100)) {
+        s->render.write_complete = origin.signal_qpc + frame_ticks / 2;
+        s->render.busy = frame_ticks / 2;
+    }
+    if (BxFrameStatistics* s = next(0x1000)) {
+        s->present.plane_count = 1;
+        s->present.view_count = 1;
+        s->present.call = s->present.queue = s->present.ret = origin.signal_qpc + frame_ticks / 2;
+        s->present.gpu = frame_ticks / 2;
+        s->present.swap_mask = 1;
+    }
+    if (BxFrameStatistics* s = next(0x10000)) {
+        s->display.vsync = origin.signal_qpc + frame_ticks;
+        s->display.flip = origin.signal_qpc + frame_ticks;
+        s->display.scanned = 0.0f;
+    }
+    if (BxFrameStatistics* s = next(0x100000)) {
+        s->input.origin = origin.signal_qpc;
+        s->input.available = origin.signal_qpc;
+        s->input.query = origin.wait_return_qpc ? origin.wait_return_qpc : origin.signal_qpc;
+    }
+    *count = written;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 6) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "token=%llu type_set=0x%x capacity=%u written=%u (host clock, no display)",
+                      static_cast<unsigned long long>(token), type_set, capacity, written);
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "frame_statistics", detail);
+    }
+    return S_OK;
 }
 
 } // extern "C"
