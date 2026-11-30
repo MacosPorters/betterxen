@@ -67,6 +67,9 @@ bool bx_console_draw_rect_list(BxTranslated* translated, ID3D12GraphicsCommandLi
 int bx_console_debug_targets(ID3D12Resource** out, int max);
 
 /* placed_x.cpp: makes sure [va, va + size) of plain title memory has a host buffer behind it. */
+/* Writes a sampled console texture from title memory; returns the resource to view (a detiled
+   copy for tiled textures, otherwise `host`). */
+extern "C" ID3D12Resource* bx_xbox_upload_linear_texture(ID3D12Resource* host);
 extern "C" bool bx_xbox_back_title_buffer(ID3D12Device* device, uint64_t va, uint64_t size);
 
 /* Render-target bookkeeping, so translated pipelines are created with the bound formats. */

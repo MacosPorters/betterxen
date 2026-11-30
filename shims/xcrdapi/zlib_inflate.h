@@ -25,4 +25,7 @@ enum class BxInflateResult {
 /* Decodes `input` into exactly `output_size` bytes at `output`. */
 BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size);
 
+/* Decodes `input` into at most `capacity` bytes and reports how many the stream produced. */
+BxInflateResult bx_zlib_inflate_any(const uint8_t* input, size_t input_size, uint8_t* output, size_t capacity, size_t* produced);
+
 const char* bx_inflate_result_name(BxInflateResult result);

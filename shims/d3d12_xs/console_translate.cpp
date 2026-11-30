@@ -1153,7 +1153,8 @@ void bx_console_resolve(ID3D12Device* device, uint64_t table, const std::vector<
                 }
             }
         } else if (ok && use.first == 2 && v.kind == 2) {
-            device->CreateShaderResourceView(v.resource, v.has_srv_desc ? &v.srv : nullptr, host);
+            ID3D12Resource* viewed = bx_xbox_upload_linear_texture(v.resource);
+            device->CreateShaderResourceView(viewed, v.has_srv_desc ? &v.srv : nullptr, host);
             static std::atomic<int> shown{0};
             if (profile_on() && (shown.fetch_add(1) % 200) < 2) {
                 const D3D12_RESOURCE_DESC r = v.resource->GetDesc();

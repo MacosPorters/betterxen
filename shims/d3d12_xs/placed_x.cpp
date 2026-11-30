@@ -89,12 +89,130 @@ bool readable(const void* p, uint64_t size) {
     return true;
 }
 
+/* Bytes per texel of the uncompressed formats a linear console texture is uploaded for, or 0. */
+UINT linear_texel_bytes(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_A8_UNORM:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT: return 1;
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM: return 2;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return 4;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
+    default: return 0;
+    }
+}
+
+constexpr UINT kConsoleLayoutLinear = 0x100;   // D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR (GDK)
+
+bool linear_uploadable(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && static_cast<UINT>(desc.Layout) == kConsoleLayoutLinear &&
+           desc.DepthOrArraySize == 1 && linear_texel_bytes(desc.Format) != 0 &&
+           !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+}
+
+/* Bytes per element (texel, or 4x4 block for BCn) of the formats a tiled texture is uploaded for, or 0. */
+UINT element_bytes(DXGI_FORMAT f, bool* block) {
+    *block = false;
+    switch (f) {
+    case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+        *block = true; return 8;
+    case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+        *block = true; return 16;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R16G16_UNORM:
+        return 4;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+    case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R32G32_FLOAT: return 8;
+    default: return linear_texel_bytes(f);
+    }
+}
+
+/* The GDK's XG library, when it is the one loaded as xg_xs.dll (bx-cli stages it from the
+   collaborator's own GDK). BetterXen's xg_xs shim exports only the two functions titles import,
+   so XGComputeTexture2DLayout marks Microsoft's library. Its texture computer is used through
+   the documented XGTextureAddressComputer interface (GDK xg_xs.h): slot 0 AddRef, 1 Release,
+   3 GetResourceSizeBytes, 9 CopyFromSubresource. */
+struct XgComputer;
+struct XgComputerVtbl {
+    ULONG(__cdecl* AddRef)(XgComputer*);
+    ULONG(__cdecl* Release)(XgComputer*);
+    void* GetResourceLayout;
+    UINT64 (*GetResourceSizeBytes)(XgComputer*);
+    void* GetResourceBaseAlignmentBytes;
+    void* GetMipLevelOffsetBytes;
+    void* GetTexelElementOffsetBytes;
+    void* GetTexelCoordinate;
+    void* CopyIntoSubresource;
+    HRESULT(__cdecl* CopyFromSubresource)(XgComputer*, void* linear, UINT32 plane, UINT32 subresource, UINT32 sample,
+                                          const void* tiled_base, UINT32 row_pitch, UINT32 slice_pitch);
+};
+struct XgComputer { const XgComputerVtbl* vtbl; };
+using XgCreateTextureComputerFn = HRESULT(__cdecl*)(const D3D12_RESOURCE_DESC*, XgComputer**);
+
+/* Microsoft's XG takes an internal lock in its texture-computer creation and layout functions only
+   when XGEnableExclusiveLocking(TRUE) was called before any computer exists (GDK xg_xs.h). The
+   title creates computers on its loading threads and the shim on the render thread, so locking is
+   enabled when the device is created. BX_XG_LOCKING=0 leaves it off. */
+extern "C" void bx_xbox_xg_enable_locking() {
+    HMODULE xg = GetModuleHandleW(L"xg_xs.dll");
+    if (!xg) xg = LoadLibraryW(L"xg_xs.dll");
+    if (!xg || !GetProcAddress(xg, "XGComputeTexture2DLayout")) return;
+    char off[4] = {};
+    if (GetEnvironmentVariableA("BX_XG_LOCKING", off, sizeof(off)) && off[0] == '0') return;
+    using EnableFn = void(__cdecl*)(BOOL);
+    auto enable = reinterpret_cast<EnableFn>(reinterpret_cast<void*>(GetProcAddress(xg, "XGEnableExclusiveLocking")));
+    if (!enable) return;
+    enable(TRUE);
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "texture_detiling", "GDK XG library: exclusive locking enabled");
+}
+
+XgCreateTextureComputerFn gdk_xg() {
+    static const XgCreateTextureComputerFn fn = [] {
+        char off[4] = {};
+        if (GetEnvironmentVariableA("BX_DETILE", off, sizeof(off)) && off[0] == '0') {
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "texture_detiling", "BX_DETILE=0: detiling disabled");
+            return static_cast<XgCreateTextureComputerFn>(nullptr);
+        }
+        HMODULE xg = GetModuleHandleW(L"xg_xs.dll");
+        if (!xg) xg = LoadLibraryW(L"xg_xs.dll");
+        const bool microsoft = xg && GetProcAddress(xg, "XGComputeTexture2DLayout");
+        auto create = microsoft ? reinterpret_cast<XgCreateTextureComputerFn>(
+                                      reinterpret_cast<void*>(GetProcAddress(xg, "XGCreateTextureComputer")))
+                                : nullptr;
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "texture_detiling",
+                    create ? "GDK XG library loaded: console textures are detiled on upload"
+                           : "GDK XG library not loaded: only linear console textures are uploaded");
+        return create;
+    }();
+    return fn;
+}
+
+bool tiled_uploadable(const D3D12_RESOURCE_DESC& desc) {
+    bool block = false;
+    return gdk_xg() && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count <= 1 &&
+           element_bytes(desc.Format, &block) != 0 && !bx_is_console_only_format(desc.Format) &&
+           !(desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+}
+
 HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc, const char* method,
                     ID3D12Resource** out) {
     *out = nullptr;
     const bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     D3D12_HEAP_PROPERTIES heap{};
-    if (buffer) {
+    if (buffer || linear_uploadable(desc)) {   // CPU-writable: buffers are copied, linear textures written per texel row
         heap.Type = D3D12_HEAP_TYPE_CUSTOM;
         heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
         heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
@@ -134,6 +252,17 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         }
     } else {
         BX_STUB_LOG("d3d12_xs.dll", "CreatePlacedResourceX(texture contents)");
+        {   // LOCAL DIAGNOSTIC: the console layout of each placed texture
+            static std::atomic<int> shown{0};
+            if (shown.fetch_add(1) < 400) {
+                char d[200];
+                std::snprintf(d, sizeof(d), "texture layout=0x%x flags=0x%x %llux%u depth=%u mips=%u format=%d align=%llu",
+                              static_cast<unsigned>(desc.Layout), static_cast<unsigned>(desc.Flags),
+                              static_cast<unsigned long long>(desc.Width), desc.Height, desc.DepthOrArraySize, desc.MipLevels,
+                              static_cast<int>(desc.Format), static_cast<unsigned long long>(desc.Alignment));
+                bx_log_emit(BX_LOG_INFO, "d3d12_xs", "texture_layout", d);
+            }
+        }
     }
     if (!remember({resource, title_va, desc.Width, buffer, desc, 0})) {
         resource->Release();
@@ -363,6 +492,127 @@ void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT cou
         const uint64_t begin = r.va - g_shadows[i].title_va;
         copy_buffer(g_shadows[i], true, begin, begin + r.size);
     }
+}
+
+/* A linear console texture (mip 0) is written from title memory to its CPU-writable host texture,
+   at most every 50 ms per texture. Rows in title memory are 256-byte aligned, the layout xg_xs
+   reports for linear textures. Returns false when `host` is not such a texture. */
+/* A CPU-writable copy of a tiled texture's host resource, made the first time a translated pipeline
+   samples it; the title's own resource stays on its default heap. Keyed by host and title address. */
+ID3D12Resource* detiled_copy(ID3D12Resource* host, uint64_t title_va) {
+    struct Copy { uint64_t title_va; ID3D12Resource* copy; };
+    static std::mutex lock;
+    static std::unordered_map<const void*, Copy> copies;
+    std::lock_guard<std::mutex> guard(lock);
+    auto found = copies.find(host);
+    if (found != copies.end() && found->second.title_va == title_va) return found->second.copy;
+    ID3D12Device* device = nullptr;
+    if (FAILED(host->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return nullptr;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+    heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    const D3D12_RESOURCE_DESC desc = host->GetDesc();
+    ID3D12Resource* copy = nullptr;
+    const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       __uuidof(ID3D12Resource), reinterpret_cast<void**>(&copy));
+    device->Release();
+    if (FAILED(hr) || !copy) return nullptr;
+    if (found != copies.end()) found->second.copy->Release();
+    copies[host] = Copy{title_va, copy};
+    return copy;
+}
+
+ID3D12Resource* bx_xbox_upload_linear_texture(ID3D12Resource* host) {
+    Shadow shadow{};
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        size_t i = 0;
+        while (i < g_count && g_shadows[i].host != host) ++i;
+        if (i == g_count) return host;
+        shadow = g_shadows[i];
+    }
+    if (shadow.buffer) return host;
+    const bool tiled = tiled_uploadable(shadow.desc);
+    if (!tiled && !linear_uploadable(shadow.desc)) return host;
+    ID3D12Resource* target = host;
+    if (tiled) {
+        target = detiled_copy(host, shadow.title_va);
+        if (!target) return host;
+    }
+    static std::mutex lock;
+    static std::unordered_map<const void*, uint64_t> last;
+    const uint64_t now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        uint64_t& when = last[host];
+        if (when && now - when < (tiled ? 500u : 50u)) return target;
+        when = now;
+    }
+    if (tiled) {
+        XgComputer* computer = nullptr;
+        HRESULT hr = gdk_xg()(&shadow.desc, &computer);
+        UINT done = 0;
+        if (SUCCEEDED(hr) && computer) {
+            const UINT64 size = computer->vtbl->GetResourceSizeBytes(computer);
+            if (!readable(reinterpret_cast<const void*>(shadow.title_va), size)) {
+                hr = E_ACCESSDENIED;
+            } else if (FAILED(hr = target->Map(0, nullptr, nullptr))) {
+            } else {
+                bool block = false;
+                const UINT eb = element_bytes(shadow.desc.Format, &block);
+                const UINT mips = shadow.desc.MipLevels ? shadow.desc.MipLevels : 1;
+                const UINT slices = shadow.desc.DepthOrArraySize ? shadow.desc.DepthOrArraySize : 1;
+                std::vector<uint8_t> linear;
+                for (UINT slice = 0; slice < slices && SUCCEEDED(hr); ++slice) {
+                    for (UINT mip = 0; mip < mips && SUCCEEDED(hr); ++mip) {
+                        const UINT w = std::max<UINT>(1u, static_cast<UINT>(shadow.desc.Width >> mip));
+                        const UINT h = std::max<UINT>(1u, shadow.desc.Height >> mip);
+                        const UINT cols = block ? (w + 3) / 4 : w, rows = block ? (h + 3) / 4 : h;
+                        const UINT pitch = cols * eb, slice_pitch = pitch * rows;
+                        linear.resize(slice_pitch);
+                        const UINT sub = mip + slice * mips;
+                        hr = computer->vtbl->CopyFromSubresource(computer, linear.data(), 0, sub, 0,
+                                                                 reinterpret_cast<const void*>(shadow.title_va), pitch, slice_pitch);
+                        if (SUCCEEDED(hr)) hr = target->WriteToSubresource(sub, nullptr, linear.data(), pitch, slice_pitch);
+                        if (SUCCEEDED(hr)) ++done;
+                    }
+                }
+                target->Unmap(0, nullptr);
+            }
+            computer->vtbl->Release(computer);
+        }
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8 || FAILED(hr)) {
+            static std::atomic<int> failures{0};
+            if (SUCCEEDED(hr) || failures.fetch_add(1) < 16) {
+                char detail[200];
+                std::snprintf(detail, sizeof(detail), "tiled texture %llux%u layout=0x%x format=%d mips=%u: %u subresources, hr=0x%08lx",
+                              static_cast<unsigned long long>(shadow.desc.Width), shadow.desc.Height,
+                              static_cast<UINT>(shadow.desc.Layout), static_cast<int>(shadow.desc.Format), shadow.desc.MipLevels,
+                              done, static_cast<unsigned long>(hr));
+                bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "tiled_texture_upload", detail);
+            }
+        }
+        return target;
+    }
+    const UINT bpp = linear_texel_bytes(shadow.desc.Format);
+    const UINT pitch = static_cast<UINT>((shadow.desc.Width * bpp + 255) / 256 * 256);
+    const uint64_t bytes = static_cast<uint64_t>(pitch) * shadow.desc.Height;
+    if (!readable(reinterpret_cast<const void*>(shadow.title_va), bytes)) return host;
+    if (FAILED(host->Map(0, nullptr, nullptr))) return host;
+    const HRESULT hr = host->WriteToSubresource(0, nullptr, reinterpret_cast<const void*>(shadow.title_va), pitch,
+                                                static_cast<UINT>(bytes));
+    host->Unmap(0, nullptr);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 6 || FAILED(hr)) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "linear texture %llux%u format=%d pitch=%u from title 0x%llx: hr=0x%08lx",
+                      static_cast<unsigned long long>(shadow.desc.Width), shadow.desc.Height, static_cast<int>(shadow.desc.Format),
+                      pitch, static_cast<unsigned long long>(shadow.title_va), static_cast<unsigned long>(hr));
+        bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "linear_texture_upload", detail);
+    }
+    return host;
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {

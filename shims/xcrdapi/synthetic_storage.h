@@ -59,6 +59,7 @@ struct Request {
     // Xbox DestinationIsPhysicalPages: the result goes to these physical pages (the title's own
     // page array, read when the request executes), starting `destination_page_offset` bytes
     // into the first; `destination` then only marks the request as having a destination.
+    UINT bcpack_mode = 0;   // compression_bcpack: DSTORAGE_BCPACK_MODE (BCn format 1-7)
     ULONG_PTR* destination_pages = nullptr;
     SIZE_T destination_page_count = 0;
     UINT32 destination_page_offset = 0;

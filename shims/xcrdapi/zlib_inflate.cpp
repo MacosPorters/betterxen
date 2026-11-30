@@ -191,7 +191,7 @@ uint32_t adler32(const uint8_t* data, size_t size) {
 
 } // namespace
 
-BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) {
+BxInflateResult inflate_impl(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size, size_t* produced) {
     // RFC 1950 2.2: CMF (method 8 = deflate, window <= 32 KiB), FLG (check bits, no FDICT).
     if (!input || input_size < 6 || (!output && output_size)) return BxInflateResult::bad_header;
     const uint8_t cmf = input[0], flg = input[1];
@@ -225,7 +225,8 @@ BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t
         if (r != BxInflateResult::ok) return r;
         if (final_block) break;
     }
-    if (out.pos != out.size) return BxInflateResult::output_mismatch;
+    if (produced) *produced = out.pos;
+    else if (out.pos != out.size) return BxInflateResult::output_mismatch;
     // RFC 1950: the Adler-32 trailer follows the deflate data, byte-aligned, most significant first.
     in.align_to_byte();
     const size_t trailer = in.pos - static_cast<size_t>(in.count / 8);
@@ -233,7 +234,16 @@ BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t
     const uint8_t* t = in.data + trailer;
     const uint32_t expected = (static_cast<uint32_t>(t[0]) << 24) | (static_cast<uint32_t>(t[1]) << 16) |
                               (static_cast<uint32_t>(t[2]) << 8) | t[3];
-    return adler32(output, output_size) == expected ? BxInflateResult::ok : BxInflateResult::bad_checksum;
+    return adler32(output, out.pos) == expected ? BxInflateResult::ok : BxInflateResult::bad_checksum;
+}
+
+BxInflateResult bx_zlib_inflate(const uint8_t* input, size_t input_size, uint8_t* output, size_t output_size) {
+    return inflate_impl(input, input_size, output, output_size, nullptr);
+}
+
+BxInflateResult bx_zlib_inflate_any(const uint8_t* input, size_t input_size, uint8_t* output, size_t capacity, size_t* produced) {
+    *produced = 0;
+    return inflate_impl(input, input_size, output, capacity, produced);
 }
 
 const char* bx_inflate_result_name(BxInflateResult result) {

@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <unordered_set>
 #include <string>
 #include <cstdio>
 #include <cstring>
@@ -785,7 +786,13 @@ void dump_blob(const char* name, uint64_t hash, const char* part, const void* da
     if (!on || !data || !size) return;
     char hex[20];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
-    if (!std::strstr(hashes, hex)) return;
+    if (std::strcmp(hashes, "*") != 0 && !std::strstr(hashes, hex)) return;
+    {   // each hash once
+        static std::mutex seen_lock;
+        static std::unordered_set<uint64_t> seen;
+        std::lock_guard<std::mutex> guard(seen_lock);
+        if (!seen.insert(hash ^ static_cast<uint64_t>(part[0])).second) return;
+    }
     char path[640];
     std::snprintf(path, sizeof(path), "%s\\%s_%s.%s.bin", folder, hex, name, part);
     if (FILE* f = std::fopen(path, "wb")) {

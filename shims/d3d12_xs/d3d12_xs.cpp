@@ -79,7 +79,11 @@ extern "C" {
  * models (or one the host device answers); anything else fails with E_NOINTERFACE and a logged
  * IID.
  */
+extern "C" void bx_xbox_xg_enable_locking();
+
 HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv) {
+    static const bool xg_locking = (bx_xbox_xg_enable_locking(), true);
+    (void)xg_locking;
     if (!ppv) {
         return E_POINTER;
     }

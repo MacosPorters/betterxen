@@ -200,6 +200,8 @@ class Translator:
             mods = ""
             ops = split_ops(rest)
             # modifiers after operands (e.g. "0 idxen offset:12", "dmask:0xf dim:...")
+            if op.endswith("_e64") and re.search(r"\b(clamp|mul:|div:|op_sel|abs\()", rest):
+                raise Unsupported("modifier in %r" % line)
             handler = getattr(self, "i_" + op, None)
             if handler is None:
                 raise Unsupported("instruction %r" % line)
@@ -253,6 +255,10 @@ class Translator:
         self.sprov[r[1]] = ("imm", int(ops[1], 0) & 0xFFFFFFFF)
         self.emit("%s = %du;" % (self.dst(ops[0]), int(ops[1], 0) & 0xFFFFFFFF))
 
+    def i_s_lshl_b32(self, ops, line):
+        self.sprov[reg_range(ops[0])[1]] = ("unknown",)
+        self.emit("%s = %s << (%s & 31u);" % (self.dst(ops[0]), self.src(ops[1]), self.src(ops[2])))
+
     def i_s_bfe_u32(self, ops, line):
         pass   # masks the high half of a copied table pointer; provenance is unchanged
 
@@ -267,7 +273,14 @@ class Translator:
 
     def smem_load(self, ops, line, ndw):
         d = reg_range(ops[0])
-        table = self.table_of(ops[1])
+        try:
+            table = self.table_of(ops[1])
+        except Unsupported:
+            if ndw != 4:
+                raise
+            for i in range(ndw):
+                self.sprov[d[1] + i] = ("smp", ops[1])
+            return
         off = 0 if ops[2] == "null" else int(ops[2], 0)
         if table == "vbtable":
             prov = ("vb", off // 16)
@@ -398,6 +411,291 @@ class Translator:
         d = self.dst(ops[0])
         self.emit("%s = asuint(mad(%s, %s, asfloat(%s)));" % (d, self.src(ops[1], True), self.src(ops[2], True), d))
 
+    # ---- simple ALU, generated from (name, expression) tables ---------------------------------
+    def _vop2u(self, ops, expr):
+        a, b = self.src(ops[1]), self.src(ops[2])
+        self.emit("%s = %s;" % (self.dst(ops[0]), expr.format(a=a, b=b)))
+
+    def _vop2f(self, ops, expr):
+        a, b = self.src(ops[1], True), self.src(ops[2], True)
+        self.emit("%s = asuint(%s);" % (self.dst(ops[0]), expr.format(a=a, b=b)))
+
+    def _vop1f(self, ops, expr):
+        self.emit("%s = asuint(%s);" % (self.dst(ops[0]), expr.format(a=self.src(ops[1], True))))
+
+    def _sop2(self, ops, expr):
+        a, b = self.src(ops[1]), self.src(ops[2])
+        self.sprov[reg_range(ops[0])[1]] = ("unknown",)
+        self.emit("%s = %s;" % (self.dst(ops[0]), expr.format(a=a, b=b)))
+
+    def i_v_lshlrev_b32_e32(self, ops, line):
+        self._vop2u(ops, '({b} << ({a} & 31u))')
+
+    def i_v_lshlrev_b32_e64(self, ops, line):
+        self._vop2u(ops, '({b} << ({a} & 31u))')
+
+    def i_v_lshlrev_b32(self, ops, line):
+        self._vop2u(ops, '({b} << ({a} & 31u))')
+
+    def i_v_lshrrev_b32_e32(self, ops, line):
+        self._vop2u(ops, '({b} >> ({a} & 31u))')
+
+    def i_v_lshrrev_b32_e64(self, ops, line):
+        self._vop2u(ops, '({b} >> ({a} & 31u))')
+
+    def i_v_lshrrev_b32(self, ops, line):
+        self._vop2u(ops, '({b} >> ({a} & 31u))')
+
+    def i_v_ashrrev_i32_e32(self, ops, line):
+        self._vop2u(ops, '(uint)((int){b} >> ({a} & 31u))')
+
+    def i_v_ashrrev_i32_e64(self, ops, line):
+        self._vop2u(ops, '(uint)((int){b} >> ({a} & 31u))')
+
+    def i_v_ashrrev_i32(self, ops, line):
+        self._vop2u(ops, '(uint)((int){b} >> ({a} & 31u))')
+
+    def i_v_and_b32_e32(self, ops, line):
+        self._vop2u(ops, '({a} & {b})')
+
+    def i_v_and_b32_e64(self, ops, line):
+        self._vop2u(ops, '({a} & {b})')
+
+    def i_v_and_b32(self, ops, line):
+        self._vop2u(ops, '({a} & {b})')
+
+    def i_v_or_b32_e32(self, ops, line):
+        self._vop2u(ops, '({a} | {b})')
+
+    def i_v_or_b32_e64(self, ops, line):
+        self._vop2u(ops, '({a} | {b})')
+
+    def i_v_or_b32(self, ops, line):
+        self._vop2u(ops, '({a} | {b})')
+
+    def i_v_xor_b32_e32(self, ops, line):
+        self._vop2u(ops, '({a} ^ {b})')
+
+    def i_v_xor_b32_e64(self, ops, line):
+        self._vop2u(ops, '({a} ^ {b})')
+
+    def i_v_xor_b32(self, ops, line):
+        self._vop2u(ops, '({a} ^ {b})')
+
+    def i_v_sub_nc_u32_e32(self, ops, line):
+        self._vop2u(ops, '({a} - {b})')
+
+    def i_v_sub_nc_u32_e64(self, ops, line):
+        self._vop2u(ops, '({a} - {b})')
+
+    def i_v_sub_nc_u32(self, ops, line):
+        self._vop2u(ops, '({a} - {b})')
+
+    def i_v_subrev_nc_u32_e32(self, ops, line):
+        self._vop2u(ops, '({b} - {a})')
+
+    def i_v_subrev_nc_u32_e64(self, ops, line):
+        self._vop2u(ops, '({b} - {a})')
+
+    def i_v_subrev_nc_u32(self, ops, line):
+        self._vop2u(ops, '({b} - {a})')
+
+    def i_v_mul_u32_u24_e32(self, ops, line):
+        self._vop2u(ops, '(({a} & 0xffffffu) * ({b} & 0xffffffu))')
+
+    def i_v_mul_u32_u24_e64(self, ops, line):
+        self._vop2u(ops, '(({a} & 0xffffffu) * ({b} & 0xffffffu))')
+
+    def i_v_mul_u32_u24(self, ops, line):
+        self._vop2u(ops, '(({a} & 0xffffffu) * ({b} & 0xffffffu))')
+
+    def i_v_min_u32_e32(self, ops, line):
+        self._vop2u(ops, 'min({a}, {b})')
+
+    def i_v_min_u32_e64(self, ops, line):
+        self._vop2u(ops, 'min({a}, {b})')
+
+    def i_v_min_u32(self, ops, line):
+        self._vop2u(ops, 'min({a}, {b})')
+
+    def i_v_max_u32_e32(self, ops, line):
+        self._vop2u(ops, 'max({a}, {b})')
+
+    def i_v_max_u32_e64(self, ops, line):
+        self._vop2u(ops, 'max({a}, {b})')
+
+    def i_v_max_u32(self, ops, line):
+        self._vop2u(ops, 'max({a}, {b})')
+
+    def i_v_mul_lo_u32_e32(self, ops, line):
+        self._vop2u(ops, '({a} * {b})')
+
+    def i_v_mul_lo_u32_e64(self, ops, line):
+        self._vop2u(ops, '({a} * {b})')
+
+    def i_v_mul_lo_u32(self, ops, line):
+        self._vop2u(ops, '({a} * {b})')
+
+    def i_v_mul_hi_u32_e32(self, ops, line):
+        self._vop2u(ops, '(uint)(((uint64_t){a} * (uint64_t){b}) >> 32)')
+
+    def i_v_mul_hi_u32_e64(self, ops, line):
+        self._vop2u(ops, '(uint)(((uint64_t){a} * (uint64_t){b}) >> 32)')
+
+    def i_v_mul_hi_u32(self, ops, line):
+        self._vop2u(ops, '(uint)(((uint64_t){a} * (uint64_t){b}) >> 32)')
+
+    def i_v_max_f32_e64(self, ops, line):
+        self._vop2f(ops, 'max({a}, {b})')
+
+    def i_v_min_f32_e64(self, ops, line):
+        self._vop2f(ops, 'min({a}, {b})')
+
+    def i_v_sub_f32_e64(self, ops, line):
+        self._vop2f(ops, '({a} - {b})')
+
+    def i_v_subrev_f32_e32(self, ops, line):
+        self._vop2f(ops, '({b} - {a})')
+
+    def i_v_subrev_f32_e64(self, ops, line):
+        self._vop2f(ops, '({b} - {a})')
+
+    def i_v_rcp_f32_e32(self, ops, line):
+        self._vop1f(ops, '(1.0f / {a})')
+
+    def i_v_rcp_f32_e64(self, ops, line):
+        self._vop1f(ops, '(1.0f / {a})')
+
+    def i_v_rsq_f32_e32(self, ops, line):
+        self._vop1f(ops, 'rsqrt({a})')
+
+    def i_v_rsq_f32_e64(self, ops, line):
+        self._vop1f(ops, 'rsqrt({a})')
+
+    def i_v_sqrt_f32_e32(self, ops, line):
+        self._vop1f(ops, 'sqrt({a})')
+
+    def i_v_sqrt_f32_e64(self, ops, line):
+        self._vop1f(ops, 'sqrt({a})')
+
+    def i_v_floor_f32_e32(self, ops, line):
+        self._vop1f(ops, 'floor({a})')
+
+    def i_v_floor_f32_e64(self, ops, line):
+        self._vop1f(ops, 'floor({a})')
+
+    def i_v_fract_f32_e32(self, ops, line):
+        self._vop1f(ops, 'frac({a})')
+
+    def i_v_fract_f32_e64(self, ops, line):
+        self._vop1f(ops, 'frac({a})')
+
+    def i_v_exp_f32_e32(self, ops, line):
+        self._vop1f(ops, 'exp2({a})')
+
+    def i_v_exp_f32_e64(self, ops, line):
+        self._vop1f(ops, 'exp2({a})')
+
+    def i_v_log_f32_e32(self, ops, line):
+        self._vop1f(ops, 'log2({a})')
+
+    def i_v_log_f32_e64(self, ops, line):
+        self._vop1f(ops, 'log2({a})')
+
+    def i_v_trunc_f32_e32(self, ops, line):
+        self._vop1f(ops, 'trunc({a})')
+
+    def i_v_trunc_f32_e64(self, ops, line):
+        self._vop1f(ops, 'trunc({a})')
+
+    def i_v_rndne_f32_e32(self, ops, line):
+        self._vop1f(ops, 'round({a})')
+
+    def i_v_rndne_f32_e64(self, ops, line):
+        self._vop1f(ops, 'round({a})')
+
+    def i_v_ceil_f32_e32(self, ops, line):
+        self._vop1f(ops, 'ceil({a})')
+
+    def i_v_ceil_f32_e64(self, ops, line):
+        self._vop1f(ops, 'ceil({a})')
+
+    def i_v_cvt_f32_u32_e32(self, ops, line):
+        self._vop1f(ops, '(float)asuint({a})')
+
+    def i_v_cvt_f32_u32_e64(self, ops, line):
+        self._vop1f(ops, '(float)asuint({a})')
+
+    def i_v_cvt_f32_i32_e32(self, ops, line):
+        self._vop1f(ops, '(float)asint({a})')
+
+    def i_v_cvt_f32_i32_e64(self, ops, line):
+        self._vop1f(ops, '(float)asint({a})')
+
+    def i_v_sin_f32_e32(self, ops, line):
+        self._vop1f(ops, 'sin({a} * 6.2831853f)')
+
+    def i_v_sin_f32_e64(self, ops, line):
+        self._vop1f(ops, 'sin({a} * 6.2831853f)')
+
+    def i_v_cos_f32_e32(self, ops, line):
+        self._vop1f(ops, 'cos({a} * 6.2831853f)')
+
+    def i_v_cos_f32_e64(self, ops, line):
+        self._vop1f(ops, 'cos({a} * 6.2831853f)')
+
+    def i_s_or_b32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} | {b})')
+
+    def i_s_and_b32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} & {b})')
+
+    def i_s_xor_b32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} ^ {b})')
+
+    def i_s_mul_i32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} * {b})')
+
+    def i_s_add_u32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} + {b})')
+
+    def i_s_sub_u32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} - {b})')
+
+    def i_s_lshr_b32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, '({a} >> ({b} & 31u))')
+
+    def i_s_min_u32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, 'min({a}, {b})')
+
+    def i_s_max_u32(self, ops, line):
+        if ops[0].startswith('exec'):
+            raise Unsupported(line)
+        self._sop2(ops, 'max({a}, {b})')
+
+    def i_s_brev_b32(self, ops, line):
+        self.sprov[reg_range(ops[0])[1]] = ("unknown",)
+        self.emit("%s = reversebits(%s);" % (self.dst(ops[0]), self.src(ops[1])))
+
+    def i_s_setreg_imm32_b32(self, ops, line):
+        pass   # mode register (rounding, denormals): the host defaults are used
+
     def i_v_cvt_i32_f32_e32(self, ops, line):
         self.emit("%s = (uint)(int)%s;" % (self.dst(ops[0]), self.src(ops[1], True)))
 
@@ -481,15 +779,24 @@ class Translator:
         d = reg_range(ops[0])
         c = reg_range(ops[1])
         t = self.sprov.get(reg_range(ops[2])[1])
-        if not t or t[0] != "tex" or "dim:SQ_RSRC_IMG_2D" not in line or "dmask:0xf" not in line:
+        m = re.search(r"dmask:(0x[0-9a-f]+)", line)
+        if not t or t[0] != "tex" or "dim:SQ_RSRC_IMG_2D" not in line or not m:
             raise Unsupported(line)
+        mask = int(m.group(1), 16)
+        comps = [c_ for i, c_ in enumerate("xyzw") if mask & (1 << i)]
+        if len(comps) != d[2] - d[1] + 1:
+            raise Unsupported("dmask and destination size differ: " + line)
         self.textures.add(t[1])
         self.used_v.update([c[1], c[1] + 1])
-        self.emit("{ float4 r = tex%d.Sample(smp0, float2(asfloat(v%d), asfloat(v%d)));" % (t[1], c[1], c[1] + 1))
-        for i in range(4):
-            self.emit("  v%d = asuint(r.%s);" % (d[1] + i, "xyzw"[i]))
+        fn = "SampleLevel(smp0, float2(asfloat(v%d), asfloat(v%d)), 0)" if line.startswith("image_sample_lz") else \
+             "Sample(smp0, float2(asfloat(v%d), asfloat(v%d)))"
+        self.emit("{ float4 r = tex%d.%s;" % (t[1], fn % (c[1], c[1] + 1)))
+        for i, comp in enumerate(comps):
+            self.emit("  v%d = asuint(r.%s);" % (d[1] + i, comp))
             self.used_v.add(d[1] + i)
         self.emit("}")
+
+    i_image_sample_lz = i_image_sample
 
     def i_exp(self, ops, line):
         target = ops[0]
