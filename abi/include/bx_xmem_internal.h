@@ -63,6 +63,26 @@ void bx_xmem_release_charge_external(uint64_t bytes);
 void bx_xmem_remap_guard_enter(void);
 void bx_xmem_remap_guard_leave(void);
 
+/* Mapping changes (unified title memory, #817). A consumer that holds host objects over title
+ * memory (d3d12_xs wraps a range of it in a host buffer where the host allows) must drop the ones
+ * that overlap a range whose memory changes. xmem calls the listener with [begin, end) after
+ * XMemMapPhysicalPages or XMemMapPhysicalPagesScatter has mapped, replaced or unmapped pages
+ * there and after XMemFreePhysicalPages has unmapped freed pages, and before XMemFree releases
+ * memory there. Memory a title releases itself with VirtualFree is not seen.
+ *
+ * One listener at a time; NULL removes it. It is called on the thread that changes the mapping,
+ * for the page calls while xmem's remap lock is held exclusively (so no remap guard is held by
+ * anyone else at that moment). It must not call an XMem function or the remap guard, and should
+ * only record what it was told. */
+typedef void (*bx_xmem_mapping_listener_t)(uint64_t begin, uint64_t end);
+void bx_xmem_set_mapping_listener(bx_xmem_mapping_listener_t listener);
+
+/* Maps every page slot of [va, va + size) that XMemMapPhysicalPages has recorded and that has not
+ * been touched yet (#754), so that a system call or a host can use the whole range as committed
+ * memory. Returns the number of slots it mapped. Hold the remap guard around this call and the
+ * use that follows it. */
+uint64_t bx_xmem_map_range(uint64_t va, uint64_t size);
+
 #ifdef __cplusplus
 }
 #endif
