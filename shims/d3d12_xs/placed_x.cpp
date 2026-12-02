@@ -58,6 +58,7 @@ struct Shadow {
     // is ever copied for it. `stale`: the title has mapped other pages under it since.
     bool unified = false;
     bool stale = false;
+    bool unify_refused = false;    // a copy made because the host refused to wrap this memory
     uint64_t host_bias = 0;
     uint64_t host_bytes = 0;       // diagnostic: what the host says the resource takes (0 for a reserved texture)
     unsigned char used = 0;        // diagnostic: how the title has used it (bx_xbox_note_resource_use)
@@ -332,6 +333,7 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     constexpr UINT kPcResourceFlags = 0x1FF;
     host_desc.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
     host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(desc.Flags & kPcResourceFlags);
+    bool unify_refused = false;
     // A buffer whose memory the host can wrap is that memory (unified_memory.h): no copy is made,
     // now or later. A refused one, and every buffer when that is off, gets a copy as before.
     if (buffer && allow_unified && bx_unified_enabled()) {
@@ -357,6 +359,7 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
             *out = shared;
             return S_OK;
         }
+        unify_refused = true;
     }
     if (bx_is_console_only_format(desc.Format)) {
         bx_note_console_format(desc.Format, "CreatePlacedResourceX");
@@ -444,6 +447,7 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     Shadow record{resource, title_va, desc.Width, buffer, desc, 0};
     record.simultaneous = made_simultaneous;
     record.reserved = reserved;
+    record.unify_refused = unify_refused;
     if (buffer) {
         record.host_bytes = desc.Width;
     } else if (!reserved) {
@@ -505,23 +509,53 @@ void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
  * and released later (retire_implicit). Without this, every (address, shape) a title ever viewed kept
  * a host resource for the life of the process.
  */
-ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc) {
+/* Whether buffers made for views of placed memory may be the title's memory itself
+   (unified_memory.h). BX_UNIFIED_VIEWS=0 keeps them copies while placed buffers are shared. */
+bool unified_views() {
+    static const bool on = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_UNIFIED_VIEWS", v, sizeof(v)) == 1 && v[0] == '0');
+    }();
+    return on && bx_unified_enabled();
+}
+
+/* `element`: the size of the view's elements when the view is of a buffer, 0 otherwise. A view
+   counts whole elements from the start of the buffer it is made on, and a buffer that is the
+   title's memory starts where its 64 KiB page starts: the shadow is such a buffer when the address
+   lies a whole number of elements into its page, and a copy otherwise (and for every texture). */
+ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc, UINT element = 0) {
     const uint64_t span = title_span(desc);
+    const bool shared = element && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && (title_va & 0xFFFF) % element == 0 &&
+                        unified_views();
     std::vector<ID3D12Resource*> replaced;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         ID3D12Resource* same = nullptr;
+        ID3D12Resource* same_copy = nullptr;
         std::vector<const void*> overlapping;
         for_candidates_locked(title_va, title_va + span, [&](size_t i) {
             const Shadow& s = g_shadows[i];
-            // A copy is asked for: a shared buffer at this address (unified_memory.h) is not one.
-            if (s.title_va == title_va && same_shape(s.desc, desc) && !s.unified) {
-                same = s.host;
-                return true;
+            // The same memory may have both a shared buffer and a copy (views of strides that do and
+            // do not fit), and neither replaces the other. A view that fits takes the shared one
+            // when there is one; a copy serves any view, as it always did.
+            if (s.title_va == title_va && same_shape(s.desc, desc)) {
+                if (s.unified && shared && !s.stale) {
+                    same = s.host;
+                    return true;
+                }
+                if (!s.unified) same_copy = s.host;
+                return false;
             }
             if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) overlapping.push_back(s.host);
             return false;
         });
+        if (!same && same_copy && !shared) same = same_copy;
+        // A view that fits and found only a copy: a shared buffer is made beside it, unless one was
+        // refused for this memory before (then the copy is what there is).
+        if (!same && same_copy && shared) {
+            const size_t i = find_host_locked(same_copy);
+            if (i != SIZE_MAX && g_shadows[i].unify_refused) same = same_copy;
+        }
         if (same) return same;
         for (const void* h : overlapping) {
             const size_t i = find_host_locked(h);
@@ -532,9 +566,7 @@ ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D
     }
     if (!replaced.empty()) retire_implicit(replaced);
     ID3D12Resource* resource = nullptr;
-    // A copy for now: a view names its elements from the address it is given, which a shared
-    // buffer has only when the view's stride divides the buffer's bias.
-    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource, false))) return nullptr;
+    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource, shared))) return nullptr;
     std::lock_guard<std::mutex> guard(g_lock);
     const size_t i = find_host_locked(resource);
     if (i != SIZE_MAX) {
@@ -844,12 +876,29 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     BX_D3D_TRACE("XboxDevice", "CreatePlacedRawShaderResourceViewX");
     if (!resource_desc || !xbox_desc) return;
     auto* device = bx_xbox_host<ID3D12Device>(self);
-    ID3D12Resource* resource = implicit_shadow(device, view_location(xbox_desc), *resource_desc);
-    if (!resource) return;
     D3D12_SHADER_RESOURCE_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
+    // The size of a buffer view's elements (0: not a buffer view, or a format of unknown size): a
+    // buffer that is the title's memory can back the view when the address fits it (implicit_shadow).
+    UINT view_element = 0;
+    if (pc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        bool block = false;
+        view_element = (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ? 4
+                       : pc.Buffer.StructureByteStride ? pc.Buffer.StructureByteStride
+                                                       : bx_texture_element_bytes(pc.Format, &block);
+        if (block) view_element = 0;
+    }
+    ID3D12Resource* resource = implicit_shadow(device, view_location(xbox_desc), *resource_desc, view_element);
+    if (!resource) return;
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
     const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = host.of(&pc, "CreatePlacedRawShaderResourceViewX");
+    D3D12_SHADER_RESOURCE_VIEW_DESC biased{};
+    const uint64_t bias = bx_xbox_buffer_bias(resource);
+    if (bias && view_element && host_desc) {   // the view starts `bias` bytes into the shared buffer
+        biased = *host_desc;
+        biased.Buffer.FirstElement += bias / view_element;
+        host_desc = &biased;
+    }
     device->CreateShaderResourceView(resource, host_desc, bx_xbox_host_cpu_handle(dest));
     // "Raw" is a view of placed memory without a resource object, a texture as often as a buffer:
     // the target build makes the views of its menu textures this way, once per frame, and copies
@@ -886,7 +935,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     uint64_t bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
     if (bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
-    cbv.BufferLocation = resource->GetGPUVirtualAddress() + offset;
+    cbv.BufferLocation = resource->GetGPUVirtualAddress() + bias + offset;
     cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
     // The fallback lies in the implicit shadow, which is released if the title replaces it.
     if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource);
@@ -897,16 +946,20 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const 
     BX_D3D_TRACE("XboxDevice", "CreatePlacedRawUnorderedAccessViewX");
     if (!resource_desc || !xbox_desc) return;
     auto* device = bx_xbox_host<ID3D12Device>(self);
-    ID3D12Resource* resource = implicit_shadow(device, view_location(xbox_desc), *resource_desc);
-    if (!resource) return;
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    if (pc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {   // diagnostic (unified-memory survey)
+    UINT view_element = 0;   // as for the raw SRV above
+    if (pc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
         const bool raw = (pc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
         bool block = false;
         const UINT e = raw ? 4 : pc.Buffer.StructureByteStride ? pc.Buffer.StructureByteStride : bx_texture_element_bytes(pc.Format, &block);
-        bx_xbox_survey_buffer_view(view_location(xbox_desc), block ? 0 : e, raw ? 0 : pc.Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+        view_element = block ? 0 : e;
+        // diagnostic (unified-memory survey)
+        bx_xbox_survey_buffer_view(view_location(xbox_desc), view_element, raw ? 0 : pc.Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
     }
+    ID3D12Resource* resource = implicit_shadow(device, view_location(xbox_desc), *resource_desc, view_element);
+    if (!resource) return;
+    // bx_xbox_create_host_uav moves the view's first element by the buffer's bias when it is shared.
     bx_xbox_create_host_uav(device, resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest), "CreatePlacedRawUnorderedAccessViewX");
 }
 
@@ -994,6 +1047,7 @@ ID3D12Resource* bx_xbox_buffer_for_view(ID3D12Device* device, ID3D12Resource* ho
     uint64_t title_va = 0, bias = 0;
     D3D12_RESOURCE_DESC desc{};
     if (!bx_xbox_unified_buffer(host, &title_va, &desc, &bias)) return host;
+    if (!bias) return host;   // the buffer starts its host buffer: any view of it is as the title describes it
     if (element && bias % element == 0) {
         *first += bias / element;
         return host;
@@ -1037,11 +1091,17 @@ void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
     static std::atomic<uint64_t> total{0};
     size_t hit = 0;
     uint64_t first_va = 0, first_size = 0;
+    std::vector<ID3D12Resource*> views;   // buffers this table made for views: dropped, made again at the next view
     {
         std::lock_guard<std::mutex> guard(g_lock);
+        std::vector<const void*> gone;
         for_candidates_locked(begin, end, [&](size_t i) {
             Shadow& s = g_shadows[i];
             if (s.unified && !s.stale && s.title_va < end && begin < s.title_va + s.size) {
+                if (s.implicit) {
+                    gone.push_back(s.host);
+                    return false;
+                }
                 s.stale = true;
                 if (!hit++) {
                     first_va = s.title_va;
@@ -1050,7 +1110,14 @@ void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
             }
             return false;
         });
+        for (const void* h : gone) {
+            const size_t i = find_host_locked(h);
+            if (i == SIZE_MAX) continue;
+            views.push_back(g_shadows[i].host);
+            remove_at_locked(i);
+        }
     }
+    if (!views.empty()) retire_implicit(views);
     if (!hit) return;
     // The buffer still shows the pages it was made over. Memory bound by address is found again
     // through bx_unified_gpu_va; a call that names the buffer itself keeps the old pages (logged).

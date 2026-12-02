@@ -314,3 +314,90 @@ tile update. `p10_mirror.cpp`:
 The last D3DMetal row is not explained: the heap itself is 64 MiB. It needs a measurement of its
 own before this route is sized. Not shown: a reserved buffer bound as vertex, index or constant
 data, or read by a shader.
+
+## A second graphics layer: what running on Mullion took
+
+Run with `tools/probes/unified-memory/suite.sh` (all 78 conformance tests of `main` f0a45544, with
+the GDK libraries staged) and then with the target build, same shims on both layers.
+
+**Conformance suite, shims unchanged:** 61 tests pass on both layers; 6 fail on both (see below);
+11 pass on D3DMetal and fail on Mullion. The 11 had four causes, all in the shims:
+
+| Cause | Seen as | Change |
+| --- | --- | --- |
+| `Map`, `Unmap` and the per-submission sync of a committed buffer copied its allocation size (64 KiB-rounded), not its width | a page fault in the copy: Mullion maps exactly the buffer | copies stop at the buffer's width |
+| Translated shaders are unsigned DXIL | `E_INVALIDARG` from pipeline creation: Mullion checks the container hash, as Windows does | experimental shader models enabled before the first device |
+| The host was asked for Xbox interface IDs | `E_NOINTERFACE` from `CreateCommandListX` on the target build | the host is asked for the PC interface the Xbox table forwards to |
+| The Xbox heap needed `ID3D12Heap1` | `CreateHeap` refused | hosted on `ID3D12Heap` |
+
+With them 10 of the 11 pass on Mullion. `test_d3d12_presentx` presents its 12 frames with every
+checked pixel right and then faults inside Mullion while its swap chain is released.
+
+Failing on both layers in this setup, unrelated to the layer: `test_d3d12_console_formats`,
+`test_d3d12_rect_list` and `test_d3d12_unbacked_buffers` (each counts a log line it expects once
+and finds twice), `test_veh_clwb` (#815), `test_xcrdapi_xbox` (expects no GDK BCPack library) and
+`test_veh_unhandled` (exit 29).
+
+**Target build.** With those changes it creates its device and command lists, and Mullion's shader
+converter then ends the process on one of the title's own DXIL compute shaders (an assertion in
+its LLVM while converting a call of `xbox.TypedLoad`). 44 of the title's 53 DXIL compute shaders
+declare functions named `xbox.`: console-only DXIL operations. D3DMetal creates those pipelines;
+what it runs for them was not measured. With such shaders refused at the shader gate
+(`BX_GATE_XBOX_DXIL=refuse`; the caller gets the null pipeline) the build runs on Mullion as it does
+on D3DMetal:
+
+| | D3DMetal 3.0 | Mullion `main` 2f023cc05 |
+| --- | --- | --- |
+| Menus and loading screens | drawn | drawn, the same picture by eye |
+| 1,024 / 2,048 frames presented after | 43 s / 78 s | 43 s / 78 s |
+| Intro begins after (fresh bottle, same saved settings) | 147 s | 143 s |
+| Footprint 100 s after launch | 7,533 MB | 7,398 MB |
+| Footprint 30 s / 90 s / 180 s into the intro | 8,101 / 8,541 / 8,641 MB | 8,219 / 8,713 MB / (see next line) |
+| Ends by itself in the intro | in some runs (one at +133 s, one not by +180 s) | in one run of two, at about +170 s |
+
+One run each per row unless said; the picture comparison is by eye on dumped frames, not a pixel
+comparison.
+
+## Shared buffers on the target build (Mullion, `BX_UNIFIED_MEMORY=1`)
+
+`shims/d3d12_xs/unified_memory.cpp`: a buffer in title memory gets a host buffer that is that memory
+(`OpenExistingHeapFromAddress1` over the 64 KiB pages the range touches, the title's range at a bias
+inside it). First stage: buffers placed with `CreatePlacedResourceX*` and vertex, index and
+root-buffer memory bound by address. Second stage: buffers made for views of placed memory, when
+the view's stride divides the bias.
+
+Survey of the title's buffer views (one run, copy path): 253,255 raw, 421,526 structured, 8,799
+typed. 80 % start a whole number of elements into their 64 KiB page; 12 % would only with a host
+buffer starting some 16 KiB pages earlier; 7.5 % in neither case (strides of 32, 48 and 64 bytes at
+addresses aligned to 16). Constant buffers at 256-byte-aligned addresses: 6.6 % of those created.
+Of 113,902 pages remapped by `CopyPageMappings`, 13 lay under a live placed buffer and 18,657 under
+a buffer made for a view.
+
+Target build on Mullion `main` 2f023cc05, `BX_GATE_XBOX_DXIL=refuse`, same input script, one run per
+column (16 GB Mac; other processes were running, so system figures are rough):
+
+| | Copies (today) | Placed buffers and bound memory shared | Views shared too |
+| --- | --- | --- | --- |
+| Footprint 100 s after launch | 7,398 MB | 6,726 MB | 5,527 MB |
+| Footprint 30 s into the intro | 8,219 MB | 7,615 MB | 6,095 MB |
+| 90 s into the intro | 8,713 MB | 8,071 MB | 6,466 MB |
+| 180 s into the intro | (run ended by itself at about +170 s) | 8,430 MB | 6,664 MB |
+| Graphics memory in the map, 100 s after launch | 1.7 GiB | 1.1 GiB | 0.25 GiB |
+| System wired memory, 30 s into the intro | 7,369 MB | 7,576 MB | 7,429 MB |
+| Intro begins after | 143 s | 140 s | 154 s |
+| Frames presented in the run (dumped every 300) | 3,300 in 317 s | 3,600 in 335 s | 4,200 in 347 s |
+
+For comparison, D3DMetal 3.0 with copies in the same bottle setup: 7,533 MB at 100 s, 8,101 / 8,541 /
+8,641 MB at 30 / 90 / 180 s into the intro, 3,600 frames in 340 s.
+
+Counters of the last column at the end of the run: 253,446 buffers made as the title's memory
+(counted at creation), 97 covers live for memory bound by address with 44,141 reuses, 4 covers
+dropped after a remap or free, 1 range the host refused (copied), 152 MiB of view buffers still
+copies (views whose stride does not divide the bias), 22 MiB of committed buffers.
+
+Reading (inference): the footprint falls by the copies and by the host's bookkeeping for 100,000 and
+more small buffers. It does so because the title's page pool is a file mapping, which the footprint
+does not count; the pool pages under shared buffers are pinned while the buffers exist, and the
+system's wired memory did not fall. The loading screens were the same by eye in all three. Not
+compared: pixels, anything past the intro's first three minutes, and frame times (the frame counts
+above are whole-run totals under different loads).
