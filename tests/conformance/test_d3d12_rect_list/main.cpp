@@ -162,6 +162,11 @@ size_t count_of(const std::string& text, const char* needle) {
     return n;
 }
 
+size_t count_unimpl_api(const std::string& text, const char* detail) {
+    const std::string needle = "\"event\":\"unimpl_api\",\"detail\":\"" + std::string(detail) + "\"";
+    return count_of(text, needle.c_str());
+}
+
 struct Pixel {
     int r, g, b;
 };
@@ -337,7 +342,7 @@ int main() {
     const D3D12_VERTEX_BUFFER_VIEW vbv{slot<GetGpuVaFn>(vertices, kResGetGpuVirtualAddress)(vertices), sizeof(data), sizeof(Vertex)};
 
     const std::string before = read_log();
-    const size_t stubs_before = count_of(before, "DrawIndexedInstanced(rectangle list)");
+    const size_t stubs_before = count_unimpl_api(before, "DrawIndexedInstanced(rectangle list)");
 
     // Record.
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1};
@@ -421,9 +426,9 @@ int main() {
 
     const std::string after = read_log();
     if (!after.empty()) {
-        CHECK(count_of(after, "DrawIndexedInstanced(rectangle list)") - stubs_before == 1,
+        CHECK(count_unimpl_api(after, "DrawIndexedInstanced(rectangle list)") - stubs_before == 1,
               "the indexed rectangle-list draw is logged as unimplemented once (logged %zu time(s))",
-              count_of(after, "DrawIndexedInstanced(rectangle list)") - stubs_before);
+              count_unimpl_api(after, "DrawIndexedInstanced(rectangle list)") - stubs_before);
     } else {
         std::printf("note: no BX_LOG_FILE; the log check did not run\n");
     }

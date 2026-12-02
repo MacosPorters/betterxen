@@ -101,6 +101,11 @@ size_t count_of(const std::string& text, const char* needle) {
     return n;
 }
 
+size_t count_unimpl_api(const std::string& text, const char* detail) {
+    const std::string needle = "\"event\":\"unimpl_api\",\"detail\":\"" + std::string(detail) + "\"";
+    return count_of(text, needle.c_str());
+}
+
 constexpr const char* kIndexStub = "IASetIndexBuffer(title memory without a host buffer)";
 constexpr const char* kVertexStub = "IASetVertexBuffers(title memory without a host buffer)";
 
@@ -166,8 +171,8 @@ int main() {
     CHECK(backed_va != 0, "the committed buffer reports a GPU address");
 
     const std::string before = read_log();
-    const size_t index_before = count_of(before, kIndexStub);
-    const size_t vertex_before = count_of(before, kVertexStub);
+    const size_t index_before = count_unimpl_api(before, kIndexStub);
+    const size_t vertex_before = count_unimpl_api(before, kVertexStub);
 
     // 1. Bindings inside the buffer BetterXen created: translated, not logged.
     const D3D12_INDEX_BUFFER_VIEW backed_index{backed_va + 256, 4096, DXGI_FORMAT_R16_UINT};
@@ -185,7 +190,7 @@ int main() {
     {
         const std::string now = read_log();
         if (!now.empty()) {
-            CHECK(count_of(now, kIndexStub) == index_before && count_of(now, kVertexStub) == vertex_before,
+            CHECK(count_unimpl_api(now, kIndexStub) == index_before && count_unimpl_api(now, kVertexStub) == vertex_before,
                   "bindings in plain title memory are not logged as unimplemented");
         }
     }
@@ -210,12 +215,12 @@ int main() {
 
     const std::string after = read_log();
     if (!after.empty()) {
-        CHECK(count_of(after, kIndexStub) - index_before == 1,
+        CHECK(count_unimpl_api(after, kIndexStub) - index_before == 1,
               "exactly the unreadable index binding is logged as unimplemented (logged %zu time(s))",
-              count_of(after, kIndexStub) - index_before);
-        CHECK(count_of(after, kVertexStub) - vertex_before == 1,
+              count_unimpl_api(after, kIndexStub) - index_before);
+        CHECK(count_unimpl_api(after, kVertexStub) - vertex_before == 1,
               "exactly the unreadable vertex stream is logged as unimplemented (logged %zu time(s))",
-              count_of(after, kVertexStub) - vertex_before);
+              count_unimpl_api(after, kVertexStub) - vertex_before);
     } else {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }

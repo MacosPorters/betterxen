@@ -113,6 +113,11 @@ size_t count_of(const std::string& text, const char* needle) {
     return n;
 }
 
+size_t count_unimpl_api(const std::string& text, const char* detail) {
+    const std::string needle = "\"event\":\"unimpl_api\",\"detail\":\"" + std::string(detail) + "\"";
+    return count_of(text, needle.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -127,7 +132,7 @@ int main() {
     }
     CHECK(hr == S_OK && dev != nullptr, "Xbox-layout device creation hr=0x%08lx", static_cast<unsigned long>(hr));
     if (!dev) return 1;
-    const size_t stubs_before = count_of(read_log(), "CreateUnorderedAccessView(depth-stencil resource)");
+    const size_t stubs_before = count_unimpl_api(read_log(), "CreateUnorderedAccessView(depth-stencil resource)");
 
     // 1. Allocation info for a console-only format. The host's answer for the PC format the shim
     //    documents as its substitute (R32G8X24_TYPELESS for a D16_UNORM_S8_UINT texture) is the
@@ -279,7 +284,7 @@ int main() {
 
     const std::string log = read_log();
     if (!log.empty()) {
-        const size_t stubs = count_of(log, "CreateUnorderedAccessView(depth-stencil resource)") - stubs_before;
+        const size_t stubs = count_unimpl_api(log, "CreateUnorderedAccessView(depth-stencil resource)") - stubs_before;
         CHECK(stubs == (depth_uav_exercised ? 1u : 0u),
               "the depth-stencil view is logged as unimplemented once and the ordinary view is not (logged %zu time(s))", stubs);
         CHECK(log.find("console-only format 118") != std::string::npos, "the first translation of format 118 is logged");
