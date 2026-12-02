@@ -115,6 +115,11 @@ const BxXboxIface* bx_xbox_iface_for(REFIID riid) {
     return nullptr;
 }
 
+REFIID bx_xbox_host_riid(REFIID riid) {
+    const BxXboxIface* iface = bx_xbox_iface_for(riid);
+    return iface ? *iface->host_iid : riid;
+}
+
 void* bx_xbox_wrap(REFIID riid, void* raw, HRESULT* failure) {
     if (failure) *failure = E_OUTOFMEMORY;
     if (!raw) return nullptr;
@@ -260,6 +265,25 @@ void STDMETHODCALLTYPE bx_xbox_get_device(void* self, REFIID riid, void** ppv) {
     if (SUCCEEDED(child->GetDevice(riid, &device)) && device) *ppv = bx_xbox_wrap(riid, device);
 }
 
+HRESULT STDMETHODCALLTYPE bx_xbox_heap_get_protected_resource_session(void* self, REFIID riid, void** session) {
+    BX_D3D_TRACE("XboxHeap", "GetProtectedResourceSession");
+    if (session) *session = nullptr;
+    ID3D12Heap1* heap1 = nullptr;
+    const HRESULT qi = bx_xbox_host<ID3D12Heap>(self)->QueryInterface(__uuidof(ID3D12Heap1), reinterpret_cast<void**>(&heap1));
+    if (FAILED(qi) || !heap1) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "heap_protected_session",
+                        "the host heap has no ID3D12Heap1; GetProtectedResourceSession returns E_NOINTERFACE");
+        }
+        return E_NOINTERFACE;
+    }
+    const HRESULT hr = heap1->GetProtectedResourceSession(riid, session);
+    heap1->Release();
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxHeap", "GetProtectedResourceSession", hr);
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue_x(void* self, const BxXboxCommandQueueDesc* desc,
                                                                 REFIID riid, void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateCommandQueueX");
@@ -274,7 +298,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue_x(void* self, cons
                   static_cast<int>(desc->Type), static_cast<unsigned>(desc->Flags), desc->EngineOrPipeIndex,
                   desc->QueueIndex);
     bx_log_emit(BX_LOG_INFO, "d3d12_xs", "CreateCommandQueueX", detail);
-    const HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandQueue(&pc, riid, ppv);
+    const HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandQueue(&pc, bx_xbox_host_riid(riid), ppv);
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
@@ -291,7 +315,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_list_x(void* self, const
     bx_log_emit(BX_LOG_INFO, "d3d12_xs", "CreateCommandListX", detail);
     const HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandList(
         desc->NodeMask, desc->Type, bx_xbox_unwrap_as(allocator),
-        bx_xbox_pipeline_is_null(initial_state) ? nullptr : bx_xbox_unwrap_as(initial_state), riid, ppv);
+        bx_xbox_pipeline_is_null(initial_state) ? nullptr : bx_xbox_unwrap_as(initial_state), bx_xbox_host_riid(riid), ppv);
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandListX", hr);
     if (SUCCEEDED(hr) && *ppv) bx_xbox_list_note_allocator(*ppv, bx_xbox_unwrap_as(allocator));
     return bx_xbox_wrap_result(hr, riid, ppv);
@@ -338,11 +362,14 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
         d.pResource = bx_xbox_unwrap_as(d.pResource);
         bx_xbox_texture_memory_for_write(d.pResource);
         bx_xbox_note_resource_use(d.pResource, 8);
+        // The buffer side names a buffer with an offset (xbox_facade.h, bx_xbox_buffer_bias).
+        if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += bx_xbox_buffer_bias(d.pResource);
     }
     if (src) {
         s = *src;
         s.pResource = bx_xbox_unwrap_as(s.pResource);
         bx_xbox_note_resource_use(s.pResource, 8);
+        if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += bx_xbox_buffer_bias(s.pResource);
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
 }
@@ -353,6 +380,7 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_resource(void* self, ID3D12Resource* ds
     bx_xbox_texture_memory_for_write(d);
     bx_xbox_note_resource_use(d, 8);
     bx_xbox_note_resource_use(bx_xbox_unwrap_as<ID3D12Resource>(src), 8);
+    if (bx_xbox_copy_unified_buffers(bx_xbox_host<ID3D12GraphicsCommandList>(self), d, bx_xbox_unwrap_as<ID3D12Resource>(src))) return;
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(d, bx_xbox_unwrap_as<ID3D12Resource>(src));
 }
 

@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
@@ -147,6 +148,19 @@ struct RemapExclusive {
     RemapExclusive() { AcquireSRWLockExclusive(&remap_lock); }
     ~RemapExclusive() { ReleaseSRWLockExclusive(&remap_lock); }
 };
+
+// The mapping listener (bx_xmem_internal.h). The page calls collect the ranges they change while
+// they hold memory_lock and tell the listener once that lock is released, still under remap_lock.
+std::atomic<bx_xmem_mapping_listener_t> mapping_listener{nullptr};
+using ChangedRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
+
+void tell_listener(const ChangedRanges& ranges) {
+    const auto listener = mapping_listener.load();
+    if (!listener || ranges.empty()) return;
+    const DWORD error = GetLastError();
+    for (const auto& [begin, end] : ranges) listener(begin, end);
+    SetLastError(error);
+}
 
 using ReservePlaceholder = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
                                            MEM_EXTENDED_PARAMETER*, ULONG);
@@ -881,6 +895,8 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
 // XMemFreePhysicalPages(NumberOfPages, PageArray). The GDK declares PageArray _In_reads_, so it is
 // never written. Unknown or duplicate tags fail with ERROR_INVALID_PARAMETER without changing
 // live views.
+static BOOL free_pages_locked(ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed);
+
 extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_array) {
     if (xmem_trace_on() && page_array && count) {
         char detail[160];
@@ -894,7 +910,19 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
     }
 
     RemapExclusive remap;
-    Lock lock;
+    ChangedRanges changed;
+    BOOL ok = FALSE;
+    {
+        Lock lock;
+        ok = free_pages_locked(count, page_array, &changed);
+    }
+    tell_listener(changed);
+    return ok;
+}
+
+// The body of XMemFreePhysicalPages, with memory_lock held. Every page slot it unmaps is added to
+// `changed`.
+static BOOL free_pages_locked(ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed) {
     SIZE_T validated = 0;
     for (; validated < count; ++validated) {
         Page* page = find_page(page_array[validated]);
@@ -908,7 +936,11 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
     }
 
     for (auto at = views.begin(); at != views.end();) {
-        if (!drop_pages(at, [](const Page* page, uintptr_t) { return page->releasing; })) {
+        const auto freed = [&](const Page* page, uintptr_t page_at) {
+            if (page->releasing) changed->emplace_back(page_at, page_at + small_page);
+            return page->releasing;
+        };
+        if (!drop_pages(at, freed)) {
             const DWORD error = GetLastError();
             for (SIZE_T i = 0; i < count; ++i) find_page(page_array[i])->releasing = false;
             SetLastError(error);
@@ -945,28 +977,37 @@ extern "C" PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PUL
     }
     if (!have_placeholder_api()) return nullptr;
     RemapExclusive remap;
-    Lock lock;
     auto* base = static_cast<BYTE*>(address);
     const auto begin = reinterpret_cast<uintptr_t>(address);
-    if (address) {
-        if (Reservation* reservation = find_reservation(begin, begin + count * small_page)) {
-            return map_reserved(reservation, base, count, page_array);
+    PVOID result = nullptr;
+    bool changed = false;   // the range may show other memory now, also when the call failed part way
+    {
+        Lock lock;
+        if (address) {
+            if (Reservation* reservation = find_reservation(begin, begin + count * small_page)) {
+                changed = true;
+                result = map_reserved(reservation, base, count, page_array);
+            } else if (!page_array) {
+                changed = true;
+                result = unmap_span(base, count, small_page);
+            } else {
+                SetLastError(ERROR_INVALID_PARAMETER);
+            }
+        } else if (!page_array) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+        } else {
+            result = map_unreserved(count, page_array);
         }
-        if (!page_array) return unmap_span(base, count, small_page);
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return nullptr;
     }
-    if (!page_array) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    return map_unreserved(count, page_array);
+    if (changed) tell_listener({{begin, begin + count * small_page}});
+    return result;
 }
 
 // XMemMapPhysicalPagesScatter(VirtualAddressArray, NumberOfPages, PageArray): parallel arrays of
 // 64 KB slots in XMEM_MAPPABLE reservations and page tags. A NULL `page_array`, or a 0 tag,
 // unmaps the slot. All entries are checked before any is changed.
 static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array);
+static BOOL scatter_locked(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed);
 
 extern "C" BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count,
                                                   PULONG_PTR page_array) {
@@ -1004,7 +1045,18 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
     }
     if (!have_placeholder_api()) return FALSE;
     RemapExclusive remap;
-    Lock lock;
+    ChangedRanges changed;
+    BOOL ok = FALSE;
+    {
+        Lock lock;
+        ok = scatter_locked(addresses, count, page_array, &changed);
+    }
+    tell_listener(changed);
+    return ok;
+}
+
+// The body of the scatter call, with memory_lock held. Every run it touches is added to `changed`.
+static BOOL scatter_locked(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed) {
     for (ULONG_PTR i = 0; i < count; ++i) {
         const auto slot = reinterpret_cast<uintptr_t>(addresses[i]);
         Reservation* reservation = slot % small_page == 0 ? find_reservation(slot, slot + small_page) : nullptr;
@@ -1032,6 +1084,7 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
                     : !(page_array && page_array[j]))) {
             ++j;
         }
+        changed->emplace_back(begin, begin + (j - i) * small_page);
         if (!unmap_range(begin, begin + (j - i) * small_page)) return FALSE;
         if (tag) {
             View* view = map_run(reservation, find_page(tag), j - i, slot, reservation->protect);
@@ -1041,6 +1094,22 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
         i = j;
     }
     return TRUE;
+}
+
+namespace bx_xmem {
+
+void notify_mapping_changed(uintptr_t begin, uintptr_t end) {
+    if (end > begin) tell_listener({{begin, end}});
+}
+
+} // namespace bx_xmem
+
+extern "C" void bx_xmem_set_mapping_listener(bx_xmem_mapping_listener_t listener) {
+    mapping_listener.store(listener);
+}
+
+extern "C" uint64_t bx_xmem_map_range(uint64_t va, uint64_t size) {
+    return bx_xmem::map_untouched(static_cast<uintptr_t>(va), static_cast<size_t>(size));
 }
 
 extern "C" void bx_xmem_remap_guard_enter(void) {

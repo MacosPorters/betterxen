@@ -577,6 +577,10 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* 
             bx_log_emit(BX_LOG_WARN, "d3d12_xs", "copy_resource_x", detail);
         }
     }
+    if (bx_xbox_copy_unified_buffers(bx_xbox_host<ID3D12GraphicsCommandList>(self), bx_xbox_unwrap_as<ID3D12Resource>(dst),
+                                     bx_xbox_unwrap_as<ID3D12Resource>(src))) {
+        return;
+    }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(bx_xbox_unwrap_as<ID3D12Resource>(dst),
                                                                 bx_xbox_unwrap_as<ID3D12Resource>(src));
 }
@@ -587,8 +591,11 @@ void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSi
     BX_D3D_TRACE("XboxGraphicsCommandList", "ExecuteIndirect");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     if (list_skips(list, "ExecuteIndirect")) return;
-    list->ExecuteIndirect(bx_xbox_unwrap_as(signature), max_commands, bx_xbox_unwrap_as(arguments), arguments_offset,
-                          bx_xbox_unwrap_as(count), count_offset);
+    ID3D12Resource* host_arguments = bx_xbox_unwrap_as(arguments);
+    ID3D12Resource* host_count = bx_xbox_unwrap_as(count);
+    list->ExecuteIndirect(bx_xbox_unwrap_as(signature), max_commands, host_arguments,
+                          arguments_offset + bx_xbox_buffer_bias(host_arguments), host_count,
+                          count_offset + bx_xbox_buffer_bias(host_count));
 }
 
 } // extern "C"

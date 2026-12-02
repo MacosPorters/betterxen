@@ -52,6 +52,20 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
                              const char* method) {
     BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> translated;
     desc = translated.of(desc, method);
+    // A buffer that is the title's own memory starts some bytes into its host buffer
+    // (xbox_facade.h, bx_xbox_buffer_for_view); so does a counter kept in one.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC biased{};
+    if (desc && host && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT element = raw ? 4
+                             : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride
+                                                                : bx_texture_element_bytes(desc->Format, &block);
+        biased = *desc;
+        host = bx_xbox_buffer_for_view(device, host, block ? 0 : element, &biased.Buffer.FirstElement);
+        biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
+        desc = &biased;
+    }
     if (host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
         BX_STUB_LOG("d3d12_xs.dll", "CreateUnorderedAccessView(depth-stencil resource)");
         // A null view needs a description; without one the descriptor is left as it was.
@@ -227,6 +241,17 @@ void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = host.of(desc, "CreateShaderResourceView");
+    D3D12_SHADER_RESOURCE_VIEW_DESC biased{};
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {   // the survey call is a diagnostic
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT e = raw ? 4 : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : bx_texture_element_bytes(desc->Format, &block);
+        bx_xbox_survey_resource_view(host_resource, block ? 0 : e, raw ? 0 : desc->Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+        // A buffer that is the title's own memory starts some bytes into its host buffer.
+        biased = *host_desc;
+        host_resource = bx_xbox_buffer_for_view(bx_xbox_host<ID3D12Device>(self), host_resource, block ? 0 : e, &biased.Buffer.FirstElement);
+        host_desc = &biased;
+    }
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     bx_console_mark_srv(dest.ptr, host_resource, host_desc);
 }
@@ -235,6 +260,13 @@ void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, I
                                                                    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                                    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateUnorderedAccessView");
+    if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {   // diagnostic (unified-memory survey)
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT e = raw ? 4 : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : bx_texture_element_bytes(desc->Format, &block);
+        bx_xbox_survey_resource_view(bx_xbox_unwrap_as<ID3D12Resource>(resource), block ? 0 : e,
+                                     raw ? 0 : desc->Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+    }
     bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as<ID3D12Resource>(resource),
                             bx_xbox_unwrap_as<ID3D12Resource>(counter), desc, bx_xbox_host_cpu_handle(dest),
                             "CreateUnorderedAccessView");

@@ -1,5 +1,8 @@
 #include "shader_gate.h"
 
+#include "dxil_names.h"
+
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -143,6 +146,18 @@ Constraints read_constraints(const uint8_t* bytes, size_t len) {
     return c;
 }
 
+/* True when the container's DXIL declares a function named "xbox."; `name` gets the first. The
+ * DXIL part is the program header (8 bytes), then DxilBitcodeHeader: magic, version, the bitcode's
+ * offset from that header and its size (the layout bx_shader_bridge documents). */
+bool calls_xbox_operation(const uint8_t* bytes, size_t len, char* name, size_t name_size) {
+    uint32_t size = 0;
+    const uint8_t* dxil = find_chunk(bytes, len, "DXIL", &size);
+    if (!dxil || size < 24) return false;
+    const uint32_t offset = read_u32(dxil + 16), bitcode_size = read_u32(dxil + 20);
+    if (offset > size - 8 || bitcode_size > size - 8 - offset) return false;
+    return bx_dxil_find_name(dxil + 8 + offset, bitcode_size, "xbox.", name, name_size) == BxDxilNames::Found;
+}
+
 constexpr uint64_t kWaveOps = 0x4000;
 constexpr uint64_t kInt64Ops = 0x8000;
 constexpr uint64_t kAtomic64Typed = 0x400000;
@@ -245,6 +260,32 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
             return E_NOTIMPL;
         case BX_SHADER_DXBC_DXIL:
         case BX_SHADER_DXBC_DUAL: {
+            /* DXIL that calls console-only operations (functions named "xbox.", dxil_names.h). No PC
+             * host implements them. D3DMetal creates such a pipeline; what it then runs is not
+             * measured. Another host's converter may end the process on one. Each is logged; with
+             * BX_GATE_XBOX_DXIL=refuse it is refused here, so the caller gets the logged null
+             * pipeline instead. The default passes it, as before. */
+            char xbox_name[64] = {};
+            if (calls_xbox_operation(bytes, len, xbox_name, sizeof(xbox_name))) {
+                static const bool refuse = [] {
+                    char v[8] = {};
+                    const DWORD n = GetEnvironmentVariableA("BX_GATE_XBOX_DXIL", v, sizeof(v));
+                    return n == 6 && std::memcmp(v, "refuse", 6) == 0;
+                }();
+                static std::atomic<uint64_t> seen{0};
+                const uint64_t n = ++seen;
+                if ((n & (n - 1)) == 0) {
+                    char detail[200];
+                    std::snprintf(detail, sizeof(detail), "pso=%s stage=%s calls a console-only DXIL operation (%s): %s; total=%llu",
+                                  pso_kind, stage, xbox_name, refuse ? "refused" : "passed to the host",
+                                  static_cast<unsigned long long>(n));
+                    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_xbox_dxil", detail);
+                }
+                if (refuse) {
+                    log_gate(pso_kind, stage, len, &info, &constraints, "reject_xbox_dxil", E_NOTIMPL);
+                    return E_NOTIMPL;
+                }
+            }
             if (copy_count_ == kMaxCopies) {
                 log_gate(pso_kind, stage, len, &info, &constraints, "copy_limit", E_UNEXPECTED);
                 return E_UNEXPECTED;

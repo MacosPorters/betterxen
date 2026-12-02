@@ -197,6 +197,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, co
     }
     bx_xbox_host<ID3D12Device>(self)->CreateConstantBufferView(desc ? &host_desc : nullptr, bx_xbox_host_cpu_handle(dest));
     if (desc) bx_console_mark_cbv(dest.ptr, desc->BufferLocation, host_desc);
+    if (desc && desc->BufferLocation) bx_xbox_survey_cbv(desc->BufferLocation, false);   // diagnostic
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,

@@ -39,7 +39,7 @@ OUT_DIR = Path(__file__).resolve().parents[1]
 FAMILIES = {
     "ID3D12Device11": ("ID3D12Device10", "Device"),
     "ID3D12Resource2": ("ID3D12Resource2", "Resource"),
-    "ID3D12Heap1": ("ID3D12Heap1", "Heap"),
+    "ID3D12Heap1": ("ID3D12Heap", "Heap"),             # Mullion answers ID3D12Heap, not Heap1
     "ID3D12Fence1": ("ID3D12Fence", "Fence"),          # D3DMetal answers ID3D12Fence, not Fence1
     "ID3D12DescriptorHeap": ("ID3D12DescriptorHeap", "DescriptorHeap"),
     "ID3D12RootSignature": ("ID3D12RootSignature", "RootSignature"),
@@ -49,6 +49,14 @@ FAMILIES = {
     "ID3D12CommandSignature": ("ID3D12CommandSignature", "CommandSignature"),
     "ID3D12CommandQueue": ("ID3D12CommandQueue", "CommandQueue"),
     "ID3D12GraphicsCommandList8": ("ID3D12GraphicsCommandList7", "GraphicsCommandList"),
+}
+# Forwarded methods that name a buffer with an offset: method -> {offset parameter: its buffer}.
+BIASED = {
+    "CopyBufferRegion": {1: 0, 3: 2},
+    "ResolveQueryData": {5: 4},
+    "SetPredication": {1: 0},
+    "AtomicCopyBufferUINT": {1: 0, 3: 2},
+    "AtomicCopyBufferUINT64": {1: 0, 3: 2},
 }
 # Xbox-only slots implemented by hand in xbox_facade.cpp: family -> {method: function}.
 CUSTOM = {
@@ -98,8 +106,10 @@ CUSTOM = {
                "CreatePlacedShaderResourceViewX": "bx_xbox_device_create_placed_srv_x",
                "CreatePlacedUnorderedAccessViewX": "bx_xbox_device_create_placed_uav_x"},
     "Resource": {"GetGPUVirtualAddress": "bx_xbox_resource_get_gpu_virtual_address",
-                 "Map": "bx_xbox_resource_map", "Unmap": "bx_xbox_resource_unmap"},
+                 "Map": "bx_xbox_resource_map", "Unmap": "bx_xbox_resource_unmap",
+                 "GetDesc": "bx_xbox_resource_get_desc", "GetDesc1": "bx_xbox_resource_get_desc1"},
     "Fence": {"GetGpuAddressX": "bx_xbox_fence_get_gpu_address_x", "Signal": "bx_xbox_fence_signal"},
+    "Heap": {"GetProtectedResourceSession": "bx_xbox_heap_get_protected_resource_session"},
     "CommandQueue": {"ExecuteCommandLists": "bx_xbox_queue_execute_command_lists",
                      "Signal": "bx_xbox_queue_signal", "Wait": "bx_xbox_queue_wait",
                      "PresentX": "bx_xbox_queue_present_x",
@@ -284,6 +294,11 @@ def emit_forward(family, slot, name, pc, struct_return):
             call.append(f"u{i}.data()")
         else:
             call.append(f"a{i}")
+    # A buffer that is the title's own memory starts some bytes into its host buffer
+    # (unified_memory.h): an offset into a named buffer has that buffer's bias added.
+    for offset_index, resource_index in BIASED.get(name, {}).items():
+        resource = WRAPPABLE.match(params[resource_index][0]).group(2)
+        call[offset_index] = f"a{offset_index} + bx_xbox_buffer_bias(bx_xbox_unwrap_as<{resource}>(a{resource_index}))"
     wrap_out = len(params) >= 2 and canon(params[-2][0]) == "REFIID" and canon(params[-1][0]) == "void**"
     host = f"bx_xbox_host<{iface}>(self)"
     lines = [f"static {ret} STDMETHODCALLTYPE x_{family}_{slot}(void* self{''.join(', ' + d for d in decl)}) {{",
@@ -296,6 +311,8 @@ def emit_forward(family, slot, name, pc, struct_return):
         lines.append(f"    {host}->{name}({', '.join(call)});")
     elif wrap_out and ret == "HRESULT":
         n = len(params)
+        # The host is asked for a PC interface: a title may name an Xbox-only interface ID.
+        call[n - 2] = f"bx_xbox_host_riid(a{n - 2})"
         lines += [f"    HRESULT hr = {host}->{name}({', '.join(call)});",
                   f'    if (FAILED(hr)) bx_xbox_log_host_failure("Xbox{family}", "{name}", hr);',
                   f"    return bx_xbox_wrap_result(hr, a{n - 2}, a{n - 1});"]

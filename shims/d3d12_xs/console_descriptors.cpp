@@ -176,6 +176,7 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
     // to a null view: never to memory that is gone.
     const bool released = ok && view.texture && !view.resource;
     if (ok && !use.texture && !view.texture) {
+        bx_xbox_survey_cbv(view.title_va, true);   // diagnostic (unified-memory survey)
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
         // Fresh bytes from title memory when it can be read; otherwise the view as created, or a
         // null view when the buffer behind it has been released.

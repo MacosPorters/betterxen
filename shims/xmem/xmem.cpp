@@ -389,18 +389,27 @@ PVOID WINAPI XMemAllocDefault(SIZE_T size, uint64_t attributes) {
 
 VOID WINAPI XMemFreeDefault(PVOID address, uint64_t /*attributes*/) {
     if (!address) return;
-    std::lock_guard guard(usage_lock);
-    const auto found = virtual_blocks.find(reinterpret_cast<uintptr_t>(address));
-    if (found != virtual_blocks.end()) {
-        heap_bytes -= found->second;
-        virtual_blocks.erase(found);
-        VirtualFree(address, 0, MEM_RELEASE);
-        return;
+    const auto at = reinterpret_cast<uintptr_t>(address);
+    uint64_t size = 0;
+    void* heap_block = nullptr;   // null: a VirtualAlloc block
+    {
+        std::lock_guard guard(usage_lock);
+        const auto found = virtual_blocks.find(at);
+        if (found != virtual_blocks.end()) {
+            size = found->second;
+            virtual_blocks.erase(found);
+        } else {
+            HeapHeader header;
+            std::memcpy(&header, static_cast<unsigned char*>(address) - sizeof(header), sizeof(header));
+            size = header.size;
+            heap_block = header.raw;
+        }
+        heap_bytes -= size;
     }
-    HeapHeader header;
-    std::memcpy(&header, static_cast<unsigned char*>(address) - sizeof(header), sizeof(header));
-    heap_bytes -= header.size;
-    std::free(header.raw);
+    // Before the memory goes: a host object over it must be dropped first (bx_xmem_internal.h).
+    bx_xmem::notify_mapping_changed(at, at + static_cast<uintptr_t>(size));
+    if (heap_block) std::free(heap_block);
+    else VirtualFree(address, 0, MEM_RELEASE);
 }
 
 PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes) {

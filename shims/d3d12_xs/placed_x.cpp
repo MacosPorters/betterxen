@@ -22,6 +22,7 @@
 #include "gdk_xg.h"
 #include "xbox_facade.h"
 #include "title_memory.h"
+#include "unified_memory.h"
 
 #include "bx_log.h"
 
@@ -52,6 +53,12 @@ struct Shadow {
     bool simultaneous = false;     // texture made with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
     uint64_t span = 0;             // implicit: the bytes of title memory the resource covers
     bool reserved = false;         // texture made as a reserved resource: memory mapped at first use
+    // Unified title memory (unified_memory.h): the host buffer is the title's memory, spanning the
+    // 64 KiB pages the buffer touches; the title's buffer starts `host_bias` bytes into it. Nothing
+    // is ever copied for it. `stale`: the title has mapped other pages under it since.
+    bool unified = false;
+    bool stale = false;
+    uint64_t host_bias = 0;
     uint64_t host_bytes = 0;       // diagnostic: what the host says the resource takes (0 for a reserved texture)
     unsigned char used = 0;        // diagnostic: how the title has used it (bx_xbox_note_resource_use)
     uint64_t made_ms = 0, first_use_ms = 0;   // diagnostic: GetTickCount64 at creation and at first use
@@ -184,6 +191,13 @@ void release_texture_memory(const void* host) {
 // Copies between a buffer's title memory and its host resource, when the host is CPU-mappable.
 bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end) {
     if (!s.buffer || end <= begin || end > s.size) return false;
+    if (s.unified) return true;   // the host buffer is the title's memory: there is nothing to copy
+    // The host buffer holds desc.Width bytes. The title memory of a committed resource is as large
+    // as its allocation, which is rounded up (to 64 KiB for a buffer): a copy of that whole size
+    // would run past the host buffer, into whatever the host keeps after it, or off its mapping
+    // (a page fault on a host that maps exactly the buffer).
+    if (end > s.desc.Width) end = s.desc.Width;
+    if (end <= begin) return false;
     void* mapped = nullptr;
     const D3D12_RANGE none{0, 0};
     if (FAILED(s.host->Map(0, to_host ? &none : nullptr, &mapped)) || !mapped) return false;
@@ -300,8 +314,9 @@ bool readable(const void* p, uint64_t size) {
     return bx_title_memory_present(reinterpret_cast<uintptr_t>(p), size);
 }
 
+// `allow_unified`: a buffer may be the title's memory itself (unified_memory.h) instead of a copy.
 HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc, const char* method,
-                    ID3D12Resource** out) {
+                    ID3D12Resource** out, bool allow_unified = true) {
     *out = nullptr;
     const bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     D3D12_HEAP_PROPERTIES heap{};
@@ -317,6 +332,32 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     constexpr UINT kPcResourceFlags = 0x1FF;
     host_desc.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
     host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(desc.Flags & kPcResourceFlags);
+    // A buffer whose memory the host can wrap is that memory (unified_memory.h): no copy is made,
+    // now or later. A refused one, and every buffer when that is off, gets a copy as before.
+    if (buffer && allow_unified && bx_unified_enabled()) {
+        ID3D12Resource* shared = nullptr;
+        uint64_t bias = 0;
+        if (bx_unified_buffer(title_va, desc.Width, host_desc.Flags, &shared, &bias)) {
+            Shadow record{shared, title_va, desc.Width, true, desc, 0};
+            record.unified = true;
+            record.host_bias = bias;
+            if (!remember(record)) {
+                shared->Release();
+                return E_OUTOFMEMORY;
+            }
+            static std::atomic<uint64_t> made{0};
+            const uint64_t n = ++made;
+            if ((n & (n - 1)) == 0) {
+                char detail[200];
+                std::snprintf(detail, sizeof(detail), "%s title_va=0x%llx width=%llu: the host buffer is the title's memory (bias %llu); total=%llu",
+                              method, static_cast<unsigned long long>(title_va), static_cast<unsigned long long>(desc.Width),
+                              static_cast<unsigned long long>(bias), static_cast<unsigned long long>(n));
+                bx_log_emit(BX_LOG_INFO, "d3d12_xs", "placed_x_unified", detail);
+            }
+            *out = shared;
+            return S_OK;
+        }
+    }
     if (bx_is_console_only_format(desc.Format)) {
         bx_note_console_format(desc.Format, "CreatePlacedResourceX");
         host_desc.Format = bx_host_resource_format(desc.Format);
@@ -473,7 +514,8 @@ ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D
         std::vector<const void*> overlapping;
         for_candidates_locked(title_va, title_va + span, [&](size_t i) {
             const Shadow& s = g_shadows[i];
-            if (s.title_va == title_va && same_shape(s.desc, desc)) {
+            // A copy is asked for: a shared buffer at this address (unified_memory.h) is not one.
+            if (s.title_va == title_va && same_shape(s.desc, desc) && !s.unified) {
                 same = s.host;
                 return true;
             }
@@ -490,7 +532,9 @@ ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D
     }
     if (!replaced.empty()) retire_implicit(replaced);
     ID3D12Resource* resource = nullptr;
-    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource))) return nullptr;
+    // A copy for now: a view names its elements from the address it is given, which a shared
+    // buffer has only when the view's stride divides the buffer's bias.
+    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource, false))) return nullptr;
     std::lock_guard<std::mutex> guard(g_lock);
     const size_t i = find_host_locked(resource);
     if (i != SIZE_MAX) {
@@ -815,6 +859,12 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
         bx_console_mark_srv(dest.ptr, resource, host_desc);
         return;
     }
+    {   // diagnostic (unified-memory survey)
+        const bool raw = (pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT e = raw ? 4 : pc.Buffer.StructureByteStride ? pc.Buffer.StructureByteStride : bx_texture_element_bytes(pc.Format, &block);
+        bx_xbox_survey_buffer_view(view_location(xbox_desc), block ? 0 : e, raw ? 0 : pc.Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+    }
     // On the console this view is a buffer descriptor in the title's memory: titles copy it into
     // their draws' tables with plain stores, and scalar buffer loads read it like a constant buffer.
     // Leave a marker of a constant view of its title memory, so the copy carries it and translated
@@ -851,6 +901,12 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const 
     if (!resource) return;
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
+    if (pc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {   // diagnostic (unified-memory survey)
+        const bool raw = (pc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT e = raw ? 4 : pc.Buffer.StructureByteStride ? pc.Buffer.StructureByteStride : bx_texture_element_bytes(pc.Format, &block);
+        bx_xbox_survey_buffer_view(view_location(xbox_desc), block ? 0 : e, raw ? 0 : pc.Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+    }
     bx_xbox_create_host_uav(device, resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest), "CreatePlacedRawUnorderedAccessViewX");
 }
 
@@ -862,6 +918,18 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Reso
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
     ID3D12Resource* host_resource = bx_xbox_unwrap_as(resource);
     const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = xbox_desc ? host.of(&pc, "CreatePlacedShaderResourceViewX") : nullptr;
+    D3D12_SHADER_RESOURCE_VIEW_DESC biased{};
+    if (host_desc && host_desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        const bool raw = (host_desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT element = raw ? 4
+                             : host_desc->Buffer.StructureByteStride ? host_desc->Buffer.StructureByteStride
+                                                                     : bx_texture_element_bytes(host_desc->Format, &block);
+        biased = *host_desc;
+        host_resource = bx_xbox_buffer_for_view(bx_xbox_host<ID3D12Device>(self), host_resource, block ? 0 : element,
+                                                &biased.Buffer.FirstElement);
+        host_desc = &biased;
+    }
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     // Translated draws find the view through its marker, as for CreateShaderResourceView (#745).
     bx_console_mark_srv(dest.ptr, host_resource, host_desc);
@@ -881,13 +949,122 @@ bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_
     bool found = false;
     for_candidates_locked(title, title + 1, [&](size_t i) {
         const Shadow& s = g_shadows[i];
-        if (title >= s.title_va && title < s.title_va + s.size) {
-            *host = s.host->GetGPUVirtualAddress() + (title - s.title_va);
+        if (title >= s.title_va && title < s.title_va + s.size && !s.stale) {
+            *host = s.host->GetGPUVirtualAddress() + s.host_bias + (title - s.title_va);
             found = true;
         }
         return found;
     });
     return found;
+}
+
+uint64_t bx_xbox_buffer_bias(ID3D12Resource* host) {
+    if (!host || !bx_unified_enabled()) return 0;
+    std::lock_guard<std::mutex> guard(g_lock);
+    const size_t i = find_host_locked(host);
+    return i == SIZE_MAX ? 0 : g_shadows[i].host_bias;
+}
+
+bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESOURCE_DESC* title_desc, uint64_t* bias) {
+    if (!host || !bx_unified_enabled()) return false;
+    std::lock_guard<std::mutex> guard(g_lock);
+    const size_t i = find_host_locked(host);
+    if (i == SIZE_MAX || !g_shadows[i].unified) return false;
+    if (title_va) *title_va = g_shadows[i].title_va;
+    if (title_desc) *title_desc = g_shadows[i].desc;
+    if (bias) *bias = g_shadows[i].host_bias;
+    return true;
+}
+
+bool bx_xbox_copy_unified_buffers(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src) {
+    if (!dst || !src || !bx_unified_enabled()) return false;
+    uint64_t dst_bias = 0, src_bias = 0;
+    D3D12_RESOURCE_DESC dst_desc{}, src_desc{};
+    const bool dst_shared = bx_xbox_unified_buffer(dst, nullptr, &dst_desc, &dst_bias);
+    const bool src_shared = bx_xbox_unified_buffer(src, nullptr, &src_desc, &src_bias);
+    if (!dst_shared && !src_shared) return false;
+    if (!dst_shared) dst->GetDesc(&dst_desc);
+    if (!src_shared) src->GetDesc(&src_desc);
+    if (dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || src_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    list->CopyBufferRegion(dst, dst_bias, src, src_bias, dst_desc.Width < src_desc.Width ? dst_desc.Width : src_desc.Width);
+    return true;
+}
+
+ID3D12Resource* bx_xbox_buffer_for_view(ID3D12Device* device, ID3D12Resource* host, UINT element, UINT64* first) {
+    uint64_t title_va = 0, bias = 0;
+    D3D12_RESOURCE_DESC desc{};
+    if (!bx_xbox_unified_buffer(host, &title_va, &desc, &bias)) return host;
+    if (element && bias % element == 0) {
+        *first += bias / element;
+        return host;
+    }
+    static std::atomic<uint64_t> copies{0};
+    const uint64_t n = ++copies;
+    if ((n & (n - 1)) == 0) {
+        char detail[200];
+        std::snprintf(detail, sizeof(detail),
+                      "a view of %u-byte elements of the shared buffer at 0x%llx cannot start on a whole element (bias %llu): "
+                      "made on a copy of the buffer; total=%llu",
+                      element, static_cast<unsigned long long>(title_va), static_cast<unsigned long long>(bias),
+                      static_cast<unsigned long long>(n));
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "unified_view_copy", detail);
+    }
+    ID3D12Resource* copy = implicit_shadow(device, title_va, desc);
+    return copy ? copy : host;
+}
+
+extern "C" D3D12_RESOURCE_DESC* STDMETHODCALLTYPE bx_xbox_resource_get_desc(void* self, D3D12_RESOURCE_DESC* out) {
+    BX_D3D_TRACE("XboxResource", "GetDesc");
+    auto* host = bx_xbox_host<ID3D12Resource>(self);
+    if (bx_xbox_unified_buffer(host, nullptr, out, nullptr)) return out;
+    return host->GetDesc(out);
+}
+
+extern "C" D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE bx_xbox_resource_get_desc1(void* self, D3D12_RESOURCE_DESC1* out) {
+    BX_D3D_TRACE("XboxResource", "GetDesc1");
+    auto* host = bx_xbox_host<ID3D12Resource2>(self);
+    D3D12_RESOURCE_DESC title{};
+    if (bx_xbox_unified_buffer(host, nullptr, &title, nullptr)) {
+        // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC followed by SamplerFeedbackMipRegion.
+        *out = D3D12_RESOURCE_DESC1{};
+        std::memcpy(out, &title, sizeof(title));
+        return out;
+    }
+    return host->GetDesc1(out);
+}
+
+void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
+    static std::atomic<uint64_t> total{0};
+    size_t hit = 0;
+    uint64_t first_va = 0, first_size = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for_candidates_locked(begin, end, [&](size_t i) {
+            Shadow& s = g_shadows[i];
+            if (s.unified && !s.stale && s.title_va < end && begin < s.title_va + s.size) {
+                s.stale = true;
+                if (!hit++) {
+                    first_va = s.title_va;
+                    first_size = s.size;
+                }
+            }
+            return false;
+        });
+    }
+    if (!hit) return;
+    // The buffer still shows the pages it was made over. Memory bound by address is found again
+    // through bx_unified_gpu_va; a call that names the buffer itself keeps the old pages (logged).
+    const uint64_t before = total.fetch_add(hit), after = before + hit;
+    if (before == 0 || (after ^ before) > before) {
+        char detail[200];
+        std::snprintf(detail, sizeof(detail),
+                      "the title mapped other pages at 0x%llx..0x%llx under %zu shared placed buffer(s) (first 0x%llx, %llu bytes); "
+                      "their host buffers keep the pages they were made over; total=%llu",
+                      static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), hit,
+                      static_cast<unsigned long long>(first_va), static_cast<unsigned long long>(first_size),
+                      static_cast<unsigned long long>(after));
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "unified_stale_buffer", detail);
+    }
 }
 
 /*
@@ -916,7 +1093,7 @@ size_t buffer_holding_locked(uint64_t va, uint64_t size) {
     size_t found = SIZE_MAX;
     for_candidates_locked(va, va + (size ? size : 1), [&](size_t i) {
         const Shadow& s = g_shadows[i];
-        if (s.buffer && va >= s.title_va && va + size <= s.title_va + s.size) found = i;
+        if (s.buffer && !s.stale && va >= s.title_va && va + size <= s.title_va + s.size) found = i;
         return found != SIZE_MAX;
     });
     return found;
@@ -932,10 +1109,14 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
         std::lock_guard<std::mutex> guard(g_lock);
         const size_t i = buffer_holding_locked(title, size);
         if (i != SIZE_MAX) {
-            *host = g_shadows[i].host->GetGPUVirtualAddress() + (title - g_shadows[i].title_va);
+            *host = g_shadows[i].host->GetGPUVirtualAddress() + g_shadows[i].host_bias + (title - g_shadows[i].title_va);
+            if (g_shadows[i].unified) return true;   // the title's memory itself: nothing to refresh at submission
             found = true;
         }
     }
+    // Plain title memory the host can wrap is bound as it is: the GPU reads it when the commands
+    // run, as on the console, and nothing is copied at submission.
+    if (!found && bx_unified_gpu_va(title, size, host)) return true;
     if (!found) {
         if (!readable(reinterpret_cast<const void*>(title), size)) return false;
         ID3D12Device* device = nullptr;
@@ -949,7 +1130,7 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
         desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         ID3D12Resource* resource = nullptr;
-        const HRESULT hr = make_shadow(device, title, desc, "host buffer for bound title memory", &resource);
+        const HRESULT hr = make_shadow(device, title, desc, "host buffer for bound title memory", &resource, false);
         device->Release();
         if (FAILED(hr) || !resource) return false;
         *host = resource->GetGPUVirtualAddress();
@@ -999,8 +1180,8 @@ D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {
     bool found = false;
     for_candidates_locked(title, title + 1, [&](size_t i) {
         const Shadow& s = g_shadows[i];
-        if (title >= s.title_va && title < s.title_va + s.size) {
-            out = s.host->GetGPUVirtualAddress() + (title - s.title_va);
+        if (title >= s.title_va && title < s.title_va + s.size && !s.stale) {
+            out = s.host->GetGPUVirtualAddress() + s.host_bias + (title - s.title_va);
             found = true;
         }
         return found;
@@ -1220,6 +1401,41 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
 
 namespace {
 
+/* Diagnostic (unified-memory survey): filled by the bx_xbox_survey_* calls below. */
+struct Survey {
+    std::atomic<uint64_t> views[4]{};   // raw, structured, typed, element size unknown
+    std::atomic<uint64_t> of_resources{0};
+    std::atomic<uint64_t> fits{0}, fits_shifted{0}, misfits{0};
+    std::atomic<uint64_t> cbv_made{0}, cbv_made_aligned{0}, cbv_used{0}, cbv_used_aligned{0};
+    std::atomic<uint64_t> remapped{0}, remapped_under_placed{0}, remapped_under_view{0};
+    std::mutex lock;
+    std::map<UINT, std::pair<uint64_t, uint64_t>> by_element;   // element bytes -> views, views that do not fit
+} g_survey;
+
+void report_survey() {
+    auto n = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load()); };
+    char detail[400];
+    std::snprintf(detail, sizeof(detail),
+                  "buffer views: raw %llu, structured %llu, typed %llu, unknown %llu (of placed resources %llu); start a whole element "
+                  "into their 64 KiB page %llu, only into an earlier 16 KiB page %llu, neither %llu; constant buffers 256-aligned: "
+                  "made %llu of %llu, used %llu of %llu",
+                  n(g_survey.views[0]), n(g_survey.views[1]), n(g_survey.views[2]), n(g_survey.views[3]), n(g_survey.of_resources),
+                  n(g_survey.fits), n(g_survey.fits_shifted), n(g_survey.misfits), n(g_survey.cbv_made_aligned), n(g_survey.cbv_made),
+                  n(g_survey.cbv_used_aligned), n(g_survey.cbv_used));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "unified_survey", detail);
+    int at = std::snprintf(detail, sizeof(detail),
+                           "pages remapped by CopyPageMappings %llu: under a live placed buffer %llu, under a view's buffer only %llu; "
+                           "views by element bytes (count/misfit):",
+                           n(g_survey.remapped), n(g_survey.remapped_under_placed), n(g_survey.remapped_under_view));
+    std::lock_guard<std::mutex> guard(g_survey.lock);
+    for (const auto& [element, counts] : g_survey.by_element) {
+        if (at <= 0 || at >= static_cast<int>(sizeof(detail)) - 40) break;
+        at += std::snprintf(detail + at, sizeof(detail) - at, " %u:%llu/%llu", element, static_cast<unsigned long long>(counts.first),
+                            static_cast<unsigned long long>(counts.second));
+    }
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "unified_survey_detail", detail);
+}
+
 /*
  * Diagnostic (unified-memory measurements): every 10 s of submissions, what the host resources
  * this file made take, by kind. Buffers are counted at the size asked for, committed textures at
@@ -1347,9 +1563,69 @@ void report_host_memory() {
                   "buffers placed in title memory cover %llu distinct 64 KiB pages of title addresses (%.0f MiB); the ones made for views alone %llu (%.0f MiB)",
                   all_pages, all_pages * 65536.0 / kMiB, of_views, of_views * 65536.0 / kMiB);
     bx_log_emit(BX_LOG_INFO, "d3d12_xs", "host_memory_buffer_pages", detail);
+    report_survey();
 }
 
 } // namespace
+
+namespace {
+
+bool survey_fits(uint64_t title_va, UINT element, bool* shifted) {
+    // In a host buffer that starts on the 64 KiB page: the view starts a whole number of elements in.
+    const bool fit = (title_va & 0xFFFF) % element == 0;
+    // Or in one that starts some 16 KiB host pages earlier.
+    *shifted = fit;
+    for (uint64_t k = 1; !*shifted && k < 64; ++k) *shifted = ((title_va & 0x3FFF) + k * 16384) % element == 0;
+    return fit;
+}
+
+} // namespace
+
+void bx_xbox_survey_buffer_view(uint64_t title_va, UINT element, int kind) {
+    ++g_survey.views[kind < 0 || kind > 3 ? 3 : kind];
+    if (!element) return;
+    bool shifted = false;
+    const bool fit = survey_fits(title_va, element, &shifted);
+    ++(fit ? g_survey.fits : shifted ? g_survey.fits_shifted : g_survey.misfits);
+    std::lock_guard<std::mutex> guard(g_survey.lock);
+    auto& entry = g_survey.by_element[element];
+    ++entry.first;
+    if (!fit) ++entry.second;
+}
+
+void bx_xbox_survey_resource_view(ID3D12Resource* host, UINT element, int kind) {
+    uint64_t title_va = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = find_host_locked(host);
+        if (i == SIZE_MAX || !g_shadows[i].buffer) return;
+        title_va = g_shadows[i].title_va;
+    }
+    ++g_survey.of_resources;
+    bx_xbox_survey_buffer_view(title_va, element, kind);
+}
+
+void bx_xbox_survey_cbv(uint64_t title_va, bool at_use) {
+    ++(at_use ? g_survey.cbv_used : g_survey.cbv_made);
+    if ((title_va & 255) == 0) ++(at_use ? g_survey.cbv_used_aligned : g_survey.cbv_made_aligned);
+}
+
+void bx_xbox_survey_remap(uint64_t page_va) {
+    bool placed = false, view = false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for_candidates_locked(page_va, page_va + 65536, [&](size_t i) {
+            const Shadow& s = g_shadows[i];
+            if (s.buffer && !s.title_attributes && page_va < s.title_va + s.size && s.title_va < page_va + 65536) {
+                (s.implicit ? view : placed) = true;
+            }
+            return placed;
+        });
+    }
+    ++g_survey.remapped;
+    if (placed) ++g_survey.remapped_under_placed;
+    else if (view) ++g_survey.remapped_under_view;
+}
 
 void bx_xbox_note_resource_use(ID3D12Resource* host, unsigned how) {
     if (!host) return;
