@@ -235,5 +235,82 @@ probes with `CX_ROOT=<that root> BX_PROBE_BACKEND=dxmt`.
 | P8 `OpenExistingHeapFromAddress` on `VirtualAlloc` memory | not implemented | succeeds, both directions coherent |
 | P8 tiles of a reserved texture mapped to the imported heap | | `UpdateTileMappings` never returns (process idle) |
 
-`p8_import.cpp` holds the import checks. Not run on Mullion: the conformance suite, the shims and
-the target build.
+`p8_import.cpp` holds the import checks. Not run on that release: the conformance suite, the shims
+and the target build.
+
+## P9: wrapping title memory by its address (Mullion `main`)
+
+The target build maps pool pages to GPU addresses in scattered order, so a range of GPU addresses is
+not one stretch of the pool's file mapping and cannot be a placed buffer on a heap opened from that
+mapping. `ID3D12Device13::OpenExistingHeapFromAddress1(address, size)` takes the range by address
+instead. In Mullion the size is honoured since commit `c34bbc3c0` (2026-11-28); release
+v0.5-alpha.4 ignores it and wraps the one allocation at the address. P9 therefore ran on the CI build
+of `main` at `2f023cc05` (archive SHA-256
+`8fab29463a7296eaef05a8b5e7949d5f02955ba684611cf22e1fb40827c2cab1`), installed by its own installer
+into a bottle of its own. Launching through CrossOver's own `bin/wine --bottle <that bottle>` uses it: the
+bottle's settings name its root.
+
+`p9_import_address.cpp` lays memory out as xmem does for a title: a placeholder reservation, two
+reserved sections, one view per 64 KiB page, pool pages in shuffled order from both sections.
+
+| Check | Result |
+| --- | --- |
+| 16 such slots opened as one heap, a buffer placed on it at offset 0 | yes |
+| A GPU write across five page boundaries, at a 16-byte-aligned offset | the memory shows it |
+| A CPU write to the memory, read by the GPU with no `Map` | yes |
+| Another address of one of the pool pages | same bytes, both ways |
+| A 1,040-byte range written through a one-page alias | seen by the memory and by the 16-page alias |
+| A buffer with `ALLOW_UNORDERED_ACCESS` on such a heap | created |
+| A heap starting 16 KiB into a slot | created, same bytes |
+| One slot remapped to another pool page under a live alias | the old alias keeps reading and writing the OLD page; an alias made afterwards reads the new one |
+| Four slots unmapped under a live alias, then the alias used and released | no failure |
+| A range with an uncommitted part | refused, `E_INVALIDARG` |
+| A committed stretch inside an ordinary allocation | opened, both directions coherent |
+| Read-only slots | opened; the GPU reads them correctly (GPU writes not tried) |
+
+Costs (4,096 slots of untouched memory, 256 MiB):
+
+| Measure | Result |
+| --- | --- |
+| One alias of one page (heap and buffer) | 18 to 23 microseconds |
+| 4,096 single-page aliases live, memory untouched | footprint +9 MiB, resident +9 MiB: the pages are not brought in |
+| About 10,000 aliases live (several per page) | footprint +24 MiB, about 2.4 KiB each |
+| One alias of 16 / 256 / 2,048 pages | 0.7 / 5.9 / 69 ms to make |
+| After releasing all of them | footprint back below the starting figure |
+
+What follows from it: a host buffer can be the title's own memory at its own address, whatever pool
+pages lie behind it; an alias must be made again when a page under it is remapped; an alias is cheap
+enough to make per page range. Not shown by this probe: shader reads and writes through views of
+such a buffer, and anything on the target build.
+
+On this `main` build probe P3's RGBA8 tile-sharing check fails as it does on D3DMetal (the tiles are
+stored encoded); the BC1 and reserved-buffer checks pass.
+
+## P10: a reserved buffer as a stretch of GPU address space (both layers)
+
+The other route to shared buffers does not need the host to wrap title memory. A page the GPU must
+see lives in a CPU-visible heap; the native helper of P1 lays that heap page under the title's
+address; and a reserved host buffer takes its 64 KiB tiles from those heap pages, so any stretch of
+title addresses is one contiguous host buffer whatever pages lie behind it, and a page remap is a
+tile update. `p10_mirror.cpp`:
+
+| Check | D3DMetal 3.0 | Mullion `main` |
+| --- | --- | --- |
+| Reserved buffer of 1 GiB | created, +0 MiB | created, +0 MiB |
+| 16 consecutive tiles mapped to scattered heap pages | yes | yes |
+| A CPU write into a heap page after the mapping, read by the GPU through the buffer | yes | yes |
+| A GPU write across three tiles | lands in the three scattered heap pages | the same |
+| A second reserved buffer over the same heap page | same bytes | same bytes |
+| A tile mapped to another heap page | reads that page | reads that page |
+| A tile never mapped | reads zeros | reads zeros |
+| A tile unmapped again | reads other bytes (not zeros) | reads zeros |
+| A heap page laid under a title-style address by the helper | both directions coherent with the buffer | the same |
+| Reserved buffers of 16 / 64 / 256 GiB | created in 0.4 / 1.1 / 4.6 ms, footprint +4 / +16 / +64 MiB, last tile usable | not run |
+| Reserved buffer of 1,024 GiB | the process ends (exit 5) | not run |
+| 1,000 single-tile updates | 25 microseconds each to call, 47 until in place | 218 each |
+| One update of 1,024 consecutive / scattered tiles | 0.10 / 3.8 ms | 1.4 / 1.9 ms |
+| Footprint with about 3,000 tiles mapped onto a 64 MiB heap | +134 MiB | +4 MiB |
+
+The last D3DMetal row is not explained: the heap itself is 64 MiB. It needs a measurement of its
+own before this route is sized. Not shown: a reserved buffer bound as vertex, index or constant
+data, or read by a shader.
