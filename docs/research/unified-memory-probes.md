@@ -401,3 +401,16 @@ does not count; the pool pages under shared buffers are pinned while the buffers
 system's wired memory did not fall. The loading screens were the same by eye in all three. Not
 compared: pixels, anything past the intro's first three minutes, and frame times (the frame counts
 above are whole-run totals under different loads).
+
+**Conformance suite with the final shims** (81 tests: the 78 of `main` and `test_dxil_names`,
+`test_xmem_mapping_listener`, `test_d3d12_unified_buffer`; `suite.sh`, GDK libraries staged):
+
+| | Pass | Skip | Fail |
+| --- | --- | --- | --- |
+| D3DMetal 3.0 | 74 | 1 (`test_d3d12_unified_buffer`: the host cannot wrap memory) | 6, the same six as before the changes |
+| Mullion `main` | 74 | 0 | 7: those six and `test_d3d12_presentx` (the fault in Mullion at teardown) |
+| Mullion, `BX_UNIFIED_MEMORY=1` for every test | 72 | 0 | 9: those seven, and two tests that count the words "not mapped" in the log, which a line of the new `unified_memory` summary contained; both pass with the line reworded |
+
+With shared buffers on, `test_d3d12_title_memory_geometry` (vertex and index data in plain title
+memory, changed between recording and submission) and `test_d3d12_placed` pass their pixel and byte
+checks through the shared path.

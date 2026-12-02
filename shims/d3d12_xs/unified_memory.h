@@ -42,7 +42,16 @@ bool bx_unified_enabled();
 /* A host buffer of the caller's own over the title range [va, va + size). On success `*host` is a
    new buffer (one reference, the caller's) spanning the range's cover, and `*bias` is where the
    range starts in it. On failure nothing is returned and the reason is counted. */
-bool bx_unified_buffer(uint64_t va, uint64_t size, D3D12_RESOURCE_FLAGS flags, ID3D12Resource** host, uint64_t* bias);
+bool bx_unified_buffer(uint64_t va, uint64_t size, D3D12_RESOURCE_FLAGS flags, ID3D12Resource** host, uint64_t* bias,
+                       UINT element = 0);
+
+/* A view counts whole elements from the start of the buffer it is made on, so a buffer made for a
+   view of `element`-byte elements at `va` must start a whole number of elements before `va`. The
+   host wraps memory from a 16 KiB host page boundary: the buffer starts at the 64 KiB page of `va`
+   when that fits, and otherwise at the nearest earlier host page that does (bx_unified_buffer with
+   `element`; the memory from there must be mapped). False when no start within 1 MiB fits: a
+   stride with a factor of 32 or more at an address that is not a multiple of it. */
+bool bx_unified_view_fits(uint64_t va, UINT element);
 
 /* The host GPU address of title address `va`, for [va, va + size) bound by address (vertex, index
    and root buffers, constant buffers). The buffer behind it is kept here until the memory under

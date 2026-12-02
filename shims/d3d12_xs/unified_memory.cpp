@@ -245,11 +245,32 @@ void bx_unified_init(ID3D12Device* host) {
 
 bool bx_unified_enabled() { return g_enabled.load(); }
 
-bool bx_unified_buffer(uint64_t va, uint64_t size, D3D12_RESOURCE_FLAGS flags, ID3D12Resource** host, uint64_t* bias) {
+namespace {
+
+constexpr uint64_t kHostPage = 16 * 1024;   // what the host wraps memory in
+constexpr unsigned kEarlierPages = 64;      // how far before `va` a buffer for a view may start
+
+// Where a buffer for a view of `element`-byte elements at `va` starts (bx_unified_view_fits), or 0.
+uint64_t view_base(uint64_t va, UINT element) {
+    const uint64_t page = va & ~(kPage - 1);
+    if (!element || (va - page) % element == 0) return page;
+    uint64_t base = va & ~(kHostPage - 1);
+    for (unsigned k = 0; k < kEarlierPages && base >= kHostPage; ++k, base -= kHostPage) {
+        if ((va - base) % element == 0) return base;
+    }
+    return 0;
+}
+
+} // namespace
+
+bool bx_unified_view_fits(uint64_t va, UINT element) { return element && view_base(va, element) != 0; }
+
+bool bx_unified_buffer(uint64_t va, uint64_t size, D3D12_RESOURCE_FLAGS flags, ID3D12Resource** host, uint64_t* bias, UINT element) {
     *host = nullptr;
     *bias = 0;
     if (!g_enabled.load() || !va || !size) return false;
-    const uint64_t base = va & ~(kPage - 1);
+    const uint64_t base = view_base(va, element);
+    if (!base) return false;   // the caller asked bx_unified_view_fits first
     const uint64_t len = ((va + size + kPage - 1) & ~(kPage - 1)) - base;
     std::atomic<uint64_t>* why = nullptr;
     HRESULT hr = E_INVALIDARG;
@@ -335,8 +356,8 @@ void bx_unified_note_submission() {
     char detail[400];
     std::snprintf(detail, sizeof(detail),
                   "shared with the title: %llu placed buffers (%.1f MiB of title memory); bound memory: %zu covers live (%.1f MiB), "
-                  "%llu made, %llu reuses; dropped after a remap or free %llu, released %llu, waiting %zu; copied instead: not "
-                  "mapped %llu, heap refused %llu, buffer refused %llu, too large %llu",
+                  "%llu made, %llu reuses; dropped after a remap or free %llu, released %llu, waiting %zu; copied instead: "
+                  "memory absent %llu, heap refused %llu, buffer refused %llu, too large %llu",
                   n(g_counts.buffers), g_counts.buffer_bytes.load() / 1048576.0, live, g_counts.cover_bytes.load() / 1048576.0,
                   n(g_counts.bound), n(g_counts.bound_hits), n(g_counts.dropped), n(g_counts.released), kept, n(g_counts.absent),
                   n(g_counts.refused_heap), n(g_counts.refused_buffer), n(g_counts.too_large));
