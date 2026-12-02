@@ -23,6 +23,10 @@ struct Page {
     PageBlock* block;
     bool allocated;
     bool releasing;
+    // Diagnostic (unified-memory measurements): who has touched the page since it was allocated.
+    // 1: written through a span of its own (DirectStorage); 2: first touch by the title;
+    // 4: by d3d12_xs; 8: by another module.
+    unsigned char touched = 0;
 };
 
 // One XMemAllocatePhysicalPages call: a single pagefile-backed section holding all its pages,
@@ -388,6 +392,57 @@ View* view_at(uintptr_t address) {
 
 LONG lazy_mapped = 0;   // slots mapped on first touch, logged every 4096
 
+// Diagnostic (unified-memory measurements): pages by who touched them. Counted under memory_lock.
+enum : unsigned char { kBySpan = 1, kByTitle = 2, kByD3D = 4, kByOther = 8 };
+struct TouchCounts {
+    LONG span = 0, title = 0, d3d = 0, other = 0;   // pages first touched this way
+    LONG span_then_title = 0, span_then_d3d = 0, span_then_other = 0;
+} touch_counts;
+
+struct ModuleRange {
+    uintptr_t begin = 0, end = 0;
+    bool holds(uintptr_t at) const { return at >= begin && at < end; }
+};
+ModuleRange module_range(const wchar_t* name) {
+    const HMODULE module = GetModuleHandleW(name);
+    if (!module) return {};
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    return {base, base + nt->OptionalHeader.SizeOfImage};
+}
+
+// Which module the faulting instruction lies in. Resolved before memory_lock is taken.
+unsigned char toucher_of(uintptr_t rip) {
+    static ModuleRange title = module_range(nullptr);
+    static ModuleRange d3d{};
+    if (!d3d.end) d3d = module_range(L"d3d12_xs.dll");
+    return title.holds(rip) ? kByTitle : d3d.holds(rip) ? kByD3D : kByOther;
+}
+
+// Records a first touch of `page` by `who`. Called with memory_lock held.
+void note_touch(Page* page, unsigned char who) {
+    if (page->touched & who) return;
+    const bool by_span = (page->touched & kBySpan) != 0;
+    const bool first = (page->touched & ~kBySpan) == 0;
+    page->touched |= who;
+    if (who == kBySpan) {
+        ++touch_counts.span;
+        return;
+    }
+    if (!first) return;   // counted for its first toucher only
+    if (who == kByTitle) {
+        ++touch_counts.title;
+        if (by_span) ++touch_counts.span_then_title;
+    } else if (who == kByD3D) {
+        ++touch_counts.d3d;
+        if (by_span) ++touch_counts.span_then_d3d;
+    } else {
+        ++touch_counts.other;
+        if (by_span) ++touch_counts.span_then_other;
+    }
+}
+
 // First touch of a recorded slot: map it and run the instruction again. Any instruction in the
 // process takes this path, the title's or a shim's. A system call writing into the slot does not
 // fault but fails, so those writers map the slot first: ReadFile through import_hooks.cpp, and
@@ -403,6 +458,8 @@ LONG CALLBACK lazy_fault(PEXCEPTION_POINTERS ep) {
     LONG verdict = EXCEPTION_CONTINUE_SEARCH;
     LONG touched = 0;
     size_t recorded = 0;
+    const unsigned char who = toucher_of(static_cast<uintptr_t>(ep->ContextRecord->Rip));
+    TouchCounts counts{};
     {
         Lock lock;
         recorded = views.size();
@@ -417,13 +474,22 @@ LONG CALLBACK lazy_fault(PEXCEPTION_POINTERS ep) {
             } else if (map_view(view)) {
                 verdict = EXCEPTION_CONTINUE_EXECUTION;
                 touched = InterlockedIncrement(&lazy_mapped);
+                note_touch(view->page, who);
             }
         }
+        counts = touch_counts;
     }
     if (touched % 4096 == 0 && touched) {
         char detail[96];
         std::snprintf(detail, sizeof(detail), "%ld slots mapped on first touch (%zu recorded)", touched, recorded);
         bx_log_emit(BX_LOG_INFO, "xmem", "lazy_map", detail);
+        char who_detail[256];
+        std::snprintf(who_detail, sizeof(who_detail),
+                      "64 KiB pages: written through spans %ld; first touched by the title %ld (%ld of them span-written), "
+                      "by d3d12_xs %ld (%ld span-written), by other modules %ld (%ld span-written)",
+                      counts.span, counts.title, counts.span_then_title, counts.d3d, counts.span_then_d3d, counts.other,
+                      counts.span_then_other);
+        bx_log_emit(BX_LOG_INFO, "xmem", "page_touches", who_detail);
     }
     SetLastError(saved_error);
     return verdict;
@@ -588,6 +654,7 @@ PVOID map_unreserved(SIZE_T count, const ULONG_PTR* tags) {
         SetLastError(error);
         return nullptr;
     }
+    for (View* v = pending; v; v = v->next) note_touch(v->page, kBySpan);
     publish(pending);
     return base;
 }

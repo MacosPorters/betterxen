@@ -309,6 +309,7 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
         switch (copy[i].Type) {
         case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
             copy[i].Transition.pResource = bx_xbox_unwrap_as(copy[i].Transition.pResource);
+            bx_xbox_note_resource_use(copy[i].Transition.pResource, 2);
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
             copy[i].Aliasing.pResourceBefore = bx_xbox_unwrap_as(copy[i].Aliasing.pResourceBefore);
@@ -316,6 +317,7 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_UAV:
             copy[i].UAV.pResource = bx_xbox_unwrap_as(copy[i].UAV.pResource);
+            bx_xbox_note_resource_use(copy[i].UAV.pResource, 2);
             break;
         default:
             break;
@@ -335,10 +337,12 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
         d = *dst;
         d.pResource = bx_xbox_unwrap_as(d.pResource);
         bx_xbox_texture_memory_for_write(d.pResource);
+        bx_xbox_note_resource_use(d.pResource, 8);
     }
     if (src) {
         s = *src;
         s.pResource = bx_xbox_unwrap_as(s.pResource);
+        bx_xbox_note_resource_use(s.pResource, 8);
     }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
 }
@@ -347,6 +351,8 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_resource(void* self, ID3D12Resource* ds
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyResource");
     ID3D12Resource* d = bx_xbox_unwrap_as<ID3D12Resource>(dst);
     bx_xbox_texture_memory_for_write(d);
+    bx_xbox_note_resource_use(d, 8);
+    bx_xbox_note_resource_use(bx_xbox_unwrap_as<ID3D12Resource>(src), 8);
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(d, bx_xbox_unwrap_as<ID3D12Resource>(src));
 }
 
@@ -355,6 +361,8 @@ void STDMETHODCALLTYPE bx_xbox_list_resolve_subresource(void* self, ID3D12Resour
     BX_D3D_TRACE("XboxGraphicsCommandList", "ResolveSubresource");
     ID3D12Resource* d = bx_xbox_unwrap_as<ID3D12Resource>(dst);
     bx_xbox_texture_memory_for_write(d);
+    bx_xbox_note_resource_use(d, 8);
+    bx_xbox_note_resource_use(bx_xbox_unwrap_as<ID3D12Resource>(src), 8);
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResolveSubresource(d, dst_sub, bx_xbox_unwrap_as<ID3D12Resource>(src), src_sub,
                                                                       format);
 }

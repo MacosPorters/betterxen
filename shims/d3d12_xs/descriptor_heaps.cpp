@@ -242,6 +242,9 @@ void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count
     const UINT n = count > 8 ? 8 : count;
     for (UINT i = 0; rtvs && i < (single_range ? 1u : n); ++i) host_rtvs[i] = bx_xbox_host_cpu_handle(rtvs[i]);
     const D3D12_CPU_DESCRIPTOR_HANDLE host_dsv = dsv ? bx_xbox_host_cpu_handle(*dsv) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    // Diagnostic: with a single range only the first view is known here; the others are not marked.
+    for (UINT i = 0; rtvs && i < (single_range ? 1u : n); ++i) bx_xbox_note_target_bound(host_rtvs[i].ptr);
+    if (dsv) bx_xbox_note_target_bound(host_dsv.ptr);
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->OMSetRenderTargets(n, rtvs ? host_rtvs : nullptr, single_range,
                                                                        dsv ? &host_dsv : nullptr);
     bx_console_list_targets(bx_xbox_host<ID3D12GraphicsCommandList>(self), n, rtvs ? host_rtvs : nullptr, single_range,

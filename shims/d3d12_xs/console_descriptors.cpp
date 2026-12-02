@@ -169,6 +169,7 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         // Held for this resolve: bx_console_forget_resource may drop the registry's reference.
         if (ok && view.resource) view.resource->AddRef();
     }
+    if (ok && view.resource) bx_xbox_note_resource_use(view.resource, 4);   // diagnostic; outside g_view_lock
     const D3D12_CPU_DESCRIPTOR_HANDLE host = bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)});
     uint64_t total = 0;
     // A view whose resource the shim has released (an implicit shadow the title replaced) resolves

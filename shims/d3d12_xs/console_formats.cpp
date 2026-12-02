@@ -248,6 +248,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_RENDER_TARGET_VIEW_DESC* host_desc = host.of(desc, "CreateRenderTargetView");
     bx_xbox_host<ID3D12Device>(self)->CreateRenderTargetView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_xbox_note_target_view(bx_xbox_host_cpu_handle(dest).ptr, host_resource);
     bx_console_rtv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
 }
 
@@ -259,6 +260,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_DEPTH_STENCIL_VIEW_DESC* host_desc = host.of(desc, "CreateDepthStencilView");
     bx_xbox_host<ID3D12Device>(self)->CreateDepthStencilView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_xbox_note_target_view(bx_xbox_host_cpu_handle(dest).ptr, host_resource);
     bx_console_dsv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
 }
 

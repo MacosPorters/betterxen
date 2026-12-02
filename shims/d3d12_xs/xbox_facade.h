@@ -256,6 +256,14 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
 /* Before a title's GPU copy or resolve writes `host` (a host resource): a texture whose memory is
    mapped at first use (placed_x.cpp, #782) gets it now, so the write is kept. */
 void bx_xbox_texture_memory_for_write(ID3D12Resource* host);
+/* Diagnostic (unified-memory measurements): the title used host resource `host`. `how`: 1 bound as a
+   render target or depth buffer, 2 named in a barrier, 4 read or written by a translated draw's view,
+   8 source or destination of a copy or resolve. */
+void bx_xbox_note_resource_use(ID3D12Resource* host, unsigned how);
+/* Diagnostic: a render-target or depth view at host descriptor `handle` shows `host`; and that view
+   was bound. */
+void bx_xbox_note_target_view(uint64_t handle, ID3D12Resource* host);
+void bx_xbox_note_target_bound(uint64_t handle);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);

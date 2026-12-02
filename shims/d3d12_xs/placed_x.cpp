@@ -25,6 +25,7 @@
 
 #include "bx_log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -51,6 +52,9 @@ struct Shadow {
     bool simultaneous = false;     // texture made with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
     uint64_t span = 0;             // implicit: the bytes of title memory the resource covers
     bool reserved = false;         // texture made as a reserved resource: memory mapped at first use
+    uint64_t host_bytes = 0;       // diagnostic: what the host says the resource takes (0 for a reserved texture)
+    unsigned char used = 0;        // diagnostic: how the title has used it (bx_xbox_note_resource_use)
+    uint64_t made_ms = 0, first_use_ms = 0;   // diagnostic: GetTickCount64 at creation and at first use
 };
 
 /*
@@ -274,7 +278,9 @@ void for_candidates_locked(uint64_t lo, uint64_t hi, F f) {
     }
 }
 
-bool remember(const Shadow& shadow) {
+bool remember(const Shadow& new_shadow) {
+    Shadow shadow = new_shadow;
+    shadow.made_ms = GetTickCount64();
     std::lock_guard<std::mutex> guard(g_lock);
     if (g_count == g_capacity) {
         const size_t capacity = g_capacity ? g_capacity * 2 : 64;
@@ -397,6 +403,11 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     Shadow record{resource, title_va, desc.Width, buffer, desc, 0};
     record.simultaneous = made_simultaneous;
     record.reserved = reserved;
+    if (buffer) {
+        record.host_bytes = desc.Width;
+    } else if (!reserved) {
+        record.host_bytes = device->GetResourceAllocationInfo(0, 1, &host_desc).SizeInBytes;
+    }
     if (reserved) {
         std::lock_guard<std::mutex> guard(g_memory_lock);
         g_texture_memory[resource] = TextureMemory{};
@@ -998,8 +1009,14 @@ D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title) {
 }
 
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes) {
-    return remember({host, title_va, size, host->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER, host->GetDesc(),
-                     attributes});
+    Shadow record{host, title_va, size, host->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER, host->GetDesc(), attributes};
+    record.host_bytes = record.desc.Width;
+    ID3D12Device* device = nullptr;
+    if (!record.buffer && SUCCEEDED(host->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
+        record.host_bytes = device->GetResourceAllocationInfo(0, 1, &record.desc).SizeInBytes;
+        device->Release();
+    }
+    return remember(record);
 }
 
 void bx_xbox_texture_memory_for_write(ID3D12Resource* host) {
@@ -1201,9 +1218,173 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
     return host;
 }
 
+namespace {
+
+/*
+ * Diagnostic (unified-memory measurements): every 10 s of submissions, what the host resources
+ * this file made take, by kind. Buffers are counted at the size asked for, committed textures at
+ * the size the host reports for them, reserved textures at the heap mapped behind them.
+ * "committed" resources are the ones a title creates without placing them; "view" buffers are made
+ * for a view of placed memory that has no resource; "bound" ones for memory bound by address.
+ */
+void report_host_memory() {
+    static std::atomic<uint64_t> next{0};
+    const uint64_t now = GetTickCount64();
+    uint64_t due = next.load();
+    if (now < due || !next.compare_exchange_strong(due, now + 10000)) return;
+    struct Kind {
+        uint64_t count = 0, bytes = 0;
+    };
+    Kind buf_placed, buf_committed, buf_view, buf_small, buf_medium, buf_large;
+    Kind written_used, written_unused, used_target, used_barrier_only, used_draw, used_copy, first_use_recent;
+    struct Unused {
+        uint64_t bytes, width;
+        UINT height;
+        int format;
+        UINT flags;
+    };
+    std::vector<Unused> unused;
+    std::vector<uint64_t> buffer_pages, view_pages;
+    Kind tex_reserved, tex_readonly, tex_written, tex_committed_written, tex_committed_other;
+    constexpr UINT kWritten = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    auto add = [](Kind& k, uint64_t bytes) {
+        ++k.count;
+        k.bytes += bytes;
+    };
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (size_t i = 0; i < g_count; ++i) {
+            const Shadow& s = g_shadows[i];
+            if (s.buffer) {
+                add(s.title_attributes ? buf_committed : s.implicit ? buf_view : buf_placed, s.host_bytes);
+                add(s.host_bytes < 16384 ? buf_small : s.host_bytes < (1u << 20) ? buf_medium : buf_large, s.host_bytes);
+                if (!s.title_attributes && s.size) {   // placed in title memory: the 64 KiB pages it covers
+                    for (uint64_t page = s.title_va >> 16; page <= (s.title_va + s.size - 1) >> 16; ++page) {
+                        buffer_pages.push_back(page);
+                        if (s.implicit) view_pages.push_back(page);
+                    }
+                }
+            } else if (s.reserved) {
+                add(tex_reserved, 0);
+            } else {
+                const bool written = (static_cast<UINT>(s.desc.Flags) & kWritten) != 0;
+                if (written) {
+                    if (s.used) {
+                        add(written_used, s.host_bytes);
+                        if (s.used & 1) add(used_target, s.host_bytes);
+                        if (s.used == 2) add(used_barrier_only, s.host_bytes);
+                        if (s.used & 4) add(used_draw, s.host_bytes);
+                        if (s.used & 8) add(used_copy, s.host_bytes);
+                        if (now - s.first_use_ms < 30000) add(first_use_recent, s.host_bytes);
+                    } else {
+                        add(written_unused, s.host_bytes);
+                        unused.push_back({s.host_bytes, s.desc.Width, s.desc.Height, static_cast<int>(s.desc.Format), static_cast<UINT>(s.desc.Flags)});
+                    }
+                }
+                add(s.title_attributes ? (written ? tex_committed_written : tex_committed_other) : (written ? tex_written : tex_readonly),
+                    s.host_bytes);
+            }
+        }
+    }
+    uint64_t upload_bytes = 0, uploads = 0, retired = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_texture_lock);
+        for (const auto& entry : g_texture_uploads) {
+            if (entry.second.upload) {
+                ++uploads;
+                upload_bytes += entry.second.upload_bytes;
+            }
+        }
+        retired = g_retired.size();
+    }
+    constexpr double kMiB = 1024.0 * 1024.0;
+    char detail[400];
+    std::snprintf(detail, sizeof(detail),
+                  "host buffers MiB (count): placed %.0f (%llu), committed %.0f (%llu), for views %.0f (%llu); "
+                  "by size: under 16 KiB %.0f (%llu), to 1 MiB %.0f (%llu), larger %.0f (%llu)",
+                  buf_placed.bytes / kMiB, static_cast<unsigned long long>(buf_placed.count), buf_committed.bytes / kMiB,
+                  static_cast<unsigned long long>(buf_committed.count), buf_view.bytes / kMiB,
+                  static_cast<unsigned long long>(buf_view.count), buf_small.bytes / kMiB, static_cast<unsigned long long>(buf_small.count),
+                  buf_medium.bytes / kMiB, static_cast<unsigned long long>(buf_medium.count), buf_large.bytes / kMiB,
+                  static_cast<unsigned long long>(buf_large.count));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "host_memory_buffers", detail);
+    std::snprintf(detail, sizeof(detail),
+                  "host textures MiB (count): reserved, mapped now %.0f (%llu mappings made so far, %llu reserved live); placed read-only committed %.0f (%llu); "
+                  "placed GPU-written %.0f (%llu); title-committed GPU-written %.0f (%llu), other %.0f (%llu); "
+                  "upload buffers %.0f (%llu live, %llu retiring)",
+                  g_mapped_bytes.load() / kMiB, static_cast<unsigned long long>(g_mapped_count.load()),
+                  static_cast<unsigned long long>(tex_reserved.count), tex_readonly.bytes / kMiB,
+                  static_cast<unsigned long long>(tex_readonly.count), tex_written.bytes / kMiB,
+                  static_cast<unsigned long long>(tex_written.count), tex_committed_written.bytes / kMiB,
+                  static_cast<unsigned long long>(tex_committed_written.count), tex_committed_other.bytes / kMiB,
+                  static_cast<unsigned long long>(tex_committed_other.count), upload_bytes / kMiB,
+                  static_cast<unsigned long long>(uploads), static_cast<unsigned long long>(retired));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "host_memory_textures", detail);
+    std::snprintf(detail, sizeof(detail),
+                  "GPU-written textures MiB (count): used %.0f (%llu), never used %.0f (%llu); of the used: bound as a target %.0f (%llu), "
+                  "in a translated draw's view %.0f (%llu), copied %.0f (%llu), named in a barrier only %.0f (%llu); first used in the last 30 s %.0f (%llu)",
+                  written_used.bytes / kMiB, static_cast<unsigned long long>(written_used.count), written_unused.bytes / kMiB,
+                  static_cast<unsigned long long>(written_unused.count), used_target.bytes / kMiB,
+                  static_cast<unsigned long long>(used_target.count), used_draw.bytes / kMiB, static_cast<unsigned long long>(used_draw.count),
+                  used_copy.bytes / kMiB, static_cast<unsigned long long>(used_copy.count), used_barrier_only.bytes / kMiB,
+                  static_cast<unsigned long long>(used_barrier_only.count), first_use_recent.bytes / kMiB,
+                  static_cast<unsigned long long>(first_use_recent.count));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "host_memory_written_use", detail);
+    std::sort(unused.begin(), unused.end(), [](const Unused& a, const Unused& b) { return a.bytes > b.bytes; });
+    int at = std::snprintf(detail, sizeof(detail), "largest never-used GPU-written textures (MiB WxH format flags):");
+    for (size_t i = 0; i < unused.size() && i < 10 && at > 0 && at < static_cast<int>(sizeof(detail)) - 40; ++i) {
+        at += std::snprintf(detail + at, sizeof(detail) - at, " %.0f %llux%u f%d 0x%x;", unused[i].bytes / kMiB,
+                            static_cast<unsigned long long>(unused[i].width), unused[i].height, unused[i].format, unused[i].flags);
+    }
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "host_memory_written_unused", detail);
+    auto distinct = [](std::vector<uint64_t>& pages) {
+        std::sort(pages.begin(), pages.end());
+        return static_cast<unsigned long long>(std::unique(pages.begin(), pages.end()) - pages.begin());
+    };
+    const unsigned long long all_pages = distinct(buffer_pages), of_views = distinct(view_pages);
+    std::snprintf(detail, sizeof(detail),
+                  "buffers placed in title memory cover %llu distinct 64 KiB pages of title addresses (%.0f MiB); the ones made for views alone %llu (%.0f MiB)",
+                  all_pages, all_pages * 65536.0 / kMiB, of_views, of_views * 65536.0 / kMiB);
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "host_memory_buffer_pages", detail);
+}
+
+} // namespace
+
+void bx_xbox_note_resource_use(ID3D12Resource* host, unsigned how) {
+    if (!host) return;
+    std::lock_guard<std::mutex> guard(g_lock);
+    const size_t i = find_host_locked(host);
+    if (i == SIZE_MAX) return;
+    if (!g_shadows[i].used) g_shadows[i].first_use_ms = GetTickCount64();
+    g_shadows[i].used |= static_cast<unsigned char>(how);
+}
+
+namespace {
+std::mutex g_target_lock;
+std::unordered_map<uint64_t, ID3D12Resource*> g_target_views;   // host descriptor -> the resource its view shows (not referenced)
+} // namespace
+
+void bx_xbox_note_target_view(uint64_t handle, ID3D12Resource* host) {
+    std::lock_guard<std::mutex> guard(g_target_lock);
+    g_target_views[handle] = host;
+}
+
+void bx_xbox_note_target_bound(uint64_t handle) {
+    ID3D12Resource* host = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_target_lock);
+        auto it = g_target_views.find(handle);
+        if (it != g_target_views.end()) host = it->second;
+    }
+    // The pointer is only looked up, never dereferenced: a released resource is no longer in the table.
+    bx_xbox_note_resource_use(host, 1);
+}
+
 void bx_xbox_placed_note_submission() {
     ++g_submissions;
     sweep_implicit();
+    report_host_memory();
 }
 
 void bx_xbox_placed_forget(IUnknown* host) {
