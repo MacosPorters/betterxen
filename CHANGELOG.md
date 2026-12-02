@@ -10,6 +10,7 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Added
+- **Unified memory probes (research only, no shim change).** `tools/probes/unified-memory/` holds three synthetic D3D12 programs and a Wine builtin helper pair (`bx_host.dll` and an x86_64 Mach-O `bx_host.so`, built by its `build.sh`, not by `scripts/build-shims.sh`). Results for one host are in `docs/research/unified-memory-probes.md`: a heap page mapped over a section view with `mach_vm_remap` is shared by the CPU and the GPU in both directions, D3DMetal accounts heaps in 256 MiB pools, a small committed buffer costs about 1.7 KiB, and BC1 tiles of reserved textures can be taken from, and shared on, a CPU-visible heap.
 - **Ghidra first: unimplemented calls name their callers, and `bx-cli ghidra` finds the function.**
   - `runtime_veh` logs a `stub_caller` event once for each unimplemented call (signature, stub, direct caller): the stub, its caller and one more frame, as `module+offset`. The stub's own event is unchanged, so report signatures don't change.
   - `bx-cli report` lists those caller chains under each unimplemented call.
