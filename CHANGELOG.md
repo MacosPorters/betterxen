@@ -9,6 +9,12 @@ exact revision and known limitations.
 Guest execution uses original, purpose-built test programs. Commercial Xbox game execution
 remains unsupported.
 
+### Changed
+- **The ladder and the patched-Mullion notice are pages, not pinned issues.**
+  - `docs/ladder.md` holds the current stage, its gate, the latest result and dated status notes, replacing issue #724.
+  - `docs/testing/mullion-patched-build.md` holds the upstream Mullion fixes BetterXen needs (dttdrv/mullion#438, #439) and how to install the patched build, replacing issue #854.
+  - AGENTS.md, the working method and the roadmap point to the ladder page.
+
 ### Removed
 - **D3DMetal is no longer supported; Mullion is the graphics layer (ADR 0012).**
   - **Launcher:** `bx-cli run --backend` no longer accepts `d3dmetal`. `bx-cli preflight` requires a CrossOver bottle Mullion is installed into (`~/Library/Mullion/Bottles/<bottle>/lib/wine`), and `bx-cli doctor` lists them, in place of the `D3DMetal.framework` check.
