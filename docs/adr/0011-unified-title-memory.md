@@ -1,6 +1,6 @@
 # ADR 0011: Unified title memory: a host buffer that is the title's own memory
 
-Status: **Proposed** (2026-12-03); its open points (the graphics layer, the defaults) are settled by [ADR 0012](0012-mullion-replaces-d3dmetal.md). The decision is asked for in #817. The evidence is from local runs on one 16 GB Apple Silicon Mac by the implementer, recorded in [unified-memory-probes.md](../research/unified-memory-probes.md).
+Status: **Accepted** (2026-12-03, with [ADR 0012](0012-mullion-replaces-d3dmetal.md), accepted by the repository owner, which settles its open points: the graphics layer and the defaults; unified title memory is on by default). The decision was asked for in #817. The evidence is from local runs on one 16 GB Apple Silicon Mac by the implementer, recorded in [unified-memory-probes.md](../research/unified-memory-probes.md).
 
 ## Context
 

@@ -74,7 +74,7 @@ AGENTS.md §0 has the binding version. In short, in strict order:
 3. **Then review.** The oldest open, non-draft pull request from *another* person that has no current review. Merge it if it is approved, green and not your person's. Review comes before new work because unreviewed work is worth nothing to the next run.
 4. **Then a handoff issue** of the current stage that no pull request covers.
 5. **Then run the build** and fix the first thing it stops on that no open pull request covers.
-6. **If the run stops on nothing,** make the stage's ten-run gate check and record it in [docs/ladder.md](../ladder.md) by pull request, labelled `needs-human`.
+6. **If the run stops on nothing,** make the stage's ten-run gate check and record it in [docs/ladder.md](../ladder.md) by pull request; if it passes, label that pull request `needs-human`.
 
 An agent stops and labels `needs-human` whenever it meets a decision that is not its to make: a decision gate, a licence or provenance question, a rule change, or two sources of truth that disagree.
 
