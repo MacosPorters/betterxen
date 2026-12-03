@@ -26,6 +26,7 @@
 #include "shader_gate.h"
 
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -786,7 +787,10 @@ bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSi
     list->CopyBufferRegion(ring, base, arguments, arguments_offset, copied);
     if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset, sizeof(UINT));
     transition(list, ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    list->ExecuteIndirect(signature, max_commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
+    // Only whole commands that were copied run: the rest of the slot holds an earlier call's
+    // arguments (a title naming commands past its buffer is invalid input; review of #871).
+    const UINT commands = static_cast<UINT>(std::min<uint64_t>(max_commands, copied / stride));
+    list->ExecuteIndirect(signature, commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
     transition(list, ring, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
     static std::atomic<uint64_t> n{0};
     const uint64_t k = ++n;
