@@ -4,6 +4,8 @@
 
 - [Project README](../README.md) — Overview, quick start, `bx-cli` commands, and verified scope.
 - [Roadmap](roadmap.md) — Single authoritative plan: the foundation milestones (M0–M2) and the stages the target build reaches (Boot, Picture, Menus, World, Fidelity, Playable), with exit gates and decision gates.
+- [Ladder](ladder.md) — The current stage, its gate, the latest gate result and dated status notes (replaces the pinned ladder issue).
+- [Running on a Mullion build with BetterXen's fixes](testing/mullion-patched-build.md) — The upstream Mullion fixes BetterXen needs until they are merged, and how to install the patched build.
 - [Working Method](process/working-method.md) — What an agent does when told "work" — the blocker queue, run protocol, source ranks, pull-request shape and the starting queue.
 - [Parallel Track Architecture](architecture/parallel-tracks.md) — Which track owns which directories, and how the tracks stay apart (one blocker per pull request, ABI first, self-contained tests). The rules themselves are in `AGENTS.md`.
 - [Wave 1 Parallel Backlog](issues/wave-1-backlog.md) — Non-overlapping starter issues across Tracks A–F.
