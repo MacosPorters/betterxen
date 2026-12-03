@@ -180,9 +180,9 @@ uint64_t view_base(uint64_t va, UINT element) {
 }
 
 // A kept cover that holds [va, va + size) from a start that fits `element`, or null. g_lock held.
-Cover* find_locked(uint64_t va, uint64_t size, UINT element, bool earlier_start) {
+Cover* find_locked(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource* exclude = nullptr) {
     auto fits = [&](const Cover& c) {
-        if (va < c.valid_from || va + size > c.base + c.len) return false;
+        if (c.buffer == exclude || va < c.valid_from || va + size > c.base + c.len) return false;
         if (!element) return true;
         if (!earlier_start && (c.base & (kPage - 1))) return false;
         return (va - c.base) % element == 0;
@@ -215,8 +215,13 @@ bool changed_locked(Cover& c, uint64_t begin, uint64_t end) {
 }
 
 // The mapping listener: on the thread that changes the mapping, under xmem's remap lock.
+// Registered whether or not memory is shared: placed_x.cpp also releases its copies of memory the
+// title frees (bx_xbox_placed_mapping_changed).
 void mapping_changed(uint64_t begin, uint64_t end) {
-    if (!g_enabled.load()) return;
+    if (!g_enabled.load()) {
+        bx_xbox_placed_mapping_changed(begin, end);
+        return;
+    }
     size_t gone = 0;
     {
         std::lock_guard<std::mutex> guard(g_lock);
@@ -304,6 +309,7 @@ void bx_unified_init(ID3D12Device* host) {
     log(BX_LOG_INFO, detail);
     if (!same_memory || !wanted) {
         if (device13) device13->Release();
+        bx_xmem_set_mapping_listener(mapping_changed);   // for the copies placed_x.cpp makes instead
         return;
     }
     host->AddRef();
@@ -344,7 +350,8 @@ bool bx_unified_buffer(uint64_t va, uint64_t size, D3D12_RESOURCE_FLAGS flags, b
     return true;
 }
 
-bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource** host, uint64_t* offset) {
+bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource** host, uint64_t* offset,
+                      ID3D12Resource* exclude) {
     *host = nullptr;
     *offset = 0;
     if (!g_enabled.load() || !va) return false;
@@ -357,7 +364,7 @@ bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_sta
     };
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        if (Cover* c = find_locked(va, size, element, earlier_start)) {
+        if (Cover* c = find_locked(va, size, element, earlier_start, exclude)) {
             take(*c);
             ++uses;
             return true;
@@ -385,7 +392,7 @@ bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_sta
         // A cover serves views that write as well as views that read, and bound memory.
         hr = wrap(base, len, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &why, [&](ID3D12Resource* buffer) {
             std::lock_guard<std::mutex> guard(g_lock);
-            if (Cover* c = find_locked(va, size, element, earlier_start)) {   // another thread made one meanwhile
+            if (Cover* c = find_locked(va, size, element, earlier_start, exclude)) {   // another thread made one meanwhile
                 take(*c);
                 return false;
             }

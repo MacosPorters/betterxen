@@ -12,6 +12,10 @@
  *     4 KiB (the shim copies the console allocation behind it); after Unmap the total stops growing.
  * Expected values come from these sizes and submission counts, not from the shim.
  *
+ * Both are the copy path. Unified title memory (ADR 0011, on by default since ADR 0012) shares
+ * such memory with the host instead of copying it, so the test turns it off (BX_UNIFIED_MEMORY=0)
+ * before the shim reads the switch. The copy path stays as unified memory's fallback.
+ *
  * Slots (Xbox-layout tables, ADR 0009): as in test_d3d12_title_memory_geometry.
  */
 #include <windows.h>
@@ -122,6 +126,7 @@ int main() {
         std::fprintf(stderr, "FAIL: test_d3d12_title_copy_counters: BX_LOG_FILE is not set; run through bx-cli run --log\n");
         return 1;
     }
+    SetEnvironmentVariableA("BX_UNIFIED_MEMORY", "0");   // the copy path is what is counted here
     alignas(8) unsigned char title_params[80] = {};
     const UINT version = 0x20004;   // a non-zero version selects the Xbox-layout device
     std::memcpy(title_params, &version, sizeof(version));

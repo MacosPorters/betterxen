@@ -71,8 +71,10 @@ bool bx_unified_view_fits(uint64_t va, UINT element);
    caller takes no reference: the buffer is kept here until the title maps other pages under the
    range or frees it, and is released some submissions after that. `earlier_start` false: only a
    buffer that starts at a 64 KiB page will do. False when the range cannot be wrapped (counted and
-   logged) or no start fits the element size. */
-bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource** host, uint64_t* offset);
+   logged) or no start fits the element size. A copy may exclude its other operand so that the
+   two roles are represented by distinct host resources. */
+bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource** host, uint64_t* offset,
+                      ID3D12Resource* exclude = nullptr);
 
 /* The host GPU address of title address `va`, for [va, va + size) bound by address (vertex, index
    and root buffers): bx_unified_cover without an element size. */
@@ -84,6 +86,8 @@ bool bx_unified_find_gpu_va(uint64_t va, D3D12_GPU_VIRTUAL_ADDRESS* host);
 /* Per queue submission: releases buffers dropped long enough ago and logs the counters. */
 void bx_unified_note_submission();
 
-/* placed_x.cpp: the title memory at [begin, end) changed under placed buffers made by
-   bx_unified_buffer. Called from the mapping listener. */
+/* placed_x.cpp: the title memory at [begin, end) changed (remapped, unmapped or freed): placed
+   buffers made by bx_unified_buffer over it are marked stale, and the range is recorded so that
+   copies of memory the title has freed are released. Called from the mapping listener, which is
+   registered whether or not unified memory is on; it must not call XMem functions. */
 extern "C" void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end);

@@ -45,6 +45,9 @@ pub enum Stage {
     Vertex,
     Pixel,
     Compute,
+    /// A mesh shader (DXIL program kind 13), run on the console as an NGG subgroup of 64-lane
+    /// waves. See [`Translator::with_mesh`] for its entry registers and outputs.
+    Mesh,
 }
 
 /// Where a scalar register's value came from.
@@ -60,6 +63,9 @@ enum Prov {
     TableDescriptor(u32, u32),
     /// A texture descriptor: entry `.1` of root parameter `.0`'s table.
     Texture(u32, u32),
+    /// A texture descriptor at an index computed by the shader in root parameter `.0`'s table;
+    /// SGPR `.1` holds the entry index (descriptor indexing).
+    TextureAt(u32, u16),
     CbWord(u32, u32, u32),
     /// Root value `.0` (a 32-bit value of the packed root arguments), read from memory.
     Root(u32),
@@ -165,6 +171,38 @@ pub fn dxgi(format: &str) -> u32 {
         _ => 0,
     }
 }
+
+/// Typed buffer loads (`buffer_load_format_*`, #822). Their data format is in the buffer
+/// descriptor, which is only known when the work is submitted, so the translated shader reads the
+/// bytes raw and unpacks them by a format code that `d3d12_xs` puts in a root constant: one 32-bit
+/// code per typed binding, slot k of the constants at `b0, space` [`FORMAT_SPACE`], in the order of
+/// the `USE FMT <root parameter> <entry>` layout lines. The code:
+///
+/// * bits 3:0, the kind: [`FORMAT_KIND_RAW`] (not a format translated here: d3d12_xs logs it, and
+///   the shader returns the raw dwords), [`FORMAT_KIND_32`] (32-bit components),
+///   [`FORMAT_KIND_16_FLOAT`] (16-bit floats), [`FORMAT_KIND_8_UNORM`] (8-bit UNORM),
+///   [`FORMAT_KIND_10_10_10_2_UNORM`];
+/// * bits 6:4, the components the format has (1 to 4). Components it lacks read 0, and w reads
+///   1 (D3D12's default component mapping);
+/// * bit 7, an integer format: a missing w reads integer 1, not 1.0;
+/// * bits 15:8, the element size in bytes: the index stride of an `idxen` load.
+pub const FORMAT_KIND_RAW: u32 = 0;
+pub const FORMAT_KIND_32: u32 = 1;
+pub const FORMAT_KIND_16_FLOAT: u32 = 2;
+pub const FORMAT_KIND_8_UNORM: u32 = 3;
+pub const FORMAT_KIND_10_10_10_2_UNORM: u32 = 4;
+/// Register space of the format codes' root constants (`d3d12_xs` widen()).
+pub const FORMAT_SPACE: u32 = 300;
+/// Typed bindings one pipeline may read: the root constants `d3d12_xs` appends.
+pub const FORMAT_SLOTS: usize = 8;
+
+/// Descriptor indexing: a texture whose table entry the shader computes is read from an unbounded
+/// array over root parameter i's whole table: `Texture2D<float4> texarr{i}_2d[] : register(t0,
+/// space TEXTURE_ARRAY_SPACE_2D + i)`, and `Texture2DArray` in space TEXTURE_ARRAY_SPACE_2D_ARRAY +
+/// i. Named in a `USE TEXARR <root parameter> <dim>` layout line (dim as the MIMG field: 1 2D,
+/// 5 2D array); `d3d12_xs` aliases those spaces to the table.
+pub const TEXTURE_ARRAY_SPACE_2D: u32 = 400;
+pub const TEXTURE_ARRAY_SPACE_2D_ARRAY: u32 = 500;
 
 /// tbuffer formats with a host input format: (buffer format, DXGI name, components, float).
 const TBUF_FORMATS: &[(&str, &str, usize, bool)] = &[
@@ -287,6 +325,16 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "(uint)max(min((int){a}, (int){b}), min(max((int){a}, (int){b}), (int){c}))",
     ),
     ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
+    // RDNA 2 ISA: D = S0[23:0] * S1[23:0] + S2, low 32 bits.
+    (
+        "v_mad_u32_u24",
+        "((({a} & 0xffffffu) * ({b} & 0xffffffu)) + {c})",
+    ),
+    // RDNA 2 ISA: D = S0[23:0] * S1[23:0] + S2 with signed 24-bit sources (VOP3 322).
+    (
+        "v_mad_i32_i24",
+        "(uint)((((int)({a} << 8u)) >> 8) * (((int)({b} << 8u)) >> 8) + (int){c})",
+    ),
     (
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
@@ -325,6 +373,8 @@ fn base_name(name: &str) -> (&str, &str) {
 /// 0's table, s9 root parameter 1's, and so on (inference from the console compiler's listings and
 /// the target build: tables are read through `s_mov_b32 sN, s(8+k); s_mov_b32 sN+1, 0`).
 const FIRST_TABLE_SGPR: u16 = 8;
+/// The first root-data SGPR of a mesh shader (see [`Translator::with_mesh`]).
+const FIRST_MESH_ROOT_SGPR: u16 = 16;
 const TABLE_COUNT: u16 = 8;
 
 /// The HLSL name suffix of entry `entry` of root parameter `table`'s table: `{entry}` for table 0
@@ -336,6 +386,36 @@ fn res_suffix(table: u32, entry: u32) -> String {
     } else {
         format!("{table}_{entry}")
     }
+}
+
+/// HLSL for typed loads from table buffer `cb{n}` whose format code is in slot `k`: the dword at
+/// any byte address (`bx_cbw{n}`), and the unpacked element (`bx_fmtload{n}(index, byte offset)`).
+/// UNORM values are c / (2^bits - 1); 16-bit floats are widened exactly by f16tof32.
+fn typed_load_helpers(n: &str, k: usize) -> Vec<String> {
+    let code = format!("bx_fmt[{}][{}]", k / 4, k % 4);
+    vec![
+        format!(
+            "uint bx_cbw{n}(uint a) {{ uint lo = cb{n}_word(a >> 2); uint s = (a & 3u) * 8u; \
+return s == 0u ? lo : ((lo >> s) | (cb{n}_word((a >> 2) + 1u) << (32u - s))); }}"
+        ),
+        format!(
+            "uint4 bx_fmtload{n}(uint index, uint offset) {{ uint c = {code}; uint kind = c & 15u; \
+uint a = index * ((c >> 8) & 255u) + offset; \
+uint4 w = uint4(bx_cbw{n}(a), bx_cbw{n}(a + 4u), bx_cbw{n}(a + 8u), bx_cbw{n}(a + 12u)); \
+if (kind == {raw}u) return w; uint4 r = w; \
+if (kind == {f16}u) r = uint4(asuint(f16tof32(w.x)), asuint(f16tof32(w.x >> 16)), asuint(f16tof32(w.y)), asuint(f16tof32(w.y >> 16))); \
+if (kind == {u8}u) r = uint4(asuint(float(w.x & 255u) / 255.0f), asuint(float((w.x >> 8) & 255u) / 255.0f), \
+asuint(float((w.x >> 16) & 255u) / 255.0f), asuint(float(w.x >> 24) / 255.0f)); \
+if (kind == {u1010102}u) r = uint4(asuint(float(w.x & 1023u) / 1023.0f), asuint(float((w.x >> 10) & 1023u) / 1023.0f), \
+asuint(float((w.x >> 20) & 1023u) / 1023.0f), asuint(float(w.x >> 30) / 3.0f)); \
+uint comps = (c >> 4) & 7u; if (comps < 2u) r.y = 0u; if (comps < 3u) r.z = 0u; \
+if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r; }}",
+            raw = FORMAT_KIND_RAW,
+            f16 = FORMAT_KIND_16_FLOAT,
+            u8 = FORMAT_KIND_8_UNORM,
+            u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
+        ),
+    ]
 }
 
 /// `vN = <value>;` as `vN = exec ? (<value>) : vN;`, keeping the line's indentation.
@@ -403,23 +483,69 @@ fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
         || inst.name.starts_with("v_cmp")
         || inst.name.starts_with("v_readfirstlane")
         || inst.name.starts_with("v_readlane")
+        // Read other lanes in uniform control flow and select their own write by `exec`.
+        || inst.name.starts_with("v_permlane")
+        // Reads other lanes in uniform control flow and selects its own write by `exec`.
+        || inst.name == "ds_swizzle_b32"
     {
         return false;
     }
-    if stage == Stage::Compute {
+    if matches!(stage, Stage::Compute | Stage::Mesh) {
         // Compute wave64 cross-lane and LDS-write instructions emit a threadgroup barrier in
         // uniform control flow and predicate their own register/memory writes with `exec`.
         if inst.name.starts_with("v_permlane")
             || matches!(inst.ext, Some(Extension::Dpp(_)))
             || (inst.format == Format::Ds
-                && (inst.name.contains("write")
-                    || inst.name.contains("store")
-                    || inst.name.contains("swizzle")))
+                && (inst.name.contains("write") || inst.name.contains("store")))
         {
             return false;
         }
     }
     true
+}
+
+/// The lane `lane` reads with `v_permlane16_b32` (`x16` false) or `v_permlanex16_b32`, given the
+/// lane selects S1 (`lo`, lanes 0-7 of a row) and S2 (`hi`, lanes 8-15) (RDNA 2 ISA VOP3 887, 888).
+fn permlane_source(lane: &str, lo: &str, hi: &str, x16: bool) -> String {
+    let row = if x16 {
+        format!("(({lane} & ~31u) | (({lane} & 16u) ^ 16u))")
+    } else {
+        format!("({lane} & ~15u)")
+    };
+    format!("({row} | ((((({lane} & 8u) != 0u) ? ({hi}) : ({lo})) >> (({lane} & 7u) * 4u)) & 15u))")
+}
+
+/// The lane a `ds_swizzle_b32` lane reads, from its 16-bit offset (RDNA 2 ISA, "DS_SWIZZLE_B32
+/// Details"): `offset[15]` set swizzles each group of 4 lanes (lane `4g + k` reads lane
+/// `4g + offset[2k+1:2k]`); clear, each group of 32 by masks (`((lane & and) | or) ^ xor` with
+/// and = `offset[4:0]`, or = `offset[9:5]`, xor = `offset[14:10]`). `lane` is this lane's index
+/// in a group of at least 32 lanes. The FFT (`offset >= 0xe000`) and rotate (`>= 0xc000`) modes
+/// are not translated.
+fn swizzle_lane(offset: u32, lane: &str) -> Option<String> {
+    if offset >= 0xc000 {
+        return None;
+    }
+    Some(if offset & 0x8000 != 0 {
+        format!(
+            "(({lane} & ~3u) | ((0x{:x}u >> (({lane} & 3u) << 1)) & 3u))",
+            offset & 0xff
+        )
+    } else {
+        let and_m = offset & 0x1f;
+        let or_m = (offset >> 5) & 0x1f;
+        let xor_m = (offset >> 10) & 0x1f;
+        format!("(({lane} & ~31u) | ((({lane} & {and_m}u) | {or_m}u) ^ {xor_m}u))")
+    })
+}
+
+/// The quad lane every lane of a 4-lane group reads with quad-mode swizzle `offset`, when all four
+/// read the same lane (a broadcast).
+fn swizzle_quad_broadcast(offset: u32) -> Option<u32> {
+    if offset >= 0xc000 || offset & 0x8000 == 0 {
+        return None;
+    }
+    let k = offset & 3;
+    (0..4).all(|i| (offset >> (2 * i)) & 3 == k).then_some(k)
 }
 
 /// A compare condition (GFX10 VOPC names) on expressions `a`, `b`.
@@ -687,6 +813,8 @@ pub struct Translator {
     samplers: BTreeSet<(u32, u32)>,
     /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
     texture_dims: BTreeMap<(u32, u32), u8>,
+    /// (root parameter, MIMG dim) of every texture array read by a computed index.
+    pub texture_arrays: BTreeSet<(u32, u8)>,
     pub inputs: Vec<InputElement>,
     pub attrs: BTreeSet<u32>,
     exports: BTreeMap<String, Vec<String>>,
@@ -741,10 +869,28 @@ pub struct Translator {
     pub uav_textures: BTreeSet<(u32, u32)>,
     /// Image dimension of each table UAV texture (MIMG `dim`).
     uav_texture_dims: BTreeMap<(u32, u32), u8>,
+    /// (root parameter, table entry) of buffers read by typed loads (`buffer_load_format_*`).
+    pub typed_buffers: BTreeSet<(u32, u32)>,
+    /// The format-code slot of each typed buffer, in slot order: the pipeline's, when its stages
+    /// share the codes; otherwise this stage's own `typed_buffers`.
+    format_slots: Vec<(u32, u32)>,
     /// Pending uniform prelude for the current compute DPP64 instruction (emitted before the write).
     dpp64_prelude: Vec<String>,
     /// Pending write condition for the current compute DPP64 instruction.
     dpp64_conds: Vec<String>,
+    /// Mesh shader: the most vertices and primitives one group outputs (`PSV0`).
+    ms_max_vertices: u32,
+    ms_max_primitives: u32,
+    /// Mesh shader: reads `s3` (wave index in bits 27:24) or `v5` (group index above bit 7)
+    /// as they are on entry.
+    reads_entry_s3: bool,
+    reads_entry_v5: bool,
+    /// Mesh shader: writes `m0` (`bx_m0`), the operand of `s_sendmsg`.
+    uses_m0: bool,
+    /// Mesh shader: sends the output allocation (`s_sendmsg` GS_ALLOC_REQ).
+    sends_alloc: bool,
+    /// Whether the byte-permute helper (`bx_perm`) is needed.
+    uses_perm: bool,
 }
 
 impl Translator {
@@ -757,6 +903,7 @@ impl Translator {
             textures: BTreeSet::new(),
             samplers: BTreeSet::new(),
             texture_dims: BTreeMap::new(),
+            texture_arrays: BTreeSet::new(),
             inputs: Vec::new(),
             attrs: BTreeSet::new(),
             exports: BTreeMap::new(),
@@ -790,8 +937,17 @@ impl Translator {
             uav_buffers: BTreeSet::new(),
             uav_textures: BTreeSet::new(),
             uav_texture_dims: BTreeMap::new(),
+            typed_buffers: BTreeSet::new(),
+            format_slots: Vec::new(),
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
+            ms_max_vertices: 0,
+            ms_max_primitives: 0,
+            reads_entry_s3: false,
+            reads_entry_v5: false,
+            uses_m0: false,
+            sends_alloc: false,
+            uses_perm: false,
         }
     }
 
@@ -799,6 +955,36 @@ impl Translator {
     pub fn with_compute(numthreads: [u32; 3], root: Option<RootLayout>) -> Self {
         let mut t = Self::new(Stage::Compute);
         t.numthreads = numthreads;
+        t.root = root;
+        t
+    }
+
+    /// A mesh shader translator: the group's thread count (`[numthreads]` from `PSV0`), the most
+    /// vertices and primitives it outputs, and an optional root signature layout.
+    ///
+    /// Entry registers and outputs (inferred from every mesh shader of the target build's local
+    /// corpus, 1,569 of 1,569, all `[numthreads(128, 1, 1)]` with 128 vertices and 128
+    /// triangles, and confirmed by probes of the project's own compiled with the console
+    /// compiler: docs/research/console-shader-abi.md, "Mesh stage"):
+    /// * waves are 64 lanes; bits 27:24 of `s3` are the wave's index in the group, so the thread
+    ///   index is `(s3 >> 24 & 15) * 64 + lane`. No other bit of `s3` is read on entry.
+    /// * `v5` is read only as `v_readfirstlane_b32` followed by a right shift by 7: the group
+    ///   index. It is modelled as `SV_GroupID.x << 7 | thread index`.
+    /// * root data starts at `s16`, in root-parameter order without padding (a table pointer
+    ///   is read like `s8` of a vertex shader).
+    /// * `s_sendmsg 9` (GS_ALLOC_REQ) with `m0 = primitives << 12 | vertices` sets the output
+    ///   counts. Thread i exports vertex i (`exp pos0`, `exp paramN`) and primitive i (`exp
+    ///   prim`: vertex indices in bits 8:0, 18:10 and 28:20; bit 31 a null primitive).
+    pub fn with_mesh(
+        numthreads: [u32; 3],
+        max_vertices: u32,
+        max_primitives: u32,
+        root: Option<RootLayout>,
+    ) -> Self {
+        let mut t = Self::new(Stage::Mesh);
+        t.numthreads = numthreads;
+        t.ms_max_vertices = max_vertices;
+        t.ms_max_primitives = max_primitives;
         t.root = root;
         t
     }
@@ -811,11 +997,26 @@ impl Translator {
     }
 
     fn first_root_sgpr(&self) -> u16 {
-        if self.stage == Stage::Compute {
-            4
-        } else {
-            FIRST_TABLE_SGPR
+        match self.stage {
+            Stage::Compute => 4,
+            Stage::Mesh => FIRST_MESH_ROOT_SGPR,
+            _ => FIRST_TABLE_SGPR,
         }
+    }
+
+    /// Whether the stage runs as 64-lane waves emulated over the group (`bx_gi`): compute and
+    /// mesh shaders. Vertex and pixel shaders run one HLSL lane per console lane.
+    fn wave64(&self) -> bool {
+        matches!(self.stage, Stage::Compute | Stage::Mesh)
+    }
+
+    /// Whether structured code runs every wave of the group in lockstep (`bx_group_min`): a
+    /// group of more than one wave that uses cross-lane operations or LDS. A mesh shader always
+    /// does, because its outputs are written after the whole group has run.
+    fn multi_wave(&self) -> bool {
+        self.wave64()
+            && (self.uses_wave64 || self.uses_lds || self.stage == Stage::Mesh)
+            && self.group_threads() > 64
     }
 
     /// The first SGPR holding `SV_GroupID.x` in a compute shader (`s(4 + root_dwords)`, or `s4`
@@ -832,7 +1033,7 @@ impl Translator {
     }
 
     fn wave_any(&mut self, expr: &str) -> String {
-        if self.stage == Stage::Compute {
+        if self.wave64() {
             self.uses_wave64 = true;
             self.uses_gi = true;
             format!("bx_any64({expr}, bx_gi)")
@@ -856,6 +1057,10 @@ impl Translator {
                 {
                     self.reads_gid[usize::from(n - base)] = true;
                 }
+                if self.stage == Stage::Mesh && n == 3 && !self.written_s.contains(&3) {
+                    self.reads_entry_s3 = true;
+                    self.uses_gi = true;
+                }
                 format!("s{n}")
             }
             Operand::Vgpr { n, count: 1 } => {
@@ -873,6 +1078,10 @@ impl Translator {
                     && !self.written_v.contains(&0)
                 {
                     self.reads_vertex_id = true;
+                }
+                if self.stage == Stage::Mesh && n == 5 && !self.written_v.contains(&5) {
+                    self.reads_entry_v5 = true;
+                    self.uses_gi = true;
                 }
                 if self.stage == Stage::Compute && n < 3 && !self.written_v.contains(&n) {
                     self.reads_gtid[usize::from(n)] = true;
@@ -1212,7 +1421,7 @@ impl Translator {
                         "s_cbranch_execnz" => self.wave_any("exec"),
                         _ => return refuse(format!("instruction '{inst}'")),
                     };
-                    if self.stage == Stage::Compute && taken.contains("bx_any64(") {
+                    if self.wave64() && taken.contains("bx_any64(") {
                         self.lines.push(format!("    bool bx_br = {taken};"));
                         self.lines
                             .push(format!("    blk = (bx_br) ? {t}u : {next_word};"));
@@ -1243,9 +1452,7 @@ impl Translator {
         let mut out = body;
         out.push("    uint blk = 0u;".into());
         out.push(format!("    blk = {}u;", blocks.first().map_or(0, |b| b.0)));
-        let multi_wave = self.stage == Stage::Compute
-            && (self.uses_wave64 || self.uses_lds)
-            && self.group_threads() > 64;
+        let multi_wave = self.multi_wave();
         if multi_wave {
             self.uses_gi = true;
             out.push("    uint bx_iter = 0u;".into());
@@ -1303,7 +1510,7 @@ impl Translator {
             out.push("        else { if (bx_run) { blk = 0xffffffffu; } }".into());
             out.push("        if (!bx_run) { exec = bx_saved_exec; }".into());
             out.push("    }".into());
-        } else if self.stage == Stage::Compute {
+        } else if self.wave64() {
             out.push("    uint bx_iter = 0u;".into());
             out.push("    [loop] while (blk != 0xffffffffu && ++bx_iter < 65536u) {".into());
             for (k, (id, lines)) in blocks.iter().enumerate() {
@@ -1369,8 +1576,23 @@ impl Translator {
             }
             self.dpp64_prelude.clear();
             self.dpp64_conds.clear();
+            // A scalar memory load overwrites its destination: it holds data, not a mask.
+            if inst.format == Format::Smem
+                && let Some(Operand::Sgpr { n, count }) = inst.ops.first()
+            {
+                for r in *n..*n + u16::from(*count) {
+                    self.masks.remove(&r);
+                }
+            }
             let before = self.lines.len();
-            self.step(inst)?;
+            self.step(inst).map_err(|e| {
+                // Name the instruction a mask operand was refused in.
+                if e.0.starts_with("mask operand") && !e.0.contains(" in '") {
+                    Unsupported(format!("{} in '{inst}'", e.0))
+                } else {
+                    e
+                }
+            })?;
             if result_mods {
                 self.apply_result_modifiers(inst, before)?;
             }
@@ -1429,7 +1651,7 @@ impl Translator {
             Operand::Special("vcc" | "vcc_lo") => "vcc".into(),
             Operand::Special("exec" | "exec_lo") => "exec".into(),
             Operand::Sgpr { n, .. } if self.masks.contains(&n) => format!("m{n}"),
-            Operand::Sgpr { n, count } if self.stage == Stage::Compute && count == 2 => {
+            Operand::Sgpr { n, count } if self.wave64() && count == 2 => {
                 self.used_s.insert(n);
                 self.used_s.insert(n + 1);
                 self.uses_gi = true;
@@ -1440,7 +1662,7 @@ impl Translator {
             }
             Operand::Int(0) => "false".into(),
             Operand::Int(-1) => "true".into(),
-            Operand::Int(v) if self.stage == Stage::Compute => {
+            Operand::Int(v) if self.wave64() => {
                 self.uses_gi = true;
                 let v64 = i64::from(v) as u64;
                 let lo = v64 as u32;
@@ -1453,7 +1675,7 @@ impl Translator {
                     )
                 }
             }
-            Operand::Literal(v) if self.stage == Stage::Compute => {
+            Operand::Literal(v) if self.wave64() => {
                 self.uses_gi = true;
                 format!("((bx_gi & 63u) < 32u && (((0x{v:x}u >> (bx_gi & 31u)) & 1u) != 0u))")
             }
@@ -1625,7 +1847,7 @@ impl Translator {
         if name == "s_bfm_b64" {
             let width = self.source(inst, 0, false)?;
             let offset = self.source(inst, 1, false)?;
-            let lane = if self.stage == Stage::Compute {
+            let lane = if self.wave64() {
                 self.uses_gi = true;
                 "(bx_gi & 63u)"
             } else {
@@ -1640,7 +1862,7 @@ impl Translator {
         }
         if name == "s_bitreplicate_b64_b32" {
             let src = self.source(inst, 0, false)?;
-            let lane = if self.stage == Stage::Compute {
+            let lane = if self.wave64() {
                 self.uses_gi = true;
                 "(bx_gi & 63u)"
             } else {
@@ -1708,7 +1930,7 @@ impl Translator {
                 }
                 return Ok(true);
             }
-            if self.stage == Stage::Compute {
+            if self.wave64() {
                 let m = self.mask_src(&ops[1])?;
                 self.uses_wave64 = true;
                 self.uses_gi = true;
@@ -1758,6 +1980,20 @@ impl Translator {
                 _ => return refuse(format!("instruction '{}'", inst)),
             };
             let d = self.mask_dst(&ops[0])?;
+            if matches!(self.stage, Stage::Mesh | Stage::Compute)
+                && self.structured
+                && self.group_threads() > 64
+            {
+                // Waves run in lockstep (`multi_wave`): a wave not at this block has exec forced
+                // off and must not overwrite its saved mask or SCC. The ballot stays outside the
+                // guard so every thread reaches its barriers.
+                let any = self.wave_any("bx_ne");
+                let save = d.map(|d| format!(" {d} = old_exec;")).unwrap_or_default();
+                self.emit(format!(
+                    "{{ bool old_exec = exec; bool bx_ne = {new_exec}; bool bx_sc = {any}; if (bx_run) {{ exec = bx_ne;{save} scc = bx_sc; }} }}"
+                ));
+                return Ok(true);
+            }
             let any = self.wave_any("exec");
             self.emit("{ bool old_exec = exec;");
             self.emit(format!("  exec = {new_exec};"));
@@ -1904,7 +2140,7 @@ impl Translator {
     }
 
     fn apply_dpp_mask(&mut self, inst: &Inst, before: usize, word: u32) -> Result<(), Unsupported> {
-        if self.stage == Stage::Compute {
+        if self.wave64() {
             let line = match self.lines.get(before..) {
                 Some([line]) => line.clone(),
                 _ => return refuse(format!("DPP form of '{inst}' is not translated")),
@@ -1995,7 +2231,7 @@ impl Translator {
 
     /// DPP read of `reg` (the raw src0 bits) for this instruction.
     fn dpp_source(&mut self, inst: &Inst, word: u32, reg: &str) -> Result<String, Unsupported> {
-        if self.stage == Stage::Compute {
+        if self.wave64() {
             self.uses_wave64 = true;
             self.uses_gi = true;
             let (index, in_range, fi, zero_if_invalid) = match dpp_marker(inst) {
@@ -2133,6 +2369,25 @@ impl Translator {
             _ if ndw == 4 => {
                 for i in 0..ndw {
                     self.sprov.insert(d + i, Prov::Smp(inst.ops[1].to_string()));
+                }
+                return Ok(());
+            }
+            // An 8-dword texture descriptor at a computed entry of a root table: the entry index
+            // (byte offset / 32) is kept in the first destination register.
+            Operand::Sgpr { n, count: 1 } if ndw == 8 => {
+                let TableRef::Root(k) = table else {
+                    return refuse(format!("register offset in '{inst}'"));
+                };
+                self.used_s.insert(n);
+                self.used_s.insert(d);
+                let at = if inst.mods.offset != 0 {
+                    format!("(s{n} + {}u)", inst.mods.offset)
+                } else {
+                    format!("s{n}")
+                };
+                self.emit(format!("s{d} = {at} >> 5;"));
+                for i in 0..ndw {
+                    self.sprov.insert(d + i, Prov::TextureAt(k, d));
                 }
                 return Ok(());
             }
@@ -2406,6 +2661,87 @@ impl Translator {
         Ok(())
     }
 
+    /// `buffer_load_format_*` from a buffer bound through a descriptor table (#822): the bytes are
+    /// read as the table entry's constant buffer, as raw loads are, and unpacked by the binding's
+    /// format code (see [`FORMAT_KIND_32`] and its neighbours), which also gives the index stride.
+    /// Typed loads through a root buffer or a vertex buffer are refused.
+    fn typed_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let (table, entry) = match self.sprov.get(&rsrc) {
+            Some(Prov::TableDescriptor(table, off)) if off % 32 == 0 => (*table, off / 32),
+            p => {
+                return refuse(format!(
+                    "'{inst}': a typed buffer load through {p:?}; only descriptor-table buffers have a format code (#822)"
+                ));
+            }
+        };
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if !self.typed_buffers.contains(&(table, entry)) && self.typed_buffers.len() >= FORMAT_SLOTS
+        {
+            return refuse(format!(
+                "'{inst}': more than {FORMAT_SLOTS} typed buffers in one shader"
+            ));
+        }
+        // Address = index * stride + voffset + soffset + offset (MUBUF addressing; the stride
+        // comes with the format code).
+        let (index, voffset) = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+            (true, false, Operand::Vgpr { n, count: 1 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                None,
+            ),
+            (false, true, Operand::Vgpr { n, count: 1 }) => (
+                "0u".to_string(),
+                Some(self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?),
+            ),
+            (true, true, Operand::Vgpr { n, count: 2 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                Some(self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?),
+            ),
+            (false, false, Operand::Off) => ("0u".to_string(), None),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let mut terms: Vec<String> = voffset.into_iter().collect();
+        match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => {}
+            Some(op) => terms.push(self.src(&op.clone(), false, false)?),
+        }
+        terms.push(format!("{}u", inst.mods.offset));
+        self.cbs.insert((table, entry));
+        self.typed_buffers.insert((table, entry));
+        let n = res_suffix(table, entry);
+        let t = self.ntmp;
+        let lanes = ["x", "y", "z", "w"];
+        let picks: Vec<String> = (0..usize::from(count))
+            .map(|i| format!("t{t}_{i} = bx_f.{};", lanes[i]))
+            .collect();
+        self.emit(format!(
+            "{{ uint4 bx_f = bx_fmtload{n}({index}, {}); {} }}",
+            terms.join(" + "),
+            picks.join(" ")
+        ));
+        for i in 0..usize::from(count) {
+            let dst = self.dst(&Operand::Vgpr {
+                n: d + i as u16,
+                count: 1,
+            })?;
+            self.emit(format!("{dst} = t{t}_{i};"));
+        }
+        self.tmps.push((t, usize::from(count)));
+        self.ntmp += 1;
+        Ok(())
+    }
+
+    /// The typed buffers in format-code slot order.
+    fn format_slots(&self) -> Vec<(u32, u32)> {
+        if self.format_slots.is_empty() {
+            self.typed_buffers.iter().copied().collect()
+        } else {
+            self.format_slots.clone()
+        }
+    }
+
     fn sop2(&mut self, inst: &Inst, template: &str) -> Result<(), Unsupported> {
         if matches!(inst.ops[0], Operand::Special(s) if s.starts_with("exec")) {
             return refuse(format!("'{inst}'"));
@@ -2522,7 +2858,14 @@ impl Translator {
 
         match name {
             "s_mov_b32" => {
-                // m0 is not modelled; a write to `null` is discarded by the hardware.
+                // A mesh shader's m0 is the operand of its output allocation message; elsewhere
+                // m0 is not modelled. A write to `null` is discarded by the hardware.
+                if self.stage == Stage::Mesh && matches!(ops[0], Operand::Special("m0")) {
+                    let s = self.source(inst, 0, false)?;
+                    self.uses_m0 = true;
+                    self.emit(format!("bx_m0 = {s};"));
+                    return Ok(());
+                }
                 if matches!(ops[0], Operand::Special("m0" | "null")) {
                     return Ok(());
                 }
@@ -2587,7 +2930,7 @@ impl Translator {
                             }
                             self.sprov.insert(d + i, p);
                         }
-                        if self.stage == Stage::Compute && !root_addr {
+                        if self.wave64() && !root_addr {
                             for i in 0..2 {
                                 self.used_s.insert(d + i);
                                 self.used_s.insert(n + i);
@@ -2601,7 +2944,7 @@ impl Translator {
                         let hi = (v >> 32) as u32;
                         self.sprov.insert(d, Prov::Imm(lo));
                         self.sprov.insert(d + 1, Prov::Imm(hi));
-                        if self.stage == Stage::Compute {
+                        if self.wave64() {
                             self.used_s.insert(d);
                             self.used_s.insert(d + 1);
                             self.emit(format!("s{d} = {lo}u;"));
@@ -2611,7 +2954,7 @@ impl Translator {
                     Operand::Literal(v) => {
                         self.sprov.insert(d, Prov::Imm(v));
                         self.sprov.insert(d + 1, Prov::Imm(0));
-                        if self.stage == Stage::Compute {
+                        if self.wave64() {
                             self.used_s.insert(d);
                             self.used_s.insert(d + 1);
                             self.emit(format!("s{d} = 0x{v:x}u;"));
@@ -2741,16 +3084,12 @@ impl Translator {
             "buffer_load_dwordx2" => self.fetch(inst, "R32G32_UINT", false)?,
             "buffer_load_dwordx3" => self.fetch(inst, "R32G32B32_UINT", false)?,
             "buffer_load_dwordx4" => self.fetch(inst, "R32G32B32A32_UINT", false)?,
-            // Typed loads take their data format from the buffer descriptor, which is not known
-            // when translating; reading them as 32-bit floats would be wrong for any other format.
+            // Typed loads take their data format from the buffer descriptor, known only at
+            // submission: a raw read unpacked by a format code (`typed_load`, #822).
             "buffer_load_format_x"
             | "buffer_load_format_xy"
             | "buffer_load_format_xyz"
-            | "buffer_load_format_xyzw" => {
-                return refuse(format!(
-                    "'{inst}': the data format is in the buffer descriptor, not known at translation"
-                ));
-            }
+            | "buffer_load_format_xyzw" => self.typed_load(inst)?,
             "tbuffer_load_format_x"
             | "tbuffer_load_format_xy"
             | "tbuffer_load_format_xyz"
@@ -2771,6 +3110,35 @@ impl Translator {
                 let a = self.source(inst, 0, true)?;
                 let b = self.source(inst, 1, true)?;
                 self.emit(format!("{d} = asuint(mad({a}, {b}, asfloat({d})));"));
+            }
+            "v_perm_b32" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let c = self.source(inst, 2, false)?;
+                let d = self.dst(&ops[0])?;
+                self.uses_perm = true;
+                self.emit(format!("{d} = bx_perm({a}, {b}, {c});"));
+            }
+            "s_bitset1_b32" => {
+                // Data form (a root address's high half is handled by root_high): D[S0[4:0]] = 1.
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = {d} | (1u << ({a} & 31u));"));
+            }
+            "s_not_b32" => {
+                // Data form (the mask form is handled by mask_op): D = ~S0, SCC = D != 0.
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = ~{a};"));
+                if self.structured {
+                    self.emit(format!("scc = {d} != 0u;"));
+                }
             }
             "s_brev_b32" => {
                 if let Some((n, _)) = ops[0].sgpr() {
@@ -2835,7 +3203,7 @@ impl Translator {
                     self.sprov.insert(n, Prov::Unknown);
                 }
                 let d = self.dst(&ops[0])?;
-                if self.stage == Stage::Compute {
+                if self.wave64() {
                     self.uses_wave64 = true;
                     self.uses_gi = true;
                     if self.structured {
@@ -2848,7 +3216,7 @@ impl Translator {
                 }
             }
             "v_readlane_b32" => {
-                if self.stage != Stage::Compute {
+                if !self.wave64() {
                     return refuse(format!("instruction '{inst}'"));
                 }
                 let a = self.source(inst, 0, false)?;
@@ -2868,7 +3236,7 @@ impl Translator {
                 let a = self.source(inst, 0, false)?;
                 let b = self.source(inst, 1, false)?;
                 let d = self.dst(&ops[0])?;
-                let lane = if self.stage == Stage::Compute {
+                let lane = if self.wave64() {
                     self.uses_gi = true;
                     "(bx_gi & 63u)"
                 } else {
@@ -2882,7 +3250,7 @@ impl Translator {
                 let a = self.source(inst, 0, false)?;
                 let b = self.source(inst, 1, false)?;
                 let d = self.dst(&ops[0])?;
-                let lane = if self.stage == Stage::Compute {
+                let lane = if self.wave64() {
                     self.uses_gi = true;
                     "(bx_gi & 63u)"
                 } else {
@@ -2895,8 +3263,20 @@ impl Translator {
             "v_lshrrev_b64" | "v_lshlrev_b64" | "v_ashrrev_i64" => {
                 self.v_shift64(inst)?;
             }
+            "s_sendmsg" => {
+                // GS_ALLOC_REQ (message 9): the group's vertex and primitive counts, from m0.
+                // Every other message, and this one outside a mesh shader, is refused.
+                if self.stage != Stage::Mesh || ops.first() != Some(&Operand::Int(9)) {
+                    return refuse(format!("instruction '{inst}'"));
+                }
+                if !self.uses_m0 {
+                    return refuse(format!("'{inst}' before any write to m0"));
+                }
+                self.sends_alloc = true;
+                self.emit("bx_ms_alloc = bx_m0;");
+            }
             "s_barrier" => {
-                if self.stage != Stage::Compute {
+                if !self.wave64() {
                     return refuse(format!("instruction '{inst}'"));
                 }
                 self.emit("GroupMemoryBarrierWithGroupSync();");
@@ -2936,6 +3316,7 @@ impl Translator {
             "global_store_dwordx2" => self.global_mem(inst, 2, true)?,
             "global_store_dwordx3" => self.global_mem(inst, 3, true)?,
             "global_store_dwordx4" => self.global_mem(inst, 4, true)?,
+            "ds_swizzle_b32" => self.ds_swizzle(inst)?,
             _ if inst.format == Format::Ds => self.ds_op(inst)?,
             // Multiply-add. v_mac/v_mad (GFX10.1 forms the console compiler still emits) are
             // unfused and v_fma* fused; HLSL `mad` lets the compiler choose, as for v_fma_f32.
@@ -3024,8 +3405,9 @@ impl Translator {
                 let b = self.source(inst, 1, false)?;
                 self.emit(format!("{d} = {a} + {b};"));
             }
+            "v_fma_mix_f32" => self.fma_mix(inst, None)?,
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                self.fma_mix(inst, name == "v_fma_mixhi_f16")?
+                self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
             _ if name.starts_with("image_sample") => self.image_sample(inst)?,
             "image_load" | "image_load_mip" => self.image_load(inst)?,
@@ -3038,8 +3420,8 @@ impl Translator {
     }
 
     fn permlane16(&mut self, inst: &Inst, x16: bool) -> Result<(), Unsupported> {
-        if self.stage != Stage::Compute {
-            return refuse(format!("instruction '{inst}'"));
+        if !self.wave64() {
+            return self.permlane16_lanes(inst, x16);
         }
         let src0 = self.source(inst, 0, false)?;
         let s0 = self.source(inst, 1, false)?;
@@ -3082,6 +3464,50 @@ impl Translator {
             self.emit(format!("  if ({}) {{ {d} = bx_pv; }}", conds.join(" && ")));
         }
         self.emit("}");
+        Ok(())
+    }
+
+    /// `v_permlane16_b32` / `v_permlanex16_b32` in a vertex or pixel shader (RDNA 2 ISA VOP3
+    /// 887, 888): lane `16 * row + i` reads lane `lanesel[4i+3:4i]` of its own row (permlane16) or
+    /// of row `{row[1], ~row[0]}` (permlanex16), with `lanesel = {S2, S1}`. Both stay within a
+    /// group of 32 lanes. OP_SEL[0] is FI (an inactive source is read anyway) and OP_SEL[1]
+    /// BOUND_CTRL (an inactive source reads 0; otherwise the lane keeps its destination). The
+    /// read is made in uniform control flow; the write follows `exec`.
+    fn permlane16_lanes(&mut self, inst: &Inst, x16: bool) -> Result<(), Unsupported> {
+        let src0 = self.source(inst, 0, false)?;
+        let s0 = self.source(inst, 1, false)?;
+        let s1 = self.source(inst, 2, false)?;
+        let d = self.dst(&inst.ops[0])?;
+        let fi = (inst.mods.op_sel & 1) != 0;
+        let bc = (inst.mods.op_sel & 2) != 0;
+        let mut lines = vec![
+            "{".to_string(),
+            format!("  uint bx_psrc = {};", permlane_source(LANE, &s0, &s1, x16)),
+            format!("  uint bx_pv = WaveReadLaneAt({src0}, bx_psrc);"),
+        ];
+        let mut conds = Vec::new();
+        if self.structured {
+            conds.push("exec".to_string());
+            if !fi {
+                lines.push(
+                    "  bool bx_pa = WaveReadLaneAt(exec ? 1u : 0u, bx_psrc) != 0u;".to_string(),
+                );
+                if bc {
+                    lines.push("  if (!bx_pa) { bx_pv = 0u; }".to_string());
+                } else {
+                    conds.push("bx_pa".to_string());
+                }
+            }
+        }
+        if conds.is_empty() {
+            lines.push(format!("  {d} = bx_pv;"));
+        } else {
+            lines.push(format!("  if ({}) {{ {d} = bx_pv; }}", conds.join(" && ")));
+        }
+        lines.push("}".to_string());
+        for l in lines {
+            self.emit(l);
+        }
         Ok(())
     }
 
@@ -3134,7 +3560,7 @@ impl Translator {
     }
 
     fn s_bit_mask_scalar(&mut self, inst: &Inst, op: &str) -> Result<(), Unsupported> {
-        if self.stage != Stage::Compute {
+        if !self.wave64() {
             return refuse(format!("instruction '{inst}'"));
         }
         let m = self.mask_src(&inst.ops[1].clone())?;
@@ -3167,7 +3593,7 @@ impl Translator {
         let d = self.dst(&inst.ops[0])?;
         match inst.ops[1] {
             Operand::Special(s @ ("vcc_lo" | "vcc_hi" | "exec_lo" | "exec_hi"))
-                if self.stage == Stage::Compute =>
+                if self.wave64() =>
             {
                 let mask = if s.starts_with("vcc") { "vcc" } else { "exec" };
                 let half = if s.ends_with("_hi") { "y" } else { "x" };
@@ -3427,40 +3853,81 @@ impl Translator {
         Ok(())
     }
 
+    /// `ds_swizzle_b32 vdst, vaddr offset:o`: each active lane writes the value of `vaddr` in the
+    /// lane the offset names, or 0 when that lane is inactive (RDNA 2 ISA, "DS_SWIZZLE_B32
+    /// Details": "reading from an invalid thread results in 0x0"). It reads other lanes, so it is
+    /// computed in uniform control flow and only its write follows `exec`. In a pixel shader the
+    /// quad mode reads with `QuadReadLaneAt`, which includes helper lanes as the console's
+    /// whole-quad mode does.
+    fn ds_swizzle(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if inst.mods.gds {
+            return refuse(format!("instruction '{inst}'"));
+        }
+        let (Some((d, 1)), Some((a, 1))) =
+            (inst.ops[0].vgpr(), inst.ops.get(1).and_then(|o| o.vgpr()))
+        else {
+            return refuse(format!("'{inst}'"));
+        };
+        let off = inst.mods.offset;
+        let src = self.src(&Operand::Vgpr { n: a, count: 1 }, false, false)?;
+        let structured = self.structured;
+        if self.wave64() {
+            let Some(lane) = swizzle_lane(off, "(bx_gi & 63u)") else {
+                return refuse(format!(
+                    "'{inst}': FFT and rotate swizzle modes are not translated"
+                ));
+            };
+            self.uses_wave64 = true;
+            self.uses_gi = true;
+            if structured {
+                self.emit(format!(
+                    "{{ uint bx_sl = {lane}; uint bx_sw = bx_readlane64({src}, bx_sl, bx_gi); uint2 bx_se = bx_ballot64(exec, bx_gi); \
+bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) & 1u) != 0u; if (exec) {{ v{d} = bx_sv ? bx_sw : 0u; }} }}"
+                ));
+            } else {
+                self.emit(format!("v{d} = bx_readlane64({src}, {lane}, bx_gi);"));
+            }
+            self.write_v(d);
+            return Ok(());
+        }
+        let Some(lane) = swizzle_lane(off, LANE) else {
+            return refuse(format!(
+                "'{inst}': FFT and rotate swizzle modes are not translated"
+            ));
+        };
+        let quad = self.stage == Stage::Pixel && off & 0x8000 != 0;
+        let read = |val: &str| -> String {
+            if !quad {
+                return format!("WaveReadLaneAt({val}, {lane})");
+            }
+            match swizzle_quad_broadcast(off) {
+                Some(k) => format!("QuadReadLaneAt({val}, {k}u)"),
+                None => format!(
+                    "uint4(QuadReadLaneAt({val}, 0u), QuadReadLaneAt({val}, 1u), QuadReadLaneAt({val}, 2u), QuadReadLaneAt({val}, 3u))[(0x{:x}u >> (({LANE} & 3u) << 1)) & 3u]",
+                    off & 0xff
+                ),
+            }
+        };
+        let value = read(&src);
+        if structured {
+            let valid = read("(exec ? 1u : 0u)");
+            self.emit(format!(
+                "{{ uint bx_sw = {value}; bool bx_sv = {valid} != 0u; if (exec) {{ v{d} = bx_sv ? bx_sw : 0u; }} }}"
+            ));
+        } else {
+            self.emit(format!("v{d} = {value};"));
+        }
+        self.write_v(d);
+        Ok(())
+    }
+
     fn ds_op(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        if self.stage != Stage::Compute || inst.mods.gds {
+        if !self.wave64() || inst.mods.gds {
             return refuse(format!("instruction '{inst}'"));
         }
         self.uses_lds = true;
         let off = inst.mods.offset;
         match inst.name {
-            "ds_swizzle_b32" => {
-                // Public RDNA 2 ISA: offset[15]==0 is 4-lane quad permute; offset[15]==1 is
-                // 32-lane bitwise (and_mask=off[4:0], or_mask=off[9:5], xor_mask=off[14:10]).
-                let (d, _) = inst.ops[0]
-                    .vgpr()
-                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
-                let src = self.src(&inst.ops[1].clone(), false, false)?;
-                self.uses_wave64 = true;
-                self.uses_gi = true;
-                let lane_expr = if off & 0x8000 != 0 {
-                    let and_m = off & 0x1f;
-                    let or_m = (off >> 5) & 0x1f;
-                    let xor_m = (off >> 10) & 0x1f;
-                    format!("((bx_gi & 32u) | ((((bx_gi & 31u) & {and_m}u) | {or_m}u) ^ {xor_m}u))")
-                } else {
-                    format!("((bx_gi & 60u) | (({off}u >> ((bx_gi & 3u) * 2u)) & 3u))")
-                };
-                if self.structured {
-                    self.emit(format!(
-                        "{{ uint bx_sw = bx_readlane64({src}, {lane_expr}, bx_gi); if (exec) {{ v{d} = bx_sw; }} }}"
-                    ));
-                } else {
-                    self.emit(format!("v{d} = bx_readlane64({src}, {lane_expr}, bx_gi);"));
-                }
-                self.write_v(d);
-                Ok(())
-            }
             "ds_write_b32" | "ds_write_b64" | "ds_write_b128" => {
                 let count = match inst.name {
                     "ds_write_b64" => 2u16,
@@ -3561,21 +4028,28 @@ impl Translator {
         }
     }
 
-    fn fma_mix(&mut self, inst: &Inst, hi: bool) -> Result<(), Unsupported> {
-        // op_sel picks the high half of a source that op_sel_hi says is f16. On an f32 source
-        // it has no meaning. neg_hi is the packed-math modifier, not the mix one.
-        if inst.mods.neg_hi != 0 {
-            return refuse(format!("'{inst}'"));
-        }
-        for i in 0..3 {
-            if inst.mods.op_sel & (1 << i) != 0 && inst.mods.op_sel_hi & (1 << i) == 0 {
-                return refuse(format!("op_sel on a 32-bit source in '{inst}'"));
-            }
-        }
+    /// `v_fma_mix_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16` (RDNA 2 ISA, VOP3P opcodes 32-34):
+    /// one multiply-add of sources each selected by {op_sel_hi, op_sel}: 0 or 1 is the 32-bit
+    /// value, 2 its f16 low half, 3 its f16 high half. NEG negates a source and NEG_HI acts as
+    /// absolute value. `dest`: `None` writes the f32 result; `Some(hi)` converts it to f16 and
+    /// writes the high (`true`) or low half, keeping the other half.
+    fn fma_mix(&mut self, inst: &Inst, dest: Option<bool>) -> Result<(), Unsupported> {
         let mut srcs = Vec::new();
         for i in 0..3 {
-            let e = self.source(inst, i, false)?;
-            let f = if inst.mods.op_sel_hi & (1 << i) != 0 {
+            let half = inst.mods.op_sel_hi & (1 << i) != 0;
+            let op = &inst.ops[inst.first_src + i];
+            // An inline constant or literal read as f16: which value it has is not specified.
+            if half
+                && matches!(
+                    op,
+                    Operand::Float(..) | Operand::Literal(_) | Operand::Int(_)
+                )
+                && *op != Operand::Int(0)
+            {
+                return refuse(format!("an f16 constant in '{inst}'"));
+            }
+            let e = self.src(&op.clone(), false, false)?;
+            let mut f = if half {
                 if inst.mods.op_sel & (1 << i) != 0 {
                     format!("f16tof32(({e} >> 16) & 0xffffu)")
                 } else {
@@ -3584,25 +4058,26 @@ impl Translator {
             } else {
                 format!("asfloat({e})")
             };
-            srcs.push(if inst.mods.neg & (1 << i) != 0 {
-                format!("(-{f})")
-            } else {
-                f
-            });
+            if inst.mods.neg_hi & (1 << i) != 0 {
+                f = format!("abs({f})");
+            }
+            if inst.mods.neg & (1 << i) != 0 {
+                f = format!("(-{f})");
+            }
+            srcs.push(f);
         }
         let d = self.dst(&inst.ops[0])?;
-        // clamp saturates the f32 product-sum, then the f16 conversion packs it.
+        // clamp saturates the f32 product-sum, before any f16 conversion.
         let mad = format!("mad({}, {}, {})", srcs[0], srcs[1], srcs[2]);
         let mad = if inst.mods.clamp {
             format!("saturate({mad})")
         } else {
             mad
         };
-        let val = format!("f32tof16({mad})");
-        if hi {
-            self.emit(format!("{d} = ({d} & 0xffffu) | ({val} << 16);"));
-        } else {
-            self.emit(format!("{d} = ({d} & 0xffff0000u) | {val};"));
+        match dest {
+            None => self.emit(format!("{d} = asuint({mad});")),
+            Some(true) => self.emit(format!("{d} = ({d} & 0xffffu) | (f32tof16({mad}) << 16);")),
+            Some(false) => self.emit(format!("{d} = ({d} & 0xffff0000u) | f32tof16({mad});")),
         }
         Ok(())
     }
@@ -3871,6 +4346,20 @@ impl Translator {
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let tex = match self.sprov.get(&rsrc) {
             Some(Prov::Texture(table, t)) => (*table, *t),
+            Some(&Prov::TextureAt(table, index)) => {
+                let tag = match inst.mods.dim {
+                    1 => "2d",
+                    5 => "2darray",
+                    dim => {
+                        return refuse(format!(
+                            "a texture of dimension {dim} at a computed table entry in '{inst}'"
+                        ));
+                    }
+                };
+                self.texture_arrays.insert((table, inst.mods.dim));
+                self.used_s.insert(index);
+                return Ok(format!("arr{table}_{tag}[s{index}]"));
+            }
             other => return refuse(format!("image read through {other:?} in '{inst}'")),
         };
         if *self.texture_dims.entry(tex).or_insert(inst.mods.dim) != inst.mods.dim {
@@ -3993,8 +4482,27 @@ impl Translator {
     }
 
     fn export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.stage == Stage::Mesh {
+            return self.mesh_export(inst);
+        }
         let target = inst.ops[0].to_string();
         let vals: Vec<Operand> = inst.ops[1..5].to_vec();
+        // `mrtz` carries depth in x, then stencil, sample mask and alpha (for alpha to coverage):
+        // only depth is translated.
+        if target == "mrtz"
+            && (inst.mods.compr
+                || vals[0] == Operand::Off
+                || vals[1..].iter().any(|v| *v != Operand::Off))
+        {
+            return refuse(format!(
+                "'{inst}': only a depth export to mrtz is translated"
+            ));
+        }
+        if let Some(n) = target.strip_prefix("mrt")
+            && n.parse::<u32>().is_ok_and(|n| n >= 8)
+        {
+            return refuse(format!("'{inst}': render target beyond 7"));
+        }
         let ex: Vec<String> = if inst.mods.compr {
             // Each enabled half exports two 16-bit values; a disabled half exports zeros.
             let mut ex = Vec::new();
@@ -4040,6 +4548,54 @@ impl Translator {
         } else {
             self.emit(format!("float4 {name} = float4({});", ex.join(", ")));
         }
+        self.exports.insert(
+            target,
+            ["x", "y", "z", "w"]
+                .iter()
+                .map(|c| format!("{name}.{c}"))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    /// A mesh shader export: thread i's vertex (`pos0`, `paramN`) or primitive (`prim`). The
+    /// values are kept per thread (`exp_<target>`, `bx_ms_prim`) and written to the outputs
+    /// after the group has run, once `SetMeshOutputCounts` has been called (`build_ms`). Only
+    /// lanes in exec export.
+    fn mesh_export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let target = inst.ops[0].to_string();
+        if inst.mods.compr {
+            return refuse(format!("compressed mesh export '{inst}'"));
+        }
+        let guard = if self.structured { "if (exec) " } else { "" };
+        if target == "prim" {
+            // One dword: the vertex indices and the null flag. The other three are unused.
+            let v = match &inst.ops[1] {
+                Operand::Off => "0x80000000u".to_string(),
+                op => self.src(op, false, false)?,
+            };
+            self.emit(format!(
+                "{guard}{{ bx_ms_prim = {v}; bx_ms_has_prim = true; }}"
+            ));
+            self.exports.insert(target, vec!["bx_ms_prim".into()]);
+            return Ok(());
+        }
+        if target != "pos0" && !target.starts_with("param") {
+            return refuse(format!("mesh export to {target} in '{inst}'"));
+        }
+        let mut ex = Vec::new();
+        for v in &inst.ops[1..5] {
+            ex.push(if *v == Operand::Off {
+                "0.0f".to_string()
+            } else {
+                self.src(v, false, true)?
+            });
+        }
+        let name = format!("exp_{target}");
+        if !self.hoisted.contains(&name) {
+            self.hoisted.push(name.clone());
+        }
+        self.emit(format!("{guard}{{ {name} = float4({}); }}", ex.join(", ")));
         self.exports.insert(
             target,
             ["x", "y", "z", "w"]
@@ -4128,6 +4684,18 @@ impl Translator {
                 "uint cb{n}_word(uint w) {{ return cb{n}[w >> 2][w & 3]; }}"
             ));
         }
+        let slots = self.format_slots();
+        if !self.typed_buffers.is_empty() {
+            out.push(format!(
+                "cbuffer BXFMT : register(b0, space{FORMAT_SPACE}) {{ uint4 bx_fmt[{}]; }};",
+                FORMAT_SLOTS / 4
+            ));
+        }
+        for &(table, entry) in &self.typed_buffers {
+            let n = res_suffix(table, entry);
+            let k = slots.iter().position(|&s| s == (table, entry)).unwrap_or(0);
+            out.extend(typed_load_helpers(&n, k));
+        }
         for &(table, entry) in &self.textures {
             let n = res_suffix(table, entry);
             let space = 100 + table;
@@ -4140,6 +4708,20 @@ impl Translator {
             };
             out.push(format!(
                 "{kind}<float4> tex{n} : register(t{entry}, space{space});"
+            ));
+        }
+        for &(table, dim) in &self.texture_arrays {
+            let (kind, tag, space) = if dim == 5 {
+                (
+                    "Texture2DArray",
+                    "2darray",
+                    TEXTURE_ARRAY_SPACE_2D_ARRAY + table,
+                )
+            } else {
+                ("Texture2D", "2d", TEXTURE_ARRAY_SPACE_2D + table)
+            };
+            out.push(format!(
+                "{kind}<float4> texarr{table}_{tag}[] : register(t0, space{space});"
             ));
         }
         for &(table, entry) in &self.uav_buffers {
@@ -4178,10 +4760,35 @@ uint k = 32u - w; return (uint)((int)((v >> o) << k) >> k); }"
                     .into(),
             );
         }
+        if self.uses_perm {
+            // v_perm_b32 (RDNA 2 ISA): each byte of S2 selects a byte of {S0, S1} (S1 is bytes
+            // 0-3, S0 bytes 4-7); 8-11 replicate the top bit of bytes 1, 3, 5 or 7; 12 gives 0x00
+            // and 13 and up 0xff.
+            out.push(
+                "uint bx_perm_byte(uint s0, uint s1, uint b) { if (b < 4u) return (s1 >> (b * 8u)) & 0xffu; \
+if (b < 8u) return (s0 >> ((b - 4u) * 8u)) & 0xffu; \
+if (b < 12u) return (((b < 10u ? s1 : s0) >> (((b - 8u) & 1u) * 16u + 15u)) & 1u) * 0xffu; \
+return (b == 12u) ? 0u : 0xffu; }"
+                    .into(),
+            );
+            out.push(
+                "uint bx_perm(uint s0, uint s1, uint sel) { return bx_perm_byte(s0, s1, sel & 0xffu) \
+| (bx_perm_byte(s0, s1, (sel >> 8) & 0xffu) << 8) | (bx_perm_byte(s0, s1, (sel >> 16) & 0xffu) << 16) \
+| (bx_perm_byte(s0, s1, sel >> 24) << 24); }"
+                    .into(),
+            );
+        }
         if self.uses_lds {
             // 28 KiB LDS leaves headroom under Apple Silicon's 32 KiB threadgroup memory limit
             // when paired with wave64 scratchpad memory.
-            out.push("groupshared uint bx_lds[7168];".into());
+            // A mesh shader's groupshared memory is limited to 28 KiB with everything else it
+            // declares, so it gets 16 KiB.
+            let words = if self.stage == Stage::Mesh {
+                4096
+            } else {
+                7168
+            };
+            out.push(format!("groupshared uint bx_lds[{words}];"));
         }
         if self.uses_wave64 {
             let threads = self.group_threads();
@@ -4216,11 +4823,7 @@ return bx_readlane64(val, fl, gi); }"
                     .into(),
             );
         }
-        if self.stage == Stage::Compute
-            && (self.uses_wave64 || self.uses_lds)
-            && self.structured
-            && self.group_threads() > 64
-        {
+        if self.structured && self.multi_wave() {
             out.push("groupshared uint bx_blk_min;".into());
             out.push(
                 "uint bx_group_min(uint v, uint gi) { if (gi == 0u) bx_blk_min = 0xffffffffu; \
@@ -4254,7 +4857,7 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
                     .into(),
             );
         }
-        if !self.textures.is_empty() {
+        if !self.textures.is_empty() || !self.texture_arrays.is_empty() {
             // `d3d12_xs` widen() only binds one static sampler at s0, space100. Comparison
             // samplers (`_c`) are refused above until an [ABI] update adds a comparison sampler
             // slot (its comparison function is unmeasured and would otherwise be a guess).
@@ -4268,6 +4871,8 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
         for &n in &self.used_v {
             if n == 0 && self.reads_vertex_id {
                 decl.push("uint v0 = vertex_id;".to_string());
+            } else if n == 5 && self.reads_entry_v5 {
+                decl.push("uint v5 = (bx_gid.x << 7) | (bx_gi & 127u);".to_string());
             } else if self.stage == Stage::Compute && n < 3 && self.reads_gtid[usize::from(n)] {
                 let comp = ["x", "y", "z"][usize::from(n)];
                 decl.push(format!("uint v{n} = bx_gtid.{comp};"));
@@ -4284,7 +4889,9 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
         let constants = self.register_constants();
         let gid_base = self.group_id_base();
         decl.extend(self.used_s.iter().map(|n| {
-            if let Some(base) = gid_base
+            if *n == 3 && self.reads_entry_s3 {
+                "uint s3 = (bx_gi >> 6) << 24;".to_string()
+            } else if let Some(base) = gid_base
                 && (*n >= base && *n < base + 3)
                 && self.reads_gid[usize::from(*n - base)]
             {
@@ -4308,11 +4915,18 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
                     .iter()
                     .map(|n| format!("bool m{n} = false;")),
             );
+        }
+        if self.structured || self.stage == Stage::Mesh {
             decl.extend(
                 self.hoisted
                     .iter()
                     .map(|n| format!("float4 {n} = float4(0.0f, 0.0f, 0.0f, 0.0f);")),
             );
+        }
+        if self.stage == Stage::Mesh {
+            decl.push("uint bx_m0 = 0u;".into());
+            decl.push("uint bx_ms_prim = 0x80000000u;".into());
+            decl.push("bool bx_ms_has_prim = false;".into());
         }
         decl.into_iter().map(|d| format!("    {d}")).collect()
     }
@@ -4388,14 +5002,38 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
             .iter()
             .map(|p| format!("float4 attr{} : PARAM{}", &p[5..], &p[5..])),
     );
-    let Some(mrt0) = t.exports.get("mrt0") else {
-        return refuse("PS exports no mrt0");
-    };
+    // Color export `mrtN` writes SV_TargetN; `mrtz` x writes SV_Depth; `null` writes nothing.
+    let targets: Vec<(u32, &Vec<String>)> = (0..8u32)
+        .filter_map(|n| t.exports.get(&format!("mrt{n}")).map(|e| (n, e)))
+        .collect();
+    let depth = t.exports.get("mrtz");
     let mut src = t.resources();
-    src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
+    if depth.is_none() && targets.len() == 1 && targets[0].0 == 0 {
+        src.push(format!("float4 main({}) : SV_Target0 {{", ins.join(", ")));
+        src.extend(t.regs());
+        src.extend(t.lines.iter().cloned());
+        src.push(format!(
+            "    return float4({});\n}}",
+            targets[0].1.join(", ")
+        ));
+        return Ok(src.join("\n") + "\n");
+    }
+    for (n, _) in &targets {
+        ins.push(format!("out float4 bx_o{n} : SV_Target{n}"));
+    }
+    if depth.is_some() {
+        ins.push("out float bx_depth : SV_Depth".to_string());
+    }
+    src.push(format!("void main({}) {{", ins.join(", ")));
     src.extend(t.regs());
     src.extend(t.lines.iter().cloned());
-    src.push(format!("    return float4({});\n}}", mrt0.join(", ")));
+    for (n, e) in &targets {
+        src.push(format!("    bx_o{n} = float4({});", e.join(", ")));
+    }
+    if let Some(z) = depth {
+        src.push(format!("    bx_depth = {};", z[0]));
+    }
+    src.push("}".into());
     Ok(src.join("\n") + "\n")
 }
 
@@ -4419,6 +5057,15 @@ pub fn translate_pair_rooted(
     let mut pt = translator(Stage::Pixel);
     vt.run(vs)?;
     pt.run(ps)?;
+    // The two stages share the pipeline's format codes: one slot per typed buffer of either.
+    let slots: Vec<(u32, u32)> = vt.typed_buffers.union(&pt.typed_buffers).copied().collect();
+    if slots.len() > FORMAT_SLOTS {
+        return refuse(format!(
+            "more than {FORMAT_SLOTS} typed buffers in one pipeline"
+        ));
+    }
+    vt.format_slots = slots.clone();
+    pt.format_slots = slots.clone();
     let (vs_hlsl, params) = build_vs(&vt)?;
     let ps_hlsl = build_ps(&pt, &params)?;
     let mut layout = String::new();
@@ -4453,6 +5100,13 @@ pub fn translate_pair_rooted(
     for &(table, entry) in vt.samplers.union(&pt.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
+    for &(table, dim) in vt.texture_arrays.union(&pt.texture_arrays) {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
+    }
+    // Format-code slot k is the k-th `USE FMT` line.
+    for &(table, entry) in &slots {
+        layout.push_str(&format!("USE FMT {table} {entry}\n"));
+    }
     // Root descriptors and constants a stage reads, declared at the title's own registers.
     for param in vt.root_uses().union(&pt.root_uses()) {
         layout.push_str(&format!("USE ROOT {param}\n"));
@@ -4461,6 +5115,203 @@ pub fn translate_pair_rooted(
         vs_hlsl,
         ps_hlsl,
         layout,
+    })
+}
+
+/// HLSL for a translated mesh + pixel pipeline, and the host layout description the shim needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshTranslation {
+    pub ms_hlsl: String,
+    pub ps_hlsl: String,
+    /// `USE CB`, `USE TEX`, `USE SMP`, `USE UAVBUF`, `USE UAVTEX` and `USE ROOT` lines.
+    pub layout: String,
+}
+
+/// The most output bytes of one D3D12 mesh shader group (vertex and primitive outputs).
+const MESH_OUTPUT_BYTES: u32 = 32 * 1024;
+
+/// The HLSL mesh shader for a translated console mesh shader, and the `paramN` outputs it
+/// passes to the pixel shader (as `build_vs`).
+///
+/// The console code runs as before; each thread keeps the vertex and primitive it exported.
+/// After the group has run, the counts the code sent (`bx_ms_alloc`) go to
+/// `SetMeshOutputCounts`, in uniform control flow, and thread i writes vertex i and primitive
+/// i. A null primitive, or one with an index past the vertex count, becomes a degenerate
+/// triangle.
+pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
+    let [nx, ny, nz] = t.numthreads;
+    if nx == 0 || ny == 0 || nz == 0 {
+        return refuse("mesh shader [numthreads] has a zero dimension");
+    }
+    let threads = t.group_threads();
+    if threads > 128 {
+        return refuse(format!(
+            "mesh shader group of {threads} threads (D3D12 allows 128)"
+        ));
+    }
+    let (mv, mp) = (t.ms_max_vertices, t.ms_max_primitives);
+    if mv == 0 || mp == 0 || mv > 256 || mp > 256 {
+        return refuse(format!(
+            "mesh shader output of {mv} vertices and {mp} primitives"
+        ));
+    }
+    if mv > threads || mp > threads {
+        // Thread i exports vertex i and primitive i: more outputs than threads cannot be
+        // written by this model.
+        return refuse(format!(
+            "mesh shader outputs {mv} vertices and {mp} primitives from {threads} threads"
+        ));
+    }
+    if !t.sends_alloc {
+        return refuse("mesh shader sends no output allocation (s_sendmsg 9)");
+    }
+    let Some(pos) = t.exports.get("pos0") else {
+        return refuse("MS exports no position");
+    };
+    if !t.exports.contains_key("prim") {
+        return refuse("MS exports no primitive");
+    }
+    let mut params: Vec<String> = t
+        .exports
+        .keys()
+        .filter(|k| k.starts_with("param"))
+        .cloned()
+        .collect();
+    params.sort();
+    let bytes = mv * 16 * (1 + params.len() as u32) + mp * 12;
+    if bytes > MESH_OUTPUT_BYTES {
+        return refuse(format!(
+            "mesh shader outputs {bytes} bytes (D3D12 allows {MESH_OUTPUT_BYTES})"
+        ));
+    }
+    let mut outs = vec!["float4 pos : SV_Position".to_string()];
+    outs.extend(
+        params
+            .iter()
+            .map(|p| format!("float4 {p} : PARAM{}", &p[5..])),
+    );
+    let mut src = t.resources();
+    src.push("groupshared uint bx_ms_alloc;".into());
+    src.push(format!("struct MSOut {{ {}; }};", outs.join("; ")));
+    src.push("[outputtopology(\"triangle\")]".into());
+    src.push(format!("[numthreads({nx}, {ny}, {nz})]"));
+    src.push(format!(
+        "void main(uint bx_gi : SV_GroupIndex, uint3 bx_gid : SV_GroupID, out vertices MSOut bx_verts[{mv}], out indices uint3 bx_tris[{mp}]) {{"
+    ));
+    src.extend(t.regs());
+    src.push("    if (bx_gi == 0u) { bx_ms_alloc = 0u; }".into());
+    src.push("    GroupMemoryBarrierWithGroupSync();".into());
+    src.extend(t.lines.iter().cloned());
+    src.push("    GroupMemoryBarrierWithGroupSync();".into());
+    // GS_ALLOC_REQ: vertices in m0 bits 11:0, primitives from bit 12.
+    src.push(format!(
+        "    uint bx_nv = min(bx_ms_alloc & 0xfffu, {mv}u);"
+    ));
+    src.push(format!(
+        "    uint bx_np = min((bx_ms_alloc >> 12) & 0xfffu, {mp}u);"
+    ));
+    src.push("    SetMeshOutputCounts(bx_nv, bx_np);".into());
+    src.push("    if (bx_gi < bx_nv) {".into());
+    src.push(format!(
+        "        bx_verts[bx_gi].pos = float4({});",
+        pos.join(", ")
+    ));
+    for p in &params {
+        src.push(format!(
+            "        bx_verts[bx_gi].{p} = float4({});",
+            t.exports[p].join(", ")
+        ));
+    }
+    src.push("    }".into());
+    src.push("    if (bx_gi < bx_np) {".into());
+    src.push(
+        "        uint3 bx_idx = uint3(bx_ms_prim & 0x1ffu, (bx_ms_prim >> 10) & 0x1ffu, (bx_ms_prim >> 20) & 0x1ffu);"
+            .into(),
+    );
+    src.push(
+        "        bool bx_null = !bx_ms_has_prim || (bx_ms_prim >> 31) != 0u || any(bx_idx >= bx_nv);"
+            .into(),
+    );
+    src.push("        bx_tris[bx_gi] = bx_null ? uint3(0u, 0u, 0u) : bx_idx;".into());
+    src.push("    }".into());
+    src.push("}".into());
+    Ok((src.join("\n") + "\n", params))
+}
+
+/// The host layout lines of a translation's stages: `USE CB`, `USE TEX`, `USE SMP`, `USE TEXARR`,
+/// `USE UAVBUF`, `USE UAVTEX`, `USE ROOT`.
+fn use_lines(stages: &[&Translator]) -> String {
+    let use_line = |kind: &str, (table, entry): (u32, u32)| {
+        if table == 0 {
+            format!("USE {kind} {entry}\n")
+        } else {
+            format!("USE {kind} {table} {entry}\n")
+        }
+    };
+    let union = |f: fn(&Translator) -> &BTreeSet<(u32, u32)>| -> BTreeSet<(u32, u32)> {
+        stages.iter().flat_map(|t| f(t).iter().copied()).collect()
+    };
+    let mut layout = String::new();
+    for cb in union(|t| &t.cbs) {
+        layout.push_str(&use_line("CB", cb));
+    }
+    for tex in union(|t| &t.textures) {
+        layout.push_str(&use_line("TEX", tex));
+    }
+    for (table, entry) in union(|t| &t.samplers) {
+        layout.push_str(&format!("USE SMP {table} {entry}\n"));
+    }
+    let arrays: BTreeSet<(u32, u8)> = stages
+        .iter()
+        .flat_map(|t| t.texture_arrays.iter().copied())
+        .collect();
+    for (table, dim) in arrays {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
+    }
+    for ub in union(|t| &t.uav_buffers) {
+        layout.push_str(&use_line("UAVBUF", ub));
+    }
+    for ut in union(|t| &t.uav_textures) {
+        layout.push_str(&use_line("UAVTEX", ut));
+    }
+    let roots: BTreeSet<usize> = stages.iter().flat_map(|t| t.root_uses()).collect();
+    for param in roots {
+        layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    layout
+}
+
+/// Translates a console mesh shader and pixel shader of decoded instructions. `numthreads`,
+/// `max_vertices` and `max_primitives` come from the mesh shader's `PSV0` part.
+/// `ps` None: a pipeline with no pixel shader (a depth-only pass); `ps_hlsl` is then empty.
+pub fn translate_mesh_pair_rooted(
+    ms: &[Inst],
+    ps: Option<&[Inst]>,
+    numthreads: [u32; 3],
+    max_vertices: u32,
+    max_primitives: u32,
+    root: Option<&RootLayout>,
+) -> Result<MeshTranslation, Unsupported> {
+    let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
+    mt.run(ms)?;
+    let (ms_hlsl, params) = build_ms(&mt)?;
+    let Some(ps) = ps else {
+        return Ok(MeshTranslation {
+            ms_hlsl,
+            ps_hlsl: String::new(),
+            layout: use_lines(&[&mt]),
+        });
+    };
+    let mut pt = match root {
+        Some(layout) => Translator::with_root(Stage::Pixel, layout.clone()),
+        None => Translator::new(Stage::Pixel),
+    };
+    pt.run(ps)?;
+    let ps_hlsl = build_ps(&pt, &params)?;
+    Ok(MeshTranslation {
+        ms_hlsl,
+        ps_hlsl,
+        layout: use_lines(&[&mt, &pt]),
     })
 }
 
@@ -4526,6 +5377,12 @@ pub fn translate_compute_rooted(
     for &ut in &ct.uav_textures {
         layout.push_str(&use_line("UAVTEX", ut));
     }
+    for &(table, dim) in &ct.texture_arrays {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
+    }
+    for &(table, entry) in &ct.typed_buffers {
+        layout.push_str(&format!("USE FMT {table} {entry}\n"));
+    }
     for param in ct.root_uses() {
         layout.push_str(&format!("USE ROOT {param}\n"));
     }
@@ -4554,5 +5411,248 @@ mod tests {
         assert_eq!(super::fnv1a(b""), "cbf29ce484222325");
         assert_eq!(super::fnv1a(b"a"), "af63dc4c8601ec8c");
         assert_eq!(super::fnv1a(b"foobar"), "85944171f73967e8");
+    }
+
+    /// Evaluates the unsigned integer HLSL an emitted index expression is made of: literals
+    /// (`5u`, `0x55u`), `~`, `*`, `+`, `-`, `<<`, `>>`, `&`, `^`, `|`, `==`, `!=`, `? :` and
+    /// parentheses, with HLSL precedence. Comparisons give 1 or 0.
+    fn eval_u32(expr: &str) -> u32 {
+        fn tokens(e: &str) -> Vec<String> {
+            let c: Vec<char> = e.chars().collect();
+            let (mut out, mut i) = (Vec::new(), 0);
+            while i < c.len() {
+                if c[i].is_whitespace() {
+                    i += 1;
+                } else if c[i].is_ascii_alphanumeric() {
+                    let start = i;
+                    while i < c.len() && c[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    out.push(c[start..i].iter().collect());
+                } else if i + 1 < c.len()
+                    && ["<<", ">>", "==", "!="]
+                        .contains(&c[i..i + 2].iter().collect::<String>().as_str())
+                {
+                    out.push(c[i..i + 2].iter().collect());
+                    i += 2;
+                } else {
+                    out.push(c[i].to_string());
+                    i += 1;
+                }
+            }
+            out
+        }
+        const OPS: &[&[&str]] = &[
+            &["|"],
+            &["^"],
+            &["&"],
+            &["==", "!="],
+            &["<<", ">>"],
+            &["+", "-"],
+            &["*"],
+        ];
+        fn ternary(t: &[String], i: &mut usize) -> u32 {
+            let c = level(t, i, OPS);
+            if *i < t.len() && t[*i] == "?" {
+                *i += 1;
+                let a = ternary(t, i);
+                assert_eq!(t[*i], ":");
+                *i += 1;
+                let b = ternary(t, i);
+                return if c != 0 { a } else { b };
+            }
+            c
+        }
+        fn level(t: &[String], i: &mut usize, ops: &[&[&str]]) -> u32 {
+            let Some((these, tighter)) = ops.split_first() else {
+                return unary(t, i);
+            };
+            let mut v = level(t, i, tighter);
+            while *i < t.len() && these.contains(&t[*i].as_str()) {
+                let op = t[*i].clone();
+                *i += 1;
+                let r = level(t, i, tighter);
+                v = match op.as_str() {
+                    "|" => v | r,
+                    "^" => v ^ r,
+                    "&" => v & r,
+                    "==" => u32::from(v == r),
+                    "!=" => u32::from(v != r),
+                    "<<" => v << (r & 31),
+                    ">>" => v >> (r & 31),
+                    "+" => v.wrapping_add(r),
+                    "-" => v.wrapping_sub(r),
+                    "*" => v.wrapping_mul(r),
+                    _ => unreachable!(),
+                };
+            }
+            v
+        }
+        fn unary(t: &[String], i: &mut usize) -> u32 {
+            let tok = t[*i].clone();
+            *i += 1;
+            match tok.as_str() {
+                "~" => !unary(t, i),
+                "(" => {
+                    let v = ternary(t, i);
+                    assert_eq!(t[*i], ")");
+                    *i += 1;
+                    v
+                }
+                n => {
+                    let n = n.trim_end_matches('u');
+                    match n.strip_prefix("0x") {
+                        Some(h) => u32::from_str_radix(h, 16).unwrap(),
+                        None => n.parse().unwrap(),
+                    }
+                }
+            }
+        }
+        let t = tokens(expr);
+        let mut i = 0;
+        let v = ternary(&t, &mut i);
+        assert_eq!(i, t.len(), "unparsed tail in {expr}");
+        v
+    }
+
+    /// The RDNA 2 ISA guide's examples for V_PERMLANE16_B32 and V_PERMLANEX16_B32 (VOP3 887,
+    /// 888): with S1 = 0x87654321 and S2 = 0x0fedcba9, permlane16 rotates each row of 16 by one
+    /// ("v1.lane[15] <-- v0.lane[0]", "v1.lane[31] <-- v0.lane[16]"), and permlanex16 reads the
+    /// same position of the other row of the pair ("lane 15 gets data from lane 16, lane 31 gets
+    /// data from lane 0").
+    #[test]
+    fn permlane_sources_follow_the_isa_examples() {
+        let read = |lane: u32, x16: bool| {
+            eval_u32(&super::permlane_source(
+                &format!("{lane}u"),
+                "0x87654321u",
+                "0x0fedcba9u",
+                x16,
+            ))
+        };
+        for lane in 0..64u32 {
+            let rotated = (lane & !15) | ((lane + 1) & 15);
+            assert_eq!(read(lane, false), rotated, "permlane16 lane {lane}");
+        }
+        assert_eq!(read(15, true), 16);
+        assert_eq!(read(31, true), 0);
+        assert_eq!(read(0, true), 17);
+        // Rows 2 and 3 pair the same way: altrow = {row[1], ~row[0]}.
+        assert_eq!(read(47, true), 48);
+        assert_eq!(read(63, true), 32);
+    }
+
+    /// Evaluates the unsigned integer HLSL a lane expression is made of: literals (`5u`,
+    /// `0x55u`), `~`, `<<`, `>>`, `&`, `^`, `|` and parentheses, with HLSL precedence.
+    fn eval(expr: &str) -> u32 {
+        fn tokens(e: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let c: Vec<char> = e.chars().collect();
+            let mut i = 0;
+            while i < c.len() {
+                if c[i].is_whitespace() {
+                    i += 1;
+                } else if c[i].is_ascii_alphanumeric() {
+                    let start = i;
+                    while i < c.len() && c[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    out.push(c[start..i].iter().collect());
+                } else if (c[i] == '<' || c[i] == '>') && c.get(i + 1) == Some(&c[i]) {
+                    out.push(c[i..i + 2].iter().collect());
+                    i += 2;
+                } else {
+                    out.push(c[i].to_string());
+                    i += 1;
+                }
+            }
+            out
+        }
+        fn level(t: &[String], i: &mut usize, ops: &[&[&str]]) -> u32 {
+            let Some((these, tighter)) = ops.split_first() else {
+                return unary(t, i);
+            };
+            let mut v = level(t, i, tighter);
+            while *i < t.len() && these.contains(&t[*i].as_str()) {
+                let op = t[*i].clone();
+                *i += 1;
+                let r = level(t, i, tighter);
+                v = match op.as_str() {
+                    "|" => v | r,
+                    "^" => v ^ r,
+                    "&" => v & r,
+                    "<<" => v << r,
+                    ">>" => v >> r,
+                    _ => unreachable!(),
+                };
+            }
+            v
+        }
+        fn unary(t: &[String], i: &mut usize) -> u32 {
+            let tok = t[*i].clone();
+            *i += 1;
+            match tok.as_str() {
+                "~" => !unary(t, i),
+                "(" => {
+                    let v = level(t, i, OPS);
+                    assert_eq!(t[*i], ")");
+                    *i += 1;
+                    v
+                }
+                n => {
+                    let n = n.trim_end_matches('u');
+                    match n.strip_prefix("0x") {
+                        Some(h) => u32::from_str_radix(h, 16).unwrap(),
+                        None => n.parse().unwrap(),
+                    }
+                }
+            }
+        }
+        const OPS: &[&[&str]] = &[&["|"], &["^"], &["&"], &["<<", ">>"]];
+        let t = tokens(expr);
+        let mut i = 0;
+        let v = level(&t, &mut i, OPS);
+        assert_eq!(i, t.len(), "unparsed tail in {expr}");
+        v
+    }
+
+    /// The lane each of lanes 0..64 reads with swizzle offset `offset`.
+    fn swizzle_map(offset: u32) -> Vec<u32> {
+        let e = super::swizzle_lane(offset, "L").expect("basic mode");
+        (0..64u32)
+            .map(|l| eval(&e.replace('L', &format!("{l}u"))))
+            .collect()
+    }
+
+    /// Expected maps from the RDNA 2 ISA guide, "DS_SWIZZLE_B32 Details": the quad mode's
+    /// "if offset[1:0] == 1, then thread0 will grab thread1, thread4 will grab thread5", and the
+    /// 32-lane examples SWAPX16, REVERSEX32, BCASTX4 written as (xor, or, and) masks.
+    #[test]
+    fn ds_swizzle_lanes_follow_the_isa() {
+        let enc = |xor: u32, or: u32, and: u32| (xor << 10) | (or << 5) | and;
+        // Quad mode, offset[15] = 1. 0x8055: every lane of a quad reads its lane 1.
+        let m = swizzle_map(0x8055);
+        assert_eq!(&m[0..8], &[1, 1, 1, 1, 5, 5, 5, 5]);
+        assert_eq!(m[62], 61);
+        // 0x801b: offset[1:0] = 3, [3:2] = 2, [5:4] = 1, [7:6] = 0, a reversal of each quad.
+        assert_eq!(&swizzle_map(0x801b)[0..8], &[3, 2, 1, 0, 7, 6, 5, 4]);
+        // SWAPX16: xor 0x10, or 0, and 0x1f. Groups of 32: lane 32 reads 48.
+        let m = swizzle_map(enc(0x10, 0, 0x1f));
+        assert_eq!(
+            (m[0], m[15], m[16], m[31], m[32], m[48]),
+            (16, 31, 0, 15, 48, 32)
+        );
+        // REVERSEX32: xor 0x1f.
+        let m = swizzle_map(enc(0x1f, 0, 0x1f));
+        assert_eq!((m[0], m[31], m[33], m[63]), (31, 0, 62, 32));
+        // BCASTX4 of thread 2: xor 0, or 2, and 0x1c.
+        let m = swizzle_map(enc(0, 2, 0x1c));
+        assert_eq!(&m[0..9], &[2, 2, 2, 2, 6, 6, 6, 6, 10]);
+        // FFT (>= 0xe000) and rotate (>= 0xc000) are not translated.
+        assert_eq!(super::swizzle_lane(0xe000, "L"), None);
+        assert_eq!(super::swizzle_lane(0xc020, "L"), None);
+        assert_eq!(super::swizzle_quad_broadcast(0x80aa), Some(2));
+        assert_eq!(super::swizzle_quad_broadcast(0x801b), None);
+        assert_eq!(super::swizzle_quad_broadcast(0x001f), None);
     }
 }

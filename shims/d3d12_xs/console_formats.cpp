@@ -4,8 +4,10 @@
  * console_formats.h for the formats and the reason.
  *
  * Covered here: the three GetResourceAllocationInfo forms, CreatePlacedResource,
- * CreateReservedResource and the four view-creation methods. Committed resources and the placed
- * (X) resources and views translate in committed.cpp and placed_x.cpp. Pipeline-state formats are
+ * CreateReservedResource and the four view-creation methods. Resource descriptions also lose their
+ * console layouts and Xbox-only flag bits, and initial states their Xbox-only bits (#770).
+ * Committed resources and the placed (X) resources and views translate in committed.cpp and
+ * placed_x.cpp. Pipeline-state formats are
  * not translated yet: no console pipeline is created on the host so far.
  */
 #include "console_formats.h"
@@ -36,6 +38,20 @@ void bx_note_console_format(DXGI_FORMAT format, const char* where) {
                   "console-only format %d is translated for the host (view and clear format %d, resource format %d; first seen in %s)",
                   f, static_cast<int>(bx_host_format(format)), static_cast<int>(bx_host_resource_format(format)), where);
     bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_format", detail);
+}
+
+void bx_note_xbox_bits(BxXboxField field, UINT before, UINT after, const char* where) {
+    if (before == after) return;
+    static const char* const kNames[] = {"layout", "resource flag", "heap flag", "resource state", "command queue flag"};
+    static std::atomic<uint32_t> noted[5] = {};   // one bit per removed bit; per swizzle mode for layouts
+    const int i = static_cast<int>(field);
+    const uint32_t key = field == BxXboxField::Layout ? 1u << (before & 0x1F) : before & ~after;
+    if ((noted[i].fetch_or(key) & key) == key) return;
+    char detail[224];
+    std::snprintf(detail, sizeof(detail),
+                  "Xbox-only %s value 0x%x is not passed to the host: 0x%x becomes 0x%x (first seen in %s)", kNames[i],
+                  field == BxXboxField::Layout ? before : before & ~after, before, after, where);
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "xbox_bits_for_host", detail);
 }
 
 /* The console allows D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL together with ALLOW_UNORDERED_ACCESS,
@@ -90,10 +106,9 @@ public:
     HostDescs(const Desc* in, UINT count, const char* where) : descs_(in) {
         if (!in) return;
         for (UINT i = 0; i < count; ++i) {
-            if (!bx_is_console_only_format(in[i].Format)) continue;
+            if (!bx_resource_desc_is_xbox(in[i])) continue;
             if (copy_.empty()) copy_.assign(in, in + count);
-            bx_note_console_format(in[i].Format, where);
-            copy_[i].Format = bx_host_resource_format(in[i].Format);
+            bx_make_host_resource_desc(copy_[i], where);
         }
         if (!copy_.empty()) descs_ = copy_.data();
     }
@@ -147,8 +162,7 @@ bool console_allocation(ID3D12Device* device, UINT mask, UINT count, const Desc*
         uint64_t size = 0, alignment = 0;
         if (!xg_sized(desc) || !bx_gdk_xg_layout_size(desc, &size, &alignment)) {
             D3D12_RESOURCE_DESC host = desc;
-            if (bx_is_console_only_format(host.Format)) host.Format = bx_host_resource_format(host.Format);
-            if (bx_is_console_texture_layout(host)) host.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            bx_make_host_resource_desc(host, method);
             D3D12_RESOURCE_ALLOCATION_INFO one{};
             device->GetResourceAllocationInfo(&one, mask, 1, &host);
             size = one.SizeInBytes;
@@ -222,7 +236,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource(void* self, ID3D
     BxHostFormat<D3D12_RESOURCE_DESC> host_desc;
     BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
     HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreatePlacedResource(
-        bx_xbox_unwrap_as<ID3D12Heap>(heap), offset, host_desc.of_resource(desc, "CreatePlacedResource"), state,
+        bx_xbox_unwrap_as<ID3D12Heap>(heap), offset, host_desc.of_resource(desc, "CreatePlacedResource"),
+        bx_host_state(state, "CreatePlacedResource"),
         host_clear.of(clear, "CreatePlacedResource"), riid, ppv);
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreatePlacedResource", hr);
     return bx_xbox_wrap_result(hr, riid, ppv);
@@ -234,8 +249,16 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource(void* self, co
     BX_D3D_TRACE("XboxDevice", "CreateReservedResource");
     BxHostFormat<D3D12_RESOURCE_DESC> host_desc;
     BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    const D3D12_RESOURCE_DESC* host = host_desc.of_resource(desc, "CreateReservedResource");
+    // A reserved texture on PC must use a 64 KB swizzle; the console layout it had becomes that, not UNKNOWN.
+    D3D12_RESOURCE_DESC tiled{};
+    if (host && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && static_cast<UINT>(desc->Layout) >= kBxXboxLayoutFirst) {
+        tiled = *host;
+        tiled.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        host = &tiled;
+    }
     HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateReservedResource(
-        host_desc.of_resource(desc, "CreateReservedResource"), state, host_clear.of(clear, "CreateReservedResource"), riid, ppv);
+        host, bx_host_state(state, "CreateReservedResource"), host_clear.of(clear, "CreateReservedResource"), riid, ppv);
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateReservedResource", hr);
     return bx_xbox_wrap_result(hr, riid, ppv);
 }

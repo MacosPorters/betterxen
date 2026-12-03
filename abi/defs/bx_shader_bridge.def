@@ -8,3 +8,4 @@ EXPORTS
     bx_shader_translate_pair_rooted
     bx_shader_translate_compute_rooted
     bx_shader_free_compute_translation
+    bx_shader_translate_mesh_pair_rooted

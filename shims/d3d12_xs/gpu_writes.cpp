@@ -4,7 +4,8 @@
  * Write32/64BitValueBottomOfPipeX and ...TopOfPipeX record "when the GPU reaches this point, store
  * this value at this address"; Wait32/64BitValueX "the GPU waits here until the value at this
  * address meets the comparison". On the console the address is title memory, and both take effect
- * at their position in the command list. The host GPU can neither write nor read title memory, so:
+ * at their position in the command list. Here writes are stored and value waits checked by the CPU
+ * on title memory (a wait on a fence slot is a host queue Wait instead), so:
  *
  *  - An Execute whose lists carry no writes or waits goes to the host unchanged.
  *  - Otherwise the submission is split at list boundaries. A list's waits come before it: the
@@ -29,6 +30,7 @@
 #include "xbox_facade.h"
 
 #include "console_pipelines.h"
+#include "stop_request.h"
 #include "title_memory.h"
 #include "unified_memory.h"
 
@@ -248,6 +250,8 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     auto* queue = bx_xbox_host<ID3D12CommandQueue>(self);
     BxXboxUnwrapArray<ID3D12CommandList> host(lists, count);
     if (!host.ok()) return;
+    const BxStopSubmission stop(queue);   // #823: nothing reaches the host after a stop request
+    if (!stop.allowed()) return;
     bx_xbox_placed_note_submission();   // releases implicit shadows replaced long enough ago (#782)
     bx_unified_note_submission();       // and shared buffers whose memory the title has remapped
     std::vector<std::vector<Write>> ops(count);

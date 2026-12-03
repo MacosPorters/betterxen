@@ -1,0 +1,205 @@
+/*
+ * A stop request ends a GPU-busy process with no GPU work left (#823).
+ *
+ * On Apple Silicon, a process killed while the GPU still runs its work can stay in the kernel's
+ * exit for good, holding wired GPU memory until reboot. So `bx-cli run` names a file in
+ * BX_STOP_FILE and creates it to stop the guest. d3d12_xs then drops further submissions, waits
+ * for its host queues to finish, and ends the process with exit code 143.
+ *
+ * The test runs itself twice. The child keeps a direct queue busy with large buffer copies, each
+ * submission waiting only for the one before the last. The parent points BX_STOP_FILE at a file of
+ * its own, starts the child, lets it submit for 3 s, creates the file and expects:
+ *   1. the child ends within 30 s, with exit code 143;
+ *   2. the child's log has the stop request, the drain of its queue, and "no GPU work left".
+ * The parent never kills the child. If the child is still running after 30 s (no stop request
+ * support), the parent creates a second file the child polls itself, so the child stops submitting,
+ * waits for its own work and returns; the test then fails.
+ *
+ * Device: D3D12XboxCreateDevice with an all-zero parameter block gives the PC-layout device.
+ */
+#include <windows.h>
+#include <d3d12.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid,
+                                                                      void** ppv);
+
+namespace {
+
+alignas(8) const unsigned char kCreateParams[80] = {};
+constexpr UINT64 kCopyBytes = 64ull << 20;
+constexpr int kCopiesPerList = 8;
+constexpr DWORD kChildLimitMs = 30000;
+constexpr DWORD kStopExitCode = 143;
+
+std::string temp_file(const char* name) {
+    char dir[MAX_PATH];
+    const DWORD n = GetTempPathA(sizeof(dir), dir);
+    std::string path = n ? std::string(dir, n) : std::string(".\\");
+    char suffix[64];
+    std::snprintf(suffix, sizeof(suffix), "bx-stop-test-%lu-%s", static_cast<unsigned long>(GetCurrentProcessId()), name);
+    return path + suffix;
+}
+
+bool exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+std::string read_file(const char* path) {
+    std::string text;
+    if (FILE* f = std::fopen(path, "rb")) {
+        char buffer[4096];
+        size_t got;
+        while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0) text.append(buffer, got);
+        std::fclose(f);
+    }
+    return text;
+}
+
+D3D12_RESOURCE_DESC buffer_desc(UINT64 size) {
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = size;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    return d;
+}
+
+/* The child: submits copies until its quit file appears, then waits for its work and returns 1.
+ * With stop request support it never gets there: d3d12_xs ends it with exit code 143. */
+int child(const char* quit_file) {
+    ID3D12Device* device = nullptr;
+    HRESULT hr = D3D12XboxCreateDevice(nullptr, kCreateParams, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+    if (FAILED(hr) || !device) {
+        std::printf("child: device hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        return 2;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* allocators[2] = {};
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    ID3D12Resource* buffers[2] = {};
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    const D3D12_RESOURCE_DESC desc = buffer_desc(kCopyBytes);
+    hr = device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue));
+    for (auto*& a : allocators) {
+        if (SUCCEEDED(hr)) hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&a));
+    }
+    if (SUCCEEDED(hr)) hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0], nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&list));
+    if (SUCCEEDED(hr)) hr = list->Close();
+    if (SUCCEEDED(hr)) hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&fence));
+    for (auto*& b : buffers) {
+        if (SUCCEEDED(hr)) hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&b));
+    }
+    if (FAILED(hr)) {
+        std::printf("child: setup hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        return 2;
+    }
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    std::printf("child: submitting\n");
+    UINT64 value = 0;
+    while (!exists(quit_file)) {
+        // Allocator value%2 was last used by submission value-1; wait for it before reuse.
+        if (value >= 2 && fence->GetCompletedValue() < value - 1) {
+            fence->SetEventOnCompletion(value - 1, event);
+            WaitForSingleObject(event, INFINITE);
+        }
+        ID3D12CommandAllocator* allocator = allocators[value % 2];
+        allocator->Reset();
+        list->Reset(allocator, nullptr);
+        for (int i = 0; i < kCopiesPerList; ++i) list->CopyBufferRegion(buffers[(i + 1) % 2], 0, buffers[i % 2], 0, kCopyBytes);
+        list->Close();
+        ID3D12CommandList* lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        queue->Signal(fence, ++value);
+    }
+    fence->SetEventOnCompletion(value, event);
+    WaitForSingleObject(event, INFINITE);
+    std::printf("child: quit file seen after %llu submissions; no stop request ended this process\n",
+                static_cast<unsigned long long>(value));
+    return 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 3 && std::strcmp(argv[1], "child") == 0) return child(argv[2]);
+
+    int failed = 0, checks = 0;
+    auto check = [&](bool ok, const char* what) {
+        ++checks;
+        if (!ok) {
+            ++failed;
+            std::fprintf(stderr, "FAIL: test_d3d12_stop_request: %s\n", what);
+        }
+    };
+
+    const std::string stop_file = temp_file("stop");
+    const std::string quit_file = temp_file("quit");
+    DeleteFileA(stop_file.c_str());
+    DeleteFileA(quit_file.c_str());
+    SetEnvironmentVariableA("BX_STOP_FILE", stop_file.c_str());   // the child's, not the launcher's
+
+    char self[MAX_PATH];
+    GetModuleFileNameA(nullptr, self, sizeof(self));
+    std::string command = std::string("\"") + self + "\" child \"" + quit_file + "\"";
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::fprintf(stderr, "FAIL: test_d3d12_stop_request: cannot start the child (%lu)\n", GetLastError());
+        return 1;
+    }
+    Sleep(3000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    if (code != STILL_ACTIVE) {
+        std::fprintf(stderr, "FAIL: test_d3d12_stop_request: the child ended before the stop request (exit %lu)\n", code);
+        return 1;
+    }
+    const ULONGLONG requested = GetTickCount64();
+    if (FILE* f = std::fopen(stop_file.c_str(), "wb")) {
+        std::fputs("stop\n", f);
+        std::fclose(f);
+    }
+    const bool ended = WaitForSingleObject(pi.hProcess, kChildLimitMs) == WAIT_OBJECT_0;
+    check(ended, "the child ends itself within 30 s of the stop request");
+    if (!ended) {
+        if (FILE* f = std::fopen(quit_file.c_str(), "wb")) std::fclose(f);
+        WaitForSingleObject(pi.hProcess, INFINITE);   // the child waits for its own work; never killed
+    }
+    GetExitCodeProcess(pi.hProcess, &code);
+    std::printf("child exit code %lu, %llu ms after the stop request\n", code,
+                static_cast<unsigned long long>(GetTickCount64() - requested));
+    check(code == kStopExitCode, "the child's exit code is 143, a drained stop");
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    char log_path[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableA("BX_LOG_FILE", log_path, sizeof(log_path));
+    if (n && n < sizeof(log_path)) {
+        const std::string log = read_file(log_path);
+        check(log.find("stop requested by the launcher") != std::string::npos, "the log has the stop request");
+        check(log.find("1 host queue(s), 0 not drained") != std::string::npos, "the log has the child's queue drained");
+        check(log.find("no GPU work left") != std::string::npos, "the log says the process ended with no GPU work left");
+    } else {
+        std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
+    }
+    DeleteFileA(stop_file.c_str());
+    DeleteFileA(quit_file.c_str());
+    if (failed) {
+        std::fprintf(stderr, "FAIL: test_d3d12_stop_request (%d of %d checks failed)\n", failed, checks);
+        return 1;
+    }
+    std::printf("PASS: test_d3d12_stop_request (%d of %d checks passed)\n", checks, checks);
+    return 0;
+}

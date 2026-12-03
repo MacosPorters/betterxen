@@ -144,7 +144,15 @@ Until the launcher does, the offline-run procedure and the diagnostic switches a
 
 It ends with a ten-run summary and a list of **signatures**, the strings pull requests and handoff issues are titled with.
 
-**What exists today** (#664): `bx-cli report <log.jsonl>...` produces the per-run report and the summary with signatures from run logs, and `bx-cli run` records how each run ended. Not yet in the launcher: the offline runner, per-session bottles, the machine-wide lock, thread stacks on a stall, and stall detection itself (frames are logged at powers of two, so a log cannot yet tell a stall from slow presentation).
+**Diagnostics every run carries** (AGENTS.md Section 10):
+- `runtime_veh` logs how the process ends: `process_exit` with code and callers (#849), and `fatal_exception` for a first-chance division by zero, overflow, stack overflow, `__fastfail` and similar, with `module+rva` (#857);
+- `MULLION_D3D12_GPU_ERRORS=1` and `MULLION_LOG_PATH`;
+- frame dumps from early on;
+- a stack sample of every thread when the log goes silent for 10 s.
+
+The exit status is decoded first, as the low byte of the Windows exit code (148 = integer division by zero, 3 = breakpoint). Every GPU workload takes `scripts/gpu-lock.sh`.
+
+**What exists today** (#664): `bx-cli report <log.jsonl>...` produces the per-run report and the summary with signatures from run logs, and `bx-cli run` records how each run ended. Not yet in the launcher: the offline runner, per-session bottles, the machine-wide lock, thread stacks on a stall, and stall detection itself (frames are logged at powers of two, so a log cannot yet tell a stall from slow presentation). The machine-wide GPU lock exists as `scripts/gpu-lock.sh`; stall sampling and exit-status decoding are still done by the run script and by hand.
 
 ## Order of lookup
 

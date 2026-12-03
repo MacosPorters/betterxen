@@ -23,6 +23,7 @@
  * once); for HDR the documentation puts the scene in plane 1 and the UI in plane 0.
  */
 #include "console_pipelines.h"
+#include "stop_request.h"
 #include "xbox_facade.h"
 
 #include <dxgi1_4.h>
@@ -495,6 +496,8 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
     auto* queue = bx_xbox_host<ID3D12CommandQueue>(self);
     std::lock_guard<std::mutex> guard(g.lock);
     if (g.failed) return S_OK;
+    const BxStopSubmission stop(g.queue ? g.queue : queue);   // #823: no present after a stop request
+    if (!stop.allowed()) return S_OK;
     const D3D12_RESOURCE_DESC desc = source->GetDesc();
     if (!g.swapchain && !create_locked(queue, desc)) {
         g.failed = true;

@@ -233,6 +233,44 @@ bx_shader_status_t bx_shader_translate_compute_rooted(
 
 void bx_shader_free_compute_translation(bx_shader_compute_translation_t* translation);
 
+/*
+ * Translation of a console mesh-shader pipeline's mesh shader and pixel shader to HLSL (#814).
+ *
+ * The inputs are the two stages as the title hands them to a pipeline (an MS and a PS subobject).
+ * The mesh shader must be a console container whose `PSV0` part gives its `[numthreads]`, the
+ * most vertices and primitives it outputs, and a triangle topology; the pixel shader is as for
+ * bx_shader_translate_pair. `layout` is the pipeline's root signature, as for
+ * bx_shader_translate_pair_rooted (NULL: every root parameter is taken for a table).
+ *
+ * The result reuses bx_shader_pair_translation_t with the mesh shader in the vertex shader's
+ * fields: `vs_key` is the FNV-1a 64 of the mesh shader as passed and `vs_hlsl` its HLSL, compiled
+ * with entry point `main` and profile `ms_6_5`; `ps_hlsl` is compiled with `ps_6_0`, as for a
+ * pair. The group size and output counts are declared in the mesh shader's HLSL. `layout` holds
+ * the `USE` lines of bx_shader_translate_pair_rooted and bx_shader_translate_compute_rooted, and
+ * no `FETCH` or `ATTR` lines (a mesh shader has no input layout). Unknown lines must be ignored.
+ *
+ * A pipeline with no pixel shader (a depth-only pass) passes `ps_bytes` NULL or `ps_len` 0, an
+ * exception to the rule that a NULL or empty input is BX_SHADER_ERR_INVALID_BLOB: then `ps_key` is
+ * 0 and `ps_hlsl` is NULL with `ps_hlsl_len` 0 (the caller makes its pipeline with the mesh shader
+ * alone). Older bridges return BX_SHADER_ERR_INVALID_BLOB for it.
+ *
+ * Statuses, ownership and thread safety are those of bx_shader_translate_pair_rooted, and the
+ * result is freed with bx_shader_free_pair_translation. A mesh shader container without the
+ * `PSV0` facts above, or with outputs D3D12 cannot express, is BX_SHADER_ERR_UNSUPPORTED with
+ * the reason.
+ *
+ * The export is listed in abi/defs/bx_shader_bridge.def by the change that implements it: the
+ * bridge DLL is linked with that file, so a listed name without an implementation fails the link.
+ */
+bx_shader_status_t bx_shader_translate_mesh_pair_rooted(
+    const uint8_t* ms_bytes,
+    size_t ms_len,
+    const uint8_t* ps_bytes,
+    size_t ps_len,
+    const bx_shader_root_layout_t* layout,
+    bx_shader_pair_translation_t* out
+);
+
 #ifdef __cplusplus
 }
 #endif
