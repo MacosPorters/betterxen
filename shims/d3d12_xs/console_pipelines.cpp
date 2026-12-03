@@ -733,7 +733,13 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
     for (size_t i = 0; i < stage_offsets.size(); ++i) {
         D3D12_SHADER_BYTECODE code{};
         std::memcpy(&code, &stream[stage_offsets[i]], sizeof(code));
-        if (!code.pShaderBytecode || !code.BytecodeLength) continue;
+        if (!code.pShaderBytecode || !code.BytecodeLength) {
+            // An empty PS subobject ({pointer, 0} or {NULL, 0}): no pixel shader. Its place is kept so
+            // the host stream gets an empty bytecode there, not the title's pointer (which the host
+            // may read, and which may not outlive this call).
+            if (std::strcmp(stage_names[i], "PS") == 0) p->ps_at = stage_offsets[i];
+            continue;
+        }
         const auto* bytes = static_cast<const uint8_t*>(code.pShaderBytecode);
         if (std::strcmp(stage_names[i], "VS") == 0) {
             if (p->is_mesh) unsupported = "a mesh shader beside a vertex shader";
@@ -1131,7 +1137,7 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
     if (found != p->variants.end()) return found->second;
     std::vector<uint8_t> stream = p->stream;
     const D3D12_SHADER_BYTECODE vs{p->vs_dxil.data(), p->vs_dxil.size()};
-    const D3D12_SHADER_BYTECODE ps{p->ps_dxil.data(), p->ps_dxil.size()};
+    const D3D12_SHADER_BYTECODE ps = p->ps_dxil.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{p->ps_dxil.data(), p->ps_dxil.size()};
     std::memcpy(&stream[p->vs_at], &vs, sizeof(vs));
     if (p->ps_at != SIZE_MAX) std::memcpy(&stream[p->ps_at], &ps, sizeof(ps));   // none in a depth-only mesh pass
     if (p->layout_at != SIZE_MAX && !p->is_mesh) {

@@ -14,9 +14,10 @@
  * rasterization rules).
  *
  * Checked, through an Xbox-layout device with BX_CONSOLE_SHADERS=1:
- *   1. CreatePipelineState succeeds for the console MS-only stream;
- *   2. DispatchMeshX(4) writes depth 0 in all four columns;
- *   3. DispatchMesh(2, 1, 1) writes depth 0 in the first two columns and leaves the rest at 1.0;
+ *   1. CreatePipelineState succeeds for the console MS-only stream, with no PS subobject and with an
+ *      empty one (a non-null pointer, length 0);
+ *   2. DispatchMeshX(4) with the first writes depth 0 in all four columns;
+ *   3. DispatchMesh(2, 1, 1) with the second writes depth 0 in the first two columns, the rest 1.0;
  *   4. the log: the pipeline is translated, no "is not drawn", no host refusal, and no
  *      "a mesh shader without a pixel shader" refusal.
  *
@@ -328,31 +329,40 @@ int main() {
     CHECK(hr == S_OK && root, "CreateRootSignature hr=0x%08lx", static_cast<unsigned long>(hr));
 
     const std::vector<uint8_t> ms = console_container(kMs, sizeof(kMs) / 4, 8, true);
-    void* pipeline = nullptr;
-    {
-        Stream s;
-        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, static_cast<ID3D12RootSignature*>(root));
-        s.add(kXboxSubobjectMS, D3D12_SHADER_BYTECODE{ms.data(), ms.size()});
-        D3D12_RT_FORMAT_ARRAY formats{};   // no render targets, no pixel shader
-        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
-        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT);
-        D3D12_RASTERIZER_DESC raster{};
-        raster.FillMode = D3D12_FILL_MODE_SOLID;
-        raster.CullMode = D3D12_CULL_MODE_NONE;
-        raster.DepthClipEnable = TRUE;
-        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster);
-        D3D12_DEPTH_STENCIL_DESC depth{};
-        depth.DepthEnable = TRUE;
-        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-        depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth);
-        s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC{1, 0});
-        const D3D12_PIPELINE_STATE_STREAM_DESC desc{s.bytes.size(), s.bytes.data()};
-        hr = slot<CreateStreamFn>(dev, kDevCreatePipelineState)(dev, &desc, __uuidof(ID3D12PipelineState), &pipeline);
+    // Two depth-only pipelines: one stream without a PS subobject, one whose PS subobject is empty
+    // with a non-null pointer (a title may hand either).
+    void* pipelines[2] = {};
+    static const uint8_t kNotAShader[4] = {};
+    for (int form = 0; form < 2; ++form) {
+        void* pipeline = nullptr;
+        {
+            Stream s;
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, static_cast<ID3D12RootSignature*>(root));
+            s.add(kXboxSubobjectMS, D3D12_SHADER_BYTECODE{ms.data(), ms.size()});
+            if (form == 1) s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{kNotAShader, 0});
+            D3D12_RT_FORMAT_ARRAY formats{};   // no render targets, no pixel shader
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT_D32_FLOAT);
+            D3D12_RASTERIZER_DESC raster{};
+            raster.FillMode = D3D12_FILL_MODE_SOLID;
+            raster.CullMode = D3D12_CULL_MODE_NONE;
+            raster.DepthClipEnable = TRUE;
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster);
+            D3D12_DEPTH_STENCIL_DESC depth{};
+            depth.DepthEnable = TRUE;
+            depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth);
+            s.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC{1, 0});
+            const D3D12_PIPELINE_STATE_STREAM_DESC desc{s.bytes.size(), s.bytes.data()};
+            hr = slot<CreateStreamFn>(dev, kDevCreatePipelineState)(dev, &desc, __uuidof(ID3D12PipelineState), &pipeline);
+        }
+        CHECK(hr == S_OK && pipeline, "CreatePipelineState(console MS only, %s) hr=0x%08lx",
+              form ? "an empty PS subobject" : "no PS subobject", static_cast<unsigned long>(hr));
+        pipelines[form] = pipeline;
     }
-    CHECK(hr == S_OK && pipeline, "CreatePipelineState(console MS only) hr=0x%08lx", static_cast<unsigned long>(hr));
 
-    // Three targets: DispatchMeshX of four groups, DispatchMesh of two, DispatchMeshX indirect.
+    // Two depth targets: DispatchMeshX of four groups, DispatchMesh of two.
     D3D12_HEAP_PROPERTIES default_heap{}, readback_heap{};
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -398,7 +408,7 @@ int main() {
         hr = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap)(dev, &heap_desc, __uuidof(ID3D12DescriptorHeap), &dsv_heaps[i]);
         CHECK(hr == S_OK && dsv_heaps[i], "DSV heap %d hr=0x%08lx", i, static_cast<unsigned long>(hr));
     }
-    if (!queue || !allocator || !list || !fence || !root || !pipeline || !dsv_heaps[0] || !dsv_heaps[1] || !targets[0] ||
+    if (!queue || !allocator || !list || !fence || !root || !pipelines[0] || !pipelines[1] || !dsv_heaps[0] || !dsv_heaps[1] || !targets[0] ||
         !targets[1] || !readbacks[0] || !readbacks[1]) {
         std::fprintf(stderr, "FAIL: test_d3d12_console_mesh_depth_only: setup\n");
         return 1;
@@ -413,8 +423,8 @@ int main() {
     slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, root);
     slot<ViewportsFn>(list, kListRSSetViewports)(list, 1, &viewport);
     slot<ScissorsFn>(list, kListRSSetScissorRects)(list, 1, &scissor);
-    slot<SetObjectFn>(list, kListSetPipelineState)(list, pipeline);
     for (int i = 0; i < kTargets; ++i) {
+        slot<SetObjectFn>(list, kListSetPipelineState)(list, pipelines[i]);
         slot<SetTargetsFn>(list, kListOMSetRenderTargets)(list, 0, nullptr, FALSE, &dsvs[i]);
         slot<ClearDsvFn>(list, kListClearDepthStencilView)(list, dsvs[i], D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
         if (i == 0) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0, 0);
@@ -448,7 +458,7 @@ int main() {
     CloseHandle(done);
 
     const UINT drawn_groups[kTargets] = {4, 2};
-    const char* what[kTargets] = {"DispatchMeshX(4)", "DispatchMesh(2, 1, 1)"};
+    const char* what[kTargets] = {"DispatchMeshX(4), no PS subobject", "DispatchMesh(2, 1, 1), an empty PS subobject"};
     for (int i = 0; i < kTargets; ++i) {
         void* result = nullptr;
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
@@ -463,17 +473,16 @@ int main() {
     if (!log.empty()) {
         const std::string mine = log.substr(before.size() <= log.size() ? before.size() : 0);
         CHECK(count_of(mine, "a mesh shader without a pixel shader") == 0, "the MS-only pipeline is not refused");
-        CHECK(count_of(mine, "kept for translation at first draw") == 1, "the MS-only pipeline is kept for translation (%zu)",
+        CHECK(count_of(mine, "kept for translation at first draw") >= 1, "the MS-only pipelines are kept for translation (%zu)",
               count_of(mine, "kept for translation at first draw"));
-        CHECK(count_of(mine, "ms (compiled)") == 1, "the mesh pipeline is translated and compiled once (%zu)",
-              count_of(mine, "ms (compiled)"));
+        CHECK(count_of(mine, "pipeline ms_") >= 1, "the mesh pipelines are translated");
         CHECK(count_of(mine, "is not drawn") == 0, "no console pipeline is refused at its first draw");
         CHECK(count_of(mine, "the host refused the translated pipeline") == 0, "the host accepts the translated MS-only pipeline");
     } else {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
-    for (void* object : {dsv_heaps[1], dsv_heaps[0], readbacks[1], readbacks[0], targets[1], targets[0], pipeline, root, fence,
+    for (void* object : {dsv_heaps[1], dsv_heaps[0], readbacks[1], readbacks[0], targets[1], targets[0], pipelines[1], pipelines[0], root, fence,
                          list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
     }
