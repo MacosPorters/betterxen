@@ -712,6 +712,9 @@ bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSi
     ID3D12Resource* ring = nullptr;
     uint64_t base = 0;
     if (!ring_slot(list, count ? count_at + sizeof(UINT) : bytes, &ring, &base)) return false;
+    // The arguments may have been written through another host buffer over the same title memory
+    // since the title's last barrier (xbox_facade.h, bx_xbox_alias_barriers).
+    if (bx_xbox_alias_barriers()) bx_xbox_record_alias_barrier(list, BxAliasSite::BeforeIndirectCopy);
     // The ring is COMMON between commands: the copies promote it to COPY_DEST.
     list->CopyBufferRegion(ring, base, arguments, arguments_offset + bx_xbox_buffer_bias(arguments), bytes);
     if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset + bx_xbox_buffer_bias(count), sizeof(UINT));

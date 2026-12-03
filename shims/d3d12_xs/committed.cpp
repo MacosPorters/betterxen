@@ -18,6 +18,10 @@
  * title that sizes its pool for those requests and checks what is left over sees the amount it
  * expects. The compression metadata XG adds after the tiles of a render target (8 KB to 96 KB in
  * the cases measured) is not included; every other resource keeps the host's size.
+ *
+ * The host gets the PC part of the description, heap flags and initial state: console formats,
+ * layouts and Xbox-only bits are translated or removed and logged (console_formats.h, #770), and
+ * a refused host call is logged.
  */
 #include "xbox_facade.h"
 
@@ -84,6 +88,7 @@ UINT64 console_tiled_size(const D3D12_RESOURCE_DESC& desc, DXGI_FORMAT title_for
 
 HRESULT finish(ID3D12Device* device, HRESULT hr, REFIID riid, void** ppv, const char* method,
                DXGI_FORMAT title_format) {
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", method, hr);
     if (FAILED(hr) || !ppv || !*ppv) return hr;
     // *ppv is the host resource as `riid`; every ID3D12Resource* interface pointer is the object.
     auto* resource = static_cast<ID3D12Resource*>(*ppv);
@@ -127,6 +132,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource(void* self, c
     const DXGI_FORMAT title_format = desc ? desc->Format : DXGI_FORMAT_UNKNOWN;
     desc = host_desc.of_resource(desc, "CreateCommittedResource");
     clear = host_clear.of(clear, "CreateCommittedResource");
+    flags = bx_host_heap_flags(flags, "CreateCommittedResource");
+    state = bx_host_state(state, "CreateCommittedResource");
     auto* device = bx_xbox_host<ID3D12Device>(self);
     return finish(device, device->CreateCommittedResource(heap, flags, desc, state, clear, riid, ppv), riid, ppv,
                   "CreateCommittedResource", title_format);
@@ -143,6 +150,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource1(void* self, 
     const DXGI_FORMAT title_format = desc ? desc->Format : DXGI_FORMAT_UNKNOWN;
     desc = host_desc.of_resource(desc, "CreateCommittedResource1");
     clear = host_clear.of(clear, "CreateCommittedResource1");
+    flags = bx_host_heap_flags(flags, "CreateCommittedResource1");
+    state = bx_host_state(state, "CreateCommittedResource1");
     auto* device = bx_xbox_host<ID3D12Device4>(self);
     return finish(device, device->CreateCommittedResource1(heap, flags, desc, state, clear, bx_xbox_unwrap_as(session), riid, ppv),
                   riid, ppv, "CreateCommittedResource1", title_format);
@@ -159,6 +168,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource2(void* self, 
     const DXGI_FORMAT title_format = desc ? desc->Format : DXGI_FORMAT_UNKNOWN;
     desc = host_desc.of_resource(desc, "CreateCommittedResource2");
     clear = host_clear.of(clear, "CreateCommittedResource2");
+    flags = bx_host_heap_flags(flags, "CreateCommittedResource2");
+    state = bx_host_state(state, "CreateCommittedResource2");
     auto* device = bx_xbox_host<ID3D12Device8>(self);
     return finish(device, device->CreateCommittedResource2(heap, flags, desc, state, clear, bx_xbox_unwrap_as(session), riid, ppv),
                   riid, ppv, "CreateCommittedResource2", title_format);
@@ -175,6 +186,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
     const DXGI_FORMAT title_format = desc ? desc->Format : DXGI_FORMAT_UNKNOWN;
     desc = host_desc.of_resource(desc, "CreateCommittedResource3");
     clear = host_clear.of(clear, "CreateCommittedResource3");
+    flags = bx_host_heap_flags(flags, "CreateCommittedResource3");
     auto* device = bx_xbox_host<ID3D12Device10>(self);
     return finish(device,
                   device->CreateCommittedResource3(heap, flags, desc, layout, clear, bx_xbox_unwrap_as(session), formats,
