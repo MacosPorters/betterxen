@@ -152,6 +152,11 @@ It ends with a ten-run summary and a list of **signatures**, the strings pull re
 
 The exit status is decoded first, as the low byte of the Windows exit code (148 = integer division by zero, 3 = breakpoint). Every GPU workload takes `scripts/gpu-lock.sh`.
 
+**How a run is stopped** (#823). A process killed while its GPU work is stuck can stay in the kernel's exit until reboot, holding wired GPU memory, so `bx-cli run` never kills first:
+- on `--timeout` or a signal it creates the guest's stop-request file (`BX_STOP_FILE`) and waits up to 20 s. `d3d12_xs` drops further submissions, drains its queues and ends the process with 143;
+- a queue that does not drain within 10 s is a GPU stall. `d3d12_xs` then creates `<BX_STOP_FILE>.stalled` and leaves the stop to the launcher. The launcher waits `--stall-grace` seconds (60 by default) from that report for the guest to end itself (a title's hang watchdog ends it 30–40 s after rendering stops) and sends no signal before that. The run log gets `bx_cli` events `stop_guest_stalled`, then `stop_stall_ended` or `stop_stall_grace_expired`;
+- only a guest still running after that gets SIGTERM, and SIGKILL 5 s later.
+
 **What exists today** (#664): `bx-cli report <log.jsonl>...` produces the per-run report and the summary with signatures from run logs, and `bx-cli run` records how each run ended. Not yet in the launcher: the offline runner, per-session bottles, the machine-wide lock, thread stacks on a stall, and stall detection itself (frames are logged at powers of two, so a log cannot yet tell a stall from slow presentation). The machine-wide GPU lock exists as `scripts/gpu-lock.sh`; stall sampling and exit-status decoding are still done by the run script and by hand.
 
 ## Order of lookup

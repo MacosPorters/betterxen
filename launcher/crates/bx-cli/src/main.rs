@@ -101,8 +101,9 @@ fn usage_text() -> &'static str {
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
        bx-cli ghidra <module> <offset>... | <module+offset>...   Name the function in the configured Ghidra results that holds each module offset (as `bx-cli report` prints callers), with its decompiled file\n\
-       bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
-       (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix; the GDK's XG and BCPack libraries are staged for the configured target build)\n"
+       bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--stall-grace <secs>] [--backend dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
+       (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix; the GDK's XG and BCPack libraries are staged for the configured target build;\n\
+        a stop asks the guest first, and a guest that reports a GPU stall gets --stall-grace seconds, 60 by default, to end itself before any signal)\n"
 }
 
 fn run_capture(program: &str, args: &[&str]) -> Option<String> {
@@ -1180,6 +1181,22 @@ fn cmd_report(paths: &[String]) -> ExitCode {
 
 /// The record `bx-cli run` appends to the log when the run is over, so a log says how its run
 /// ended (`bx-cli report` reads it). It carries no guest timestamp.
+/// One `bx_cli` record for the run log, in the shims' JSONL format. `detail` is escaped.
+fn launcher_record(level: &str, event: &str, detail: &str) -> String {
+    let mut escaped = String::with_capacity(detail.len());
+    for c in detail.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            c if u32::from(c) < 0x20 => escaped.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => escaped.push(c),
+        }
+    }
+    format!(
+        "{{\"ts_ms\":0,\"tid\":0,\"level\":\"{level}\",\"sub\":\"bx_cli\",\"event\":\"{event}\",\"detail\":\"{escaped}\"}}\n"
+    )
+}
+
 fn run_end_record(outcome: &std::io::Result<Outcome>) -> String {
     let detail = match outcome {
         Ok(Outcome::Exited(status)) => match status.code() {
@@ -1304,6 +1321,8 @@ struct RunArgs {
     log: Option<PathBuf>,
     inherit_env: bool,
     timeout: Option<Duration>,
+    /// How long a guest that reports a GPU stall after a stop request has to end itself (#823).
+    stall_grace: Duration,
     backend: Option<String>,
     /// The GDK's texture libraries (gdk_libs): `Some` when asked for or refused, `None` to use
     /// them only for the configured target build.
@@ -1319,6 +1338,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut log_file: Option<PathBuf> = None;
     let mut inherit_env = false;
     let mut timeout = None;
+    let mut stall_grace = supervise::STALL_GRACE;
     let mut backend: Option<String> = None;
     let mut gdk_libraries: Option<bool> = None;
 
@@ -1364,6 +1384,13 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                     .filter(|s| *s > 0)
                     .ok_or("--timeout needs a whole number of seconds above 0")?;
                 timeout = Some(Duration::from_secs(seconds));
+                i += 2;
+            }
+            "--stall-grace" if i + 1 < args.len() => {
+                let seconds: u64 = args[i + 1]
+                    .parse()
+                    .map_err(|_| "--stall-grace needs a whole number of seconds")?;
+                stall_grace = Duration::from_secs(seconds);
                 i += 2;
             }
             "--backend" if i + 1 < args.len() => {
@@ -1412,6 +1439,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         log: log_file,
         inherit_env,
         timeout,
+        stall_grace,
         backend,
         gdk_libraries,
     })
@@ -1753,6 +1781,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         log: log_file,
         inherit_env,
         timeout,
+        stall_grace,
         backend,
         gdk_libraries,
     } = run;
@@ -2050,12 +2079,29 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
     // #823: a stop asks the guest first, through this file, so it can end with no GPU work left.
+    // A guest that cannot drain its queues reports the stall next to it (`.stalled`).
     let stop_file = environment_dir.join(format!(".bx-stop-request-{}", std::process::id()));
+    let stall_marker = supervise::stall_marker(&stop_file);
     let _ = fs::remove_file(&stop_file);
+    let _ = fs::remove_file(&stall_marker);
     cmd.env("BX_STOP_FILE", unix_to_wine_z_path(&stop_file));
-    let outcome =
-        supervise::supervise_requesting(cmd, remaining, supervise::received_signal, &stop_file);
+    let outcome = supervise::supervise_requesting(
+        cmd,
+        remaining,
+        supervise::received_signal,
+        &stop_file,
+        stall_grace,
+        &mut |event, detail| {
+            diag(format_args!("bx-cli: {detail}"));
+            if let Some(log) = &abs_log
+                && let Ok(mut file) = fs::OpenOptions::new().append(true).create(true).open(log)
+            {
+                let _ = file.write_all(launcher_record("WARN", event, detail).as_bytes());
+            }
+        },
+    );
     let _ = fs::remove_file(&stop_file);
+    let _ = fs::remove_file(&stall_marker);
     let code = match &outcome {
         Ok(outcome) => outcome.exit_code(),
         Err(e) => {
@@ -2759,6 +2805,15 @@ mod tests {
     }
 
     #[test]
+    fn launcher_records_are_one_escaped_jsonl_line() {
+        let record = launcher_record("WARN", "stop_guest_stalled", "a \"b\" c\\d\ne");
+        assert_eq!(
+            record,
+            "{\"ts_ms\":0,\"tid\":0,\"level\":\"WARN\",\"sub\":\"bx_cli\",\"event\":\"stop_guest_stalled\",\"detail\":\"a \\\"b\\\" c\\\\d\\u000ae\"}\n"
+        );
+    }
+
+    #[test]
     fn parses_run_arguments() {
         for bare in [&["--prefix", "/tmp/p"][..], &[]] {
             let mut list = args(&["--exe", "a.exe", "--backend", "dxmt"]);
@@ -2778,6 +2833,9 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(run.timeout, Some(Duration::from_secs(30)));
+        assert_eq!(run.stall_grace, supervise::STALL_GRACE);
+        let longer = parse_run_args(&args(&["--exe", "a.exe", "--stall-grace", "90"])).unwrap();
+        assert_eq!(longer.stall_grace, Duration::from_secs(90));
         assert_eq!(run.backend.as_deref(), Some("dxmt"));
         assert_eq!(run.shims_dir, PathBuf::from("build-shims/bin"));
         assert_eq!(run.profile, "lockhart");
@@ -2794,6 +2852,8 @@ mod tests {
             &["--exe", "a.exe", "--profile", "scarlett"],
             &["--exe", "a.exe", "--bottle", "../x"],
             &["--exe", "a.exe", "--timeout"],
+            &["--exe", "a.exe", "--stall-grace", "-1"],
+            &["--exe", "a.exe", "--stall-grace", "long"],
             &["--bottle", "b"],
         ] {
             assert!(parse_run_args(&args(bad)).is_err(), "{bad:?}");
