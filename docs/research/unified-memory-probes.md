@@ -432,3 +432,56 @@ defect, but which GPU work stopped was not identified.
 With shared buffers on, `test_d3d12_title_memory_geometry` (vertex and index data in plain title
 memory, changed between recording and submission) and `test_d3d12_placed` pass their pixel and byte
 checks through the shared path.
+
+
+## What is and is not unified after the buffer work
+
+State on branch `unified-memory`, with `BX_UNIFIED_MEMORY=1` on a host that can wrap memory
+(Mullion `main`); off by default.
+
+| | State |
+| --- | --- |
+| Buffers the title places, vertex, index and root-buffer memory, buffer views that fit a host page start (about 93 % of views) | The title's own memory, in both directions, nothing copied |
+| Buffer views that fit no host page start (about 7 %), constant buffers, committed buffers (about 22 MiB) | Copies, as before |
+| Textures | Copied and converted, as before (below) |
+| Everything on D3DMetal 3.0 | Copies: it cannot wrap existing memory. The overlay route (P10) is proven by a probe and not built |
+
+Limits of the evidence: the final version has one target-build run, through the first three
+minutes of the intro; the full conformance suite was last run on the version before the per-range
+buffers.
+
+## Textures: why not in place, and what can be done
+
+**Why a texture cannot be the title's memory.** A buffer is plain bytes; a texture is not.
+
+- Layout: the console stores texels in a tiled order of its own GPU. The Mac GPU has its own
+  order and takes no other. The same texels lie at other byte positions.
+- Compression: many of the title's textures arrive BCPack-compressed, which no Mac GPU reads.
+- Metal makes a texture over existing memory only when it is linear, uncompressed and has one mip
+  level.
+
+So each texture is rewritten once into a host texture. This is a property of the GPU and of
+Metal, not of the layer above them: Mullion and D3DMetal both end in a Metal texture. A layer
+could only move the rewrite into itself, or have every shader compute console addresses itself
+and sample a buffer, which gives up hardware filtering and mip mapping and would decode block
+formats per pixel. Neither is proposed.
+
+**Where the copies are today.** Under our shims, on either layer, a texture's data is held twice:
+the console-format bytes in the title's page pool, written by the DirectStorage shim, and the
+converted host texture. A third copy, the upload buffer, exists only while the texture is
+uploaded. The duplicate is the first one, and it is ours. Not measured: Mullion's own cost per
+texture (its texture code was not read; its buffer and heap import code was).
+
+**What it costs (upper bounds from one run, not measured savings).**
+
+- Up to about 2.9 GiB of pool pages written with texture data. In that run the title's own code
+  first touched none of those pages.
+- GPU-written textures (render targets and the like) get their memory at creation, not at first
+  use: up to about 1.6 GB.
+
+**What can be done.** Hold each texture once: the DirectStorage shim records where a texture's
+data comes from instead of writing it into the pool, and the data is decoded straight into the host
+texture at first draw. It needs no host capability, so it works on both layers. Estimate: one to
+two weeks (DirectStorage shim, page pool, texture upload path). Giving GPU-written textures their
+memory at first use is a separate small change. Risk: the first-touch measurement covers the intro
+only; pages the title does read must still be filled on demand, which the design keeps.
