@@ -42,8 +42,14 @@
  * both ranges to every table, last in it, and at submission each entry of such a table that holds a
  * shader resource view is resolved (console_descriptors.cpp), up to kArrayEntries (logged beyond).
  *
- * Not handled here, and logged when met: pipelines with other stages, stream output or view
- * instancing; table entries beyond the widened range.
+ * Mesh-shader pipelines (#814). A refused pipeline of a console mesh shader and a pixel shader is
+ * kept the same way, its mesh shader in the vertex shader's place. It is translated by
+ * bx_shader_translate_mesh_pair_rooted, the mesh shader compiled with ms_6_5, and the host
+ * pipeline made from the title's stream with the two shaders and the bound target formats
+ * substituted (no input layout). DispatchMesh and DispatchMeshX draw it (pipelines.cpp).
+ *
+ * Not handled here, and logged when met: pipelines with other stages (amplification shaders
+ * among them), stream output or view instancing; table entries beyond the widened range.
  */
 #include "console_pipelines.h"
 
@@ -148,6 +154,7 @@ struct Tools {
     FreeTranslationFn release = nullptr;
     TranslateComputeRootedFn translate_compute_rooted = nullptr;
     FreeComputeTranslationFn release_compute = nullptr;
+    TranslateRootedFn translate_mesh = nullptr;     // bx_shader_translate_mesh_pair_rooted (#814)
     DxcCreateInstanceProc dxc = nullptr;
 };
 
@@ -164,6 +171,8 @@ const Tools& tools() {
                 reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_translate_compute_rooted")));
             t.release_compute = reinterpret_cast<FreeComputeTranslationFn>(
                 reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_free_compute_translation")));
+            t.translate_mesh = reinterpret_cast<TranslateRootedFn>(
+                reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_translate_mesh_pair_rooted")));
         }
         if (HMODULE dxc = load_beside(L"dxcompiler.dll")) {
             t.dxc = reinterpret_cast<DxcCreateInstanceProc>(reinterpret_cast<void*>(GetProcAddress(dxc, "DxcCreateInstance")));
@@ -237,12 +246,18 @@ void write_file(const std::string& path, const void* data, size_t size) {
 std::atomic<uint64_t> g_compiled{0};
 std::atomic<uint64_t> g_from_cache{0};
 
-enum class CompileStage { Vertex, Pixel, Compute };
+enum class CompileStage { Vertex, Pixel, Compute, Mesh };
 
 /* HLSL to DXIL (entry `main`), from the disk cache when this source was compiled before. */
 bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector<uint8_t>& out, std::string& why) {
-    const char* ext = stage == CompileStage::Compute ? "cs" : stage == CompileStage::Pixel ? "ps" : "vs";
-    LPCWSTR profile = stage == CompileStage::Compute ? L"cs_6_0" : stage == CompileStage::Pixel ? L"ps_6_0" : L"vs_6_0";
+    const char* ext = stage == CompileStage::Compute ? "cs"
+                      : stage == CompileStage::Pixel ? "ps"
+                      : stage == CompileStage::Mesh  ? "ms"
+                                                     : "vs";
+    LPCWSTR profile = stage == CompileStage::Compute ? L"cs_6_0"
+                      : stage == CompileStage::Pixel ? L"ps_6_0"
+                      : stage == CompileStage::Mesh  ? L"ms_6_5"   // mesh shaders need shader model 6.5
+                                                     : L"vs_6_0";
     char name[48];
     std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), ext);
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
@@ -564,6 +579,7 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
 
 struct BxConsolePipeline {
     bool is_compute = false;
+    bool is_mesh = false;                  // a mesh-shader pipeline (#814): vs_at and vs_code are its MS
     ID3D12Device2* device = nullptr;       // referenced
     ID3D12RootSignature* root = nullptr;   // host object, referenced
     std::vector<uint8_t> stream;           // host stream, shader slots patched per variant
@@ -706,6 +722,7 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         if (!code.pShaderBytecode || !code.BytecodeLength) continue;
         const auto* bytes = static_cast<const uint8_t*>(code.pShaderBytecode);
         if (std::strcmp(stage_names[i], "VS") == 0) {
+            if (p->is_mesh) unsupported = "a mesh shader beside a vertex shader";
             p->vs_at = stage_offsets[i];
             p->vs_code.assign(bytes, bytes + code.BytecodeLength);
         } else if (std::strcmp(stage_names[i], "PS") == 0) {
@@ -714,8 +731,14 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         } else if (std::strcmp(stage_names[i], "CS") == 0) {
             has_cs = true;
             cs_bytecode = code;
+        } else if (std::strcmp(stage_names[i], "MS") == 0) {
+            // A mesh shader takes the vertex shader's place (#814); a pipeline with both is refused below.
+            if (p->is_mesh || !p->vs_code.empty()) unsupported = "a mesh shader beside a vertex shader";
+            p->is_mesh = true;
+            p->vs_at = stage_offsets[i];
+            p->vs_code.assign(bytes, bytes + code.BytecodeLength);
         } else {
-            unsupported = "a stage other than vertex, pixel or compute";
+            unsupported = "a stage other than vertex, pixel, mesh or compute";
         }
     }
     if (!unsupported && has_cs && p->vs_code.empty() && p->ps_code.empty()) {
@@ -723,7 +746,9 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         std::memcpy(&host_root, &stream[root_offset], sizeof(host_root));
         return bx_console_compute_pipeline_create(device, host_root, cs_bytecode);
     }
-    if (!unsupported && (has_cs || p->vs_code.empty() || p->ps_code.empty())) unsupported = "no vertex/pixel pair";
+    if (!unsupported && (has_cs || p->vs_code.empty() || p->ps_code.empty())) {
+        unsupported = p->is_mesh ? "a mesh shader without a pixel shader" : "no vertex/pixel pair";
+    }
     const size_t so_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT);
     if (so_at != SIZE_MAX) {
         D3D12_STREAM_OUTPUT_DESC so{};
@@ -746,6 +771,18 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         return nullptr;
     }
     if (FAILED(device->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&p->device)))) return nullptr;
+    if (p->is_mesh) {
+        // `stream` is in the host SDK's subobject numbering (copy_stream). The device handed in can be
+        // the PC proxy, whose CreatePipelineState reads a stream in the GDK's numbering; the two agree
+        // up to view instancing, not for MS (host 25, GDK 24: the proxy drops it as an Xbox-only
+        // record). The host object behind the proxy is given the host stream instead.
+        ID3D12Device2* host = nullptr;
+        auto* unwrapped = static_cast<IUnknown*>(bx_unwrap_raw(device));
+        if (unwrapped && SUCCEEDED(unwrapped->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&host))) && host) {
+            p->device->Release();
+            p->device = host;
+        }
+    }
     p->stream = stream;
     // A cached blob belongs to the title's console pipeline, never to the host's.
     const size_t cached_at = bx_stream_payload(p->stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO);
@@ -782,7 +819,8 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         depth = bx_host_format(depth);
         std::memcpy(&p->stream[p->ds_at], &depth, sizeof(depth));
     }
-    std::snprintf(p->key, sizeof(p->key), "%016llx_%016llx", static_cast<unsigned long long>(fnv1a64(p->vs_code.data(), p->vs_code.size())),
+    std::snprintf(p->key, sizeof(p->key), "%s%016llx_%016llx", p->is_mesh ? "ms_" : "",
+                  static_cast<unsigned long long>(fnv1a64(p->vs_code.data(), p->vs_code.size())),
                   static_cast<unsigned long long>(fnv1a64(p->ps_code.data(), p->ps_code.size())));
     return p;
 }
@@ -881,8 +919,21 @@ void prepare(BxConsolePipeline* p) {
         if (it != g_root_layouts.end()) root = it->second;
     }
     bx_shader_status_t status;
-    if (root && t.translate_rooted) {
-        const bx_shader_root_layout_t layout{root->parameters.data(), static_cast<uint32_t>(root->parameters.size()), root->flags};
+    const bx_shader_root_layout_t layout =
+        root ? bx_shader_root_layout_t{root->parameters.data(), static_cast<uint32_t>(root->parameters.size()), root->flags}
+             : bx_shader_root_layout_t{};
+    if (p->is_mesh) {
+        if (!t.translate_mesh) {
+            if (sampled(g_untranslated, &total)) {
+                log(BX_LOG_WARN, "console_pipeline",
+                    "mesh pipeline %s is not drawn: bx_shader_bridge.dll has no bx_shader_translate_mesh_pair_rooted; total=%llu",
+                    p->key, static_cast<unsigned long long>(total));
+            }
+            return;
+        }
+        status = t.translate_mesh(p->vs_code.data(), p->vs_code.size(), p->ps_code.data(), p->ps_code.size(),
+                                  root ? &layout : nullptr, &out);
+    } else if (root && t.translate_rooted) {
         status = t.translate_rooted(p->vs_code.data(), p->vs_code.size(), p->ps_code.data(), p->ps_code.size(), &layout, &out);
     } else {
         status = t.translate(p->vs_code.data(), p->vs_code.size(), p->ps_code.data(), p->ps_code.size(), &out);
@@ -891,7 +942,7 @@ void prepare(BxConsolePipeline* p) {
     if (status == BX_SHADER_OK) {
         const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);
         const uint64_t before = g_compiled.load();
-        const bool compiled = compile(out.vs_hlsl, out.vs_hlsl_len, CompileStage::Vertex, p->vs_dxil, why) &&
+        const bool compiled = compile(out.vs_hlsl, out.vs_hlsl_len, p->is_mesh ? CompileStage::Mesh : CompileStage::Vertex, p->vs_dxil, why) &&
                               compile(out.ps_hlsl, out.ps_hlsl_len, CompileStage::Pixel, p->ps_dxil, why);
         unsigned fetch = 0;
         bool fetched = false;
@@ -1062,7 +1113,7 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
     const D3D12_SHADER_BYTECODE ps{p->ps_dxil.data(), p->ps_dxil.size()};
     std::memcpy(&stream[p->vs_at], &vs, sizeof(vs));
     std::memcpy(&stream[p->ps_at], &ps, sizeof(ps));
-    if (p->layout_at != SIZE_MAX) {
+    if (p->layout_at != SIZE_MAX && !p->is_mesh) {
         const D3D12_INPUT_LAYOUT_DESC layout{p->elements.data(), static_cast<UINT>(p->elements.size())};
         std::memcpy(&stream[p->layout_at], &layout, sizeof(layout));
     }
@@ -1080,7 +1131,7 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
         host = nullptr;
         log(BX_LOG_WARN, "console_pipeline", "pipeline %s for formats %s: the host refused the translated pipeline hr=0x%08lx", p->key,
             formats, static_cast<unsigned long>(hr));
-    } else {
+    } else if (!p->is_mesh) {
         bx_xbox_rect_pipeline_created(host, p->elements.data(), static_cast<UINT>(p->elements.size()));
     }
     p->variants[formats] = host;   // a refusal is remembered too, so it is tried and logged once

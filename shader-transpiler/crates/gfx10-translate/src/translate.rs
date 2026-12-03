@@ -45,6 +45,9 @@ pub enum Stage {
     Vertex,
     Pixel,
     Compute,
+    /// A mesh shader (DXIL program kind 13), run on the console as an NGG subgroup of 64-lane
+    /// waves. See [`Translator::with_mesh`] for its entry registers and outputs.
+    Mesh,
 }
 
 /// Where a scalar register's value came from.
@@ -322,6 +325,11 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "(uint)max(min((int){a}, (int){b}), min(max((int){a}, (int){b}), (int){c}))",
     ),
     ("v_bfi_b32", "(({a} & {b}) | (~{a} & {c}))"),
+    // RDNA 2 ISA: D = S0[23:0] * S1[23:0] + S2, low 32 bits.
+    (
+        "v_mad_u32_u24",
+        "((({a} & 0xffffffu) * ({b} & 0xffffffu)) + {c})",
+    ),
     (
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
@@ -360,6 +368,8 @@ fn base_name(name: &str) -> (&str, &str) {
 /// 0's table, s9 root parameter 1's, and so on (inference from the console compiler's listings and
 /// the target build: tables are read through `s_mov_b32 sN, s(8+k); s_mov_b32 sN+1, 0`).
 const FIRST_TABLE_SGPR: u16 = 8;
+/// The first root-data SGPR of a mesh shader (see [`Translator::with_mesh`]).
+const FIRST_MESH_ROOT_SGPR: u16 = 16;
 const TABLE_COUNT: u16 = 8;
 
 /// The HLSL name suffix of entry `entry` of root parameter `table`'s table: `{entry}` for table 0
@@ -471,7 +481,7 @@ fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
     {
         return false;
     }
-    if stage == Stage::Compute {
+    if matches!(stage, Stage::Compute | Stage::Mesh) {
         // Compute wave64 cross-lane and LDS-write instructions emit a threadgroup barrier in
         // uniform control flow and predicate their own register/memory writes with `exec`.
         if inst.name.starts_with("v_permlane")
@@ -817,6 +827,19 @@ pub struct Translator {
     dpp64_prelude: Vec<String>,
     /// Pending write condition for the current compute DPP64 instruction.
     dpp64_conds: Vec<String>,
+    /// Mesh shader: the most vertices and primitives one group outputs (`PSV0`).
+    ms_max_vertices: u32,
+    ms_max_primitives: u32,
+    /// Mesh shader: reads `s3` (wave index in bits 27:24) or `v5` (group index above bit 7)
+    /// as they are on entry.
+    reads_entry_s3: bool,
+    reads_entry_v5: bool,
+    /// Mesh shader: writes `m0` (`bx_m0`), the operand of `s_sendmsg`.
+    uses_m0: bool,
+    /// Mesh shader: sends the output allocation (`s_sendmsg` GS_ALLOC_REQ).
+    sends_alloc: bool,
+    /// Whether the byte-permute helper (`bx_perm`) is needed.
+    uses_perm: bool,
 }
 
 impl Translator {
@@ -867,6 +890,13 @@ impl Translator {
             format_slots: Vec::new(),
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
+            ms_max_vertices: 0,
+            ms_max_primitives: 0,
+            reads_entry_s3: false,
+            reads_entry_v5: false,
+            uses_m0: false,
+            sends_alloc: false,
+            uses_perm: false,
         }
     }
 
@@ -874,6 +904,36 @@ impl Translator {
     pub fn with_compute(numthreads: [u32; 3], root: Option<RootLayout>) -> Self {
         let mut t = Self::new(Stage::Compute);
         t.numthreads = numthreads;
+        t.root = root;
+        t
+    }
+
+    /// A mesh shader translator: the group's thread count (`[numthreads]` from `PSV0`), the most
+    /// vertices and primitives it outputs, and an optional root signature layout.
+    ///
+    /// Entry registers and outputs (inferred from every mesh shader of the target build's local
+    /// corpus, 1,569 of 1,569, all `[numthreads(128, 1, 1)]` with 128 vertices and 128
+    /// triangles, and confirmed by probes of the project's own compiled with the console
+    /// compiler: docs/research/console-shader-abi.md, "Mesh stage"):
+    /// * waves are 64 lanes; bits 27:24 of `s3` are the wave's index in the group, so the thread
+    ///   index is `(s3 >> 24 & 15) * 64 + lane`. No other bit of `s3` is read on entry.
+    /// * `v5` is read only as `v_readfirstlane_b32` followed by a right shift by 7: the group
+    ///   index. It is modelled as `SV_GroupID.x << 7 | thread index`.
+    /// * root data starts at `s16`, in root-parameter order without padding (a table pointer
+    ///   is read like `s8` of a vertex shader).
+    /// * `s_sendmsg 9` (GS_ALLOC_REQ) with `m0 = primitives << 12 | vertices` sets the output
+    ///   counts. Thread i exports vertex i (`exp pos0`, `exp paramN`) and primitive i (`exp
+    ///   prim`: vertex indices in bits 8:0, 18:10 and 28:20; bit 31 a null primitive).
+    pub fn with_mesh(
+        numthreads: [u32; 3],
+        max_vertices: u32,
+        max_primitives: u32,
+        root: Option<RootLayout>,
+    ) -> Self {
+        let mut t = Self::new(Stage::Mesh);
+        t.numthreads = numthreads;
+        t.ms_max_vertices = max_vertices;
+        t.ms_max_primitives = max_primitives;
         t.root = root;
         t
     }
@@ -886,11 +946,26 @@ impl Translator {
     }
 
     fn first_root_sgpr(&self) -> u16 {
-        if self.stage == Stage::Compute {
-            4
-        } else {
-            FIRST_TABLE_SGPR
+        match self.stage {
+            Stage::Compute => 4,
+            Stage::Mesh => FIRST_MESH_ROOT_SGPR,
+            _ => FIRST_TABLE_SGPR,
         }
+    }
+
+    /// Whether the stage runs as 64-lane waves emulated over the group (`bx_gi`): compute and
+    /// mesh shaders. Vertex and pixel shaders run one HLSL lane per console lane.
+    fn wave64(&self) -> bool {
+        matches!(self.stage, Stage::Compute | Stage::Mesh)
+    }
+
+    /// Whether structured code runs every wave of the group in lockstep (`bx_group_min`): a
+    /// group of more than one wave that uses cross-lane operations or LDS. A mesh shader always
+    /// does, because its outputs are written after the whole group has run.
+    fn multi_wave(&self) -> bool {
+        self.wave64()
+            && (self.uses_wave64 || self.uses_lds || self.stage == Stage::Mesh)
+            && self.group_threads() > 64
     }
 
     /// The first SGPR holding `SV_GroupID.x` in a compute shader (`s(4 + root_dwords)`, or `s4`
@@ -907,7 +982,7 @@ impl Translator {
     }
 
     fn wave_any(&mut self, expr: &str) -> String {
-        if self.stage == Stage::Compute {
+        if self.wave64() {
             self.uses_wave64 = true;
             self.uses_gi = true;
             format!("bx_any64({expr}, bx_gi)")
@@ -931,6 +1006,10 @@ impl Translator {
                 {
                     self.reads_gid[usize::from(n - base)] = true;
                 }
+                if self.stage == Stage::Mesh && n == 3 && !self.written_s.contains(&3) {
+                    self.reads_entry_s3 = true;
+                    self.uses_gi = true;
+                }
                 format!("s{n}")
             }
             Operand::Vgpr { n, count: 1 } => {
@@ -948,6 +1027,10 @@ impl Translator {
                     && !self.written_v.contains(&0)
                 {
                     self.reads_vertex_id = true;
+                }
+                if self.stage == Stage::Mesh && n == 5 && !self.written_v.contains(&5) {
+                    self.reads_entry_v5 = true;
+                    self.uses_gi = true;
                 }
                 if self.stage == Stage::Compute && n < 3 && !self.written_v.contains(&n) {
                     self.reads_gtid[usize::from(n)] = true;
@@ -1287,7 +1370,7 @@ impl Translator {
                         "s_cbranch_execnz" => self.wave_any("exec"),
                         _ => return refuse(format!("instruction '{inst}'")),
                     };
-                    if self.stage == Stage::Compute && taken.contains("bx_any64(") {
+                    if self.wave64() && taken.contains("bx_any64(") {
                         self.lines.push(format!("    bool bx_br = {taken};"));
                         self.lines
                             .push(format!("    blk = (bx_br) ? {t}u : {next_word};"));
@@ -1318,9 +1401,7 @@ impl Translator {
         let mut out = body;
         out.push("    uint blk = 0u;".into());
         out.push(format!("    blk = {}u;", blocks.first().map_or(0, |b| b.0)));
-        let multi_wave = self.stage == Stage::Compute
-            && (self.uses_wave64 || self.uses_lds)
-            && self.group_threads() > 64;
+        let multi_wave = self.multi_wave();
         if multi_wave {
             self.uses_gi = true;
             out.push("    uint bx_iter = 0u;".into());
@@ -1378,7 +1459,7 @@ impl Translator {
             out.push("        else { if (bx_run) { blk = 0xffffffffu; } }".into());
             out.push("        if (!bx_run) { exec = bx_saved_exec; }".into());
             out.push("    }".into());
-        } else if self.stage == Stage::Compute {
+        } else if self.wave64() {
             out.push("    uint bx_iter = 0u;".into());
             out.push("    [loop] while (blk != 0xffffffffu && ++bx_iter < 65536u) {".into());
             for (k, (id, lines)) in blocks.iter().enumerate() {
@@ -1504,7 +1585,7 @@ impl Translator {
             Operand::Special("vcc" | "vcc_lo") => "vcc".into(),
             Operand::Special("exec" | "exec_lo") => "exec".into(),
             Operand::Sgpr { n, .. } if self.masks.contains(&n) => format!("m{n}"),
-            Operand::Sgpr { n, count } if self.stage == Stage::Compute && count == 2 => {
+            Operand::Sgpr { n, count } if self.wave64() && count == 2 => {
                 self.used_s.insert(n);
                 self.used_s.insert(n + 1);
                 self.uses_gi = true;
@@ -1515,7 +1596,7 @@ impl Translator {
             }
             Operand::Int(0) => "false".into(),
             Operand::Int(-1) => "true".into(),
-            Operand::Int(v) if self.stage == Stage::Compute => {
+            Operand::Int(v) if self.wave64() => {
                 self.uses_gi = true;
                 let v64 = i64::from(v) as u64;
                 let lo = v64 as u32;
@@ -1528,7 +1609,7 @@ impl Translator {
                     )
                 }
             }
-            Operand::Literal(v) if self.stage == Stage::Compute => {
+            Operand::Literal(v) if self.wave64() => {
                 self.uses_gi = true;
                 format!("((bx_gi & 63u) < 32u && (((0x{v:x}u >> (bx_gi & 31u)) & 1u) != 0u))")
             }
@@ -1700,7 +1781,7 @@ impl Translator {
         if name == "s_bfm_b64" {
             let width = self.source(inst, 0, false)?;
             let offset = self.source(inst, 1, false)?;
-            let lane = if self.stage == Stage::Compute {
+            let lane = if self.wave64() {
                 self.uses_gi = true;
                 "(bx_gi & 63u)"
             } else {
@@ -1715,7 +1796,7 @@ impl Translator {
         }
         if name == "s_bitreplicate_b64_b32" {
             let src = self.source(inst, 0, false)?;
-            let lane = if self.stage == Stage::Compute {
+            let lane = if self.wave64() {
                 self.uses_gi = true;
                 "(bx_gi & 63u)"
             } else {
@@ -1783,7 +1864,7 @@ impl Translator {
                 }
                 return Ok(true);
             }
-            if self.stage == Stage::Compute {
+            if self.wave64() {
                 let m = self.mask_src(&ops[1])?;
                 self.uses_wave64 = true;
                 self.uses_gi = true;
@@ -1833,6 +1914,17 @@ impl Translator {
                 _ => return refuse(format!("instruction '{}'", inst)),
             };
             let d = self.mask_dst(&ops[0])?;
+            if self.stage == Stage::Mesh && self.structured && self.group_threads() > 64 {
+                // Waves run in lockstep (`multi_wave`): a wave not at this block has exec forced
+                // off and must not overwrite its saved mask or SCC. The ballot stays outside the
+                // guard so every thread reaches its barriers.
+                let any = self.wave_any("bx_ne");
+                let save = d.map(|d| format!(" {d} = old_exec;")).unwrap_or_default();
+                self.emit(format!(
+                    "{{ bool old_exec = exec; bool bx_ne = {new_exec}; bool bx_sc = {any}; if (bx_run) {{ exec = bx_ne;{save} scc = bx_sc; }} }}"
+                ));
+                return Ok(true);
+            }
             let any = self.wave_any("exec");
             self.emit("{ bool old_exec = exec;");
             self.emit(format!("  exec = {new_exec};"));
@@ -1979,7 +2071,7 @@ impl Translator {
     }
 
     fn apply_dpp_mask(&mut self, inst: &Inst, before: usize, word: u32) -> Result<(), Unsupported> {
-        if self.stage == Stage::Compute {
+        if self.wave64() {
             let line = match self.lines.get(before..) {
                 Some([line]) => line.clone(),
                 _ => return refuse(format!("DPP form of '{inst}' is not translated")),
@@ -2070,7 +2162,7 @@ impl Translator {
 
     /// DPP read of `reg` (the raw src0 bits) for this instruction.
     fn dpp_source(&mut self, inst: &Inst, word: u32, reg: &str) -> Result<String, Unsupported> {
-        if self.stage == Stage::Compute {
+        if self.wave64() {
             self.uses_wave64 = true;
             self.uses_gi = true;
             let (index, in_range, fi, zero_if_invalid) = match dpp_marker(inst) {
@@ -2697,7 +2789,14 @@ impl Translator {
 
         match name {
             "s_mov_b32" => {
-                // m0 is not modelled; a write to `null` is discarded by the hardware.
+                // A mesh shader's m0 is the operand of its output allocation message; elsewhere
+                // m0 is not modelled. A write to `null` is discarded by the hardware.
+                if self.stage == Stage::Mesh && matches!(ops[0], Operand::Special("m0")) {
+                    let s = self.source(inst, 0, false)?;
+                    self.uses_m0 = true;
+                    self.emit(format!("bx_m0 = {s};"));
+                    return Ok(());
+                }
                 if matches!(ops[0], Operand::Special("m0" | "null")) {
                     return Ok(());
                 }
@@ -2762,7 +2861,7 @@ impl Translator {
                             }
                             self.sprov.insert(d + i, p);
                         }
-                        if self.stage == Stage::Compute && !root_addr {
+                        if self.wave64() && !root_addr {
                             for i in 0..2 {
                                 self.used_s.insert(d + i);
                                 self.used_s.insert(n + i);
@@ -2776,7 +2875,7 @@ impl Translator {
                         let hi = (v >> 32) as u32;
                         self.sprov.insert(d, Prov::Imm(lo));
                         self.sprov.insert(d + 1, Prov::Imm(hi));
-                        if self.stage == Stage::Compute {
+                        if self.wave64() {
                             self.used_s.insert(d);
                             self.used_s.insert(d + 1);
                             self.emit(format!("s{d} = {lo}u;"));
@@ -2786,7 +2885,7 @@ impl Translator {
                     Operand::Literal(v) => {
                         self.sprov.insert(d, Prov::Imm(v));
                         self.sprov.insert(d + 1, Prov::Imm(0));
-                        if self.stage == Stage::Compute {
+                        if self.wave64() {
                             self.used_s.insert(d);
                             self.used_s.insert(d + 1);
                             self.emit(format!("s{d} = 0x{v:x}u;"));
@@ -2943,6 +3042,35 @@ impl Translator {
                 let b = self.source(inst, 1, true)?;
                 self.emit(format!("{d} = asuint(mad({a}, {b}, asfloat({d})));"));
             }
+            "v_perm_b32" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let c = self.source(inst, 2, false)?;
+                let d = self.dst(&ops[0])?;
+                self.uses_perm = true;
+                self.emit(format!("{d} = bx_perm({a}, {b}, {c});"));
+            }
+            "s_bitset1_b32" => {
+                // Data form (a root address's high half is handled by root_high): D[S0[4:0]] = 1.
+                let a = self.source(inst, 0, false)?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = {d} | (1u << ({a} & 31u));"));
+            }
+            "s_not_b32" => {
+                // Data form (the mask form is handled by mask_op): D = ~S0, SCC = D != 0.
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = ~{a};"));
+                if self.structured {
+                    self.emit(format!("scc = {d} != 0u;"));
+                }
+            }
             "s_brev_b32" => {
                 if let Some((n, _)) = ops[0].sgpr() {
                     self.sprov.insert(n, Prov::Unknown);
@@ -3006,7 +3134,7 @@ impl Translator {
                     self.sprov.insert(n, Prov::Unknown);
                 }
                 let d = self.dst(&ops[0])?;
-                if self.stage == Stage::Compute {
+                if self.wave64() {
                     self.uses_wave64 = true;
                     self.uses_gi = true;
                     if self.structured {
@@ -3019,7 +3147,7 @@ impl Translator {
                 }
             }
             "v_readlane_b32" => {
-                if self.stage != Stage::Compute {
+                if !self.wave64() {
                     return refuse(format!("instruction '{inst}'"));
                 }
                 let a = self.source(inst, 0, false)?;
@@ -3039,7 +3167,7 @@ impl Translator {
                 let a = self.source(inst, 0, false)?;
                 let b = self.source(inst, 1, false)?;
                 let d = self.dst(&ops[0])?;
-                let lane = if self.stage == Stage::Compute {
+                let lane = if self.wave64() {
                     self.uses_gi = true;
                     "(bx_gi & 63u)"
                 } else {
@@ -3053,7 +3181,7 @@ impl Translator {
                 let a = self.source(inst, 0, false)?;
                 let b = self.source(inst, 1, false)?;
                 let d = self.dst(&ops[0])?;
-                let lane = if self.stage == Stage::Compute {
+                let lane = if self.wave64() {
                     self.uses_gi = true;
                     "(bx_gi & 63u)"
                 } else {
@@ -3066,8 +3194,20 @@ impl Translator {
             "v_lshrrev_b64" | "v_lshlrev_b64" | "v_ashrrev_i64" => {
                 self.v_shift64(inst)?;
             }
+            "s_sendmsg" => {
+                // GS_ALLOC_REQ (message 9): the group's vertex and primitive counts, from m0.
+                // Every other message, and this one outside a mesh shader, is refused.
+                if self.stage != Stage::Mesh || ops.first() != Some(&Operand::Int(9)) {
+                    return refuse(format!("instruction '{inst}'"));
+                }
+                if !self.uses_m0 {
+                    return refuse(format!("'{inst}' before any write to m0"));
+                }
+                self.sends_alloc = true;
+                self.emit("bx_ms_alloc = bx_m0;");
+            }
             "s_barrier" => {
-                if self.stage != Stage::Compute {
+                if !self.wave64() {
                     return refuse(format!("instruction '{inst}'"));
                 }
                 self.emit("GroupMemoryBarrierWithGroupSync();");
@@ -3209,7 +3349,7 @@ impl Translator {
     }
 
     fn permlane16(&mut self, inst: &Inst, x16: bool) -> Result<(), Unsupported> {
-        if self.stage != Stage::Compute {
+        if !self.wave64() {
             return refuse(format!("instruction '{inst}'"));
         }
         let src0 = self.source(inst, 0, false)?;
@@ -3305,7 +3445,7 @@ impl Translator {
     }
 
     fn s_bit_mask_scalar(&mut self, inst: &Inst, op: &str) -> Result<(), Unsupported> {
-        if self.stage != Stage::Compute {
+        if !self.wave64() {
             return refuse(format!("instruction '{inst}'"));
         }
         let m = self.mask_src(&inst.ops[1].clone())?;
@@ -3338,7 +3478,7 @@ impl Translator {
         let d = self.dst(&inst.ops[0])?;
         match inst.ops[1] {
             Operand::Special(s @ ("vcc_lo" | "vcc_hi" | "exec_lo" | "exec_hi"))
-                if self.stage == Stage::Compute =>
+                if self.wave64() =>
             {
                 let mask = if s.starts_with("vcc") { "vcc" } else { "exec" };
                 let half = if s.ends_with("_hi") { "y" } else { "x" };
@@ -3599,7 +3739,7 @@ impl Translator {
     }
 
     fn ds_op(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        if self.stage != Stage::Compute || inst.mods.gds {
+        if !self.wave64() || inst.mods.gds {
             return refuse(format!("instruction '{inst}'"));
         }
         self.uses_lds = true;
@@ -4178,6 +4318,9 @@ impl Translator {
     }
 
     fn export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.stage == Stage::Mesh {
+            return self.mesh_export(inst);
+        }
         let target = inst.ops[0].to_string();
         let vals: Vec<Operand> = inst.ops[1..5].to_vec();
         let ex: Vec<String> = if inst.mods.compr {
@@ -4225,6 +4368,54 @@ impl Translator {
         } else {
             self.emit(format!("float4 {name} = float4({});", ex.join(", ")));
         }
+        self.exports.insert(
+            target,
+            ["x", "y", "z", "w"]
+                .iter()
+                .map(|c| format!("{name}.{c}"))
+                .collect(),
+        );
+        Ok(())
+    }
+
+    /// A mesh shader export: thread i's vertex (`pos0`, `paramN`) or primitive (`prim`). The
+    /// values are kept per thread (`exp_<target>`, `bx_ms_prim`) and written to the outputs
+    /// after the group has run, once `SetMeshOutputCounts` has been called (`build_ms`). Only
+    /// lanes in exec export.
+    fn mesh_export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let target = inst.ops[0].to_string();
+        if inst.mods.compr {
+            return refuse(format!("compressed mesh export '{inst}'"));
+        }
+        let guard = if self.structured { "if (exec) " } else { "" };
+        if target == "prim" {
+            // One dword: the vertex indices and the null flag. The other three are unused.
+            let v = match &inst.ops[1] {
+                Operand::Off => "0x80000000u".to_string(),
+                op => self.src(op, false, false)?,
+            };
+            self.emit(format!(
+                "{guard}{{ bx_ms_prim = {v}; bx_ms_has_prim = true; }}"
+            ));
+            self.exports.insert(target, vec!["bx_ms_prim".into()]);
+            return Ok(());
+        }
+        if target != "pos0" && !target.starts_with("param") {
+            return refuse(format!("mesh export to {target} in '{inst}'"));
+        }
+        let mut ex = Vec::new();
+        for v in &inst.ops[1..5] {
+            ex.push(if *v == Operand::Off {
+                "0.0f".to_string()
+            } else {
+                self.src(v, false, true)?
+            });
+        }
+        let name = format!("exp_{target}");
+        if !self.hoisted.contains(&name) {
+            self.hoisted.push(name.clone());
+        }
+        self.emit(format!("{guard}{{ {name} = float4({}); }}", ex.join(", ")));
         self.exports.insert(
             target,
             ["x", "y", "z", "w"]
@@ -4389,10 +4580,35 @@ uint k = 32u - w; return (uint)((int)((v >> o) << k) >> k); }"
                     .into(),
             );
         }
+        if self.uses_perm {
+            // v_perm_b32 (RDNA 2 ISA): each byte of S2 selects a byte of {S0, S1} (S1 is bytes
+            // 0-3, S0 bytes 4-7); 8-11 replicate the top bit of bytes 1, 3, 5 or 7; 12 gives 0x00
+            // and 13 and up 0xff.
+            out.push(
+                "uint bx_perm_byte(uint s0, uint s1, uint b) { if (b < 4u) return (s1 >> (b * 8u)) & 0xffu; \
+if (b < 8u) return (s0 >> ((b - 4u) * 8u)) & 0xffu; \
+if (b < 12u) return (((b < 10u ? s1 : s0) >> (((b - 8u) & 1u) * 16u + 15u)) & 1u) * 0xffu; \
+return (b == 12u) ? 0u : 0xffu; }"
+                    .into(),
+            );
+            out.push(
+                "uint bx_perm(uint s0, uint s1, uint sel) { return bx_perm_byte(s0, s1, sel & 0xffu) \
+| (bx_perm_byte(s0, s1, (sel >> 8) & 0xffu) << 8) | (bx_perm_byte(s0, s1, (sel >> 16) & 0xffu) << 16) \
+| (bx_perm_byte(s0, s1, sel >> 24) << 24); }"
+                    .into(),
+            );
+        }
         if self.uses_lds {
             // 28 KiB LDS leaves headroom under Apple Silicon's 32 KiB threadgroup memory limit
             // when paired with wave64 scratchpad memory.
-            out.push("groupshared uint bx_lds[7168];".into());
+            // A mesh shader's groupshared memory is limited to 28 KiB with everything else it
+            // declares, so it gets 16 KiB.
+            let words = if self.stage == Stage::Mesh {
+                4096
+            } else {
+                7168
+            };
+            out.push(format!("groupshared uint bx_lds[{words}];"));
         }
         if self.uses_wave64 {
             let threads = self.group_threads();
@@ -4427,11 +4643,7 @@ return bx_readlane64(val, fl, gi); }"
                     .into(),
             );
         }
-        if self.stage == Stage::Compute
-            && (self.uses_wave64 || self.uses_lds)
-            && self.structured
-            && self.group_threads() > 64
-        {
+        if self.structured && self.multi_wave() {
             out.push("groupshared uint bx_blk_min;".into());
             out.push(
                 "uint bx_group_min(uint v, uint gi) { if (gi == 0u) bx_blk_min = 0xffffffffu; \
@@ -4479,6 +4691,8 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
         for &n in &self.used_v {
             if n == 0 && self.reads_vertex_id {
                 decl.push("uint v0 = vertex_id;".to_string());
+            } else if n == 5 && self.reads_entry_v5 {
+                decl.push("uint v5 = (bx_gid.x << 7) | (bx_gi & 127u);".to_string());
             } else if self.stage == Stage::Compute && n < 3 && self.reads_gtid[usize::from(n)] {
                 let comp = ["x", "y", "z"][usize::from(n)];
                 decl.push(format!("uint v{n} = bx_gtid.{comp};"));
@@ -4495,7 +4709,9 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
         let constants = self.register_constants();
         let gid_base = self.group_id_base();
         decl.extend(self.used_s.iter().map(|n| {
-            if let Some(base) = gid_base
+            if *n == 3 && self.reads_entry_s3 {
+                "uint s3 = (bx_gi >> 6) << 24;".to_string()
+            } else if let Some(base) = gid_base
                 && (*n >= base && *n < base + 3)
                 && self.reads_gid[usize::from(*n - base)]
             {
@@ -4519,11 +4735,18 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
                     .iter()
                     .map(|n| format!("bool m{n} = false;")),
             );
+        }
+        if self.structured || self.stage == Stage::Mesh {
             decl.extend(
                 self.hoisted
                     .iter()
                     .map(|n| format!("float4 {n} = float4(0.0f, 0.0f, 0.0f, 0.0f);")),
             );
+        }
+        if self.stage == Stage::Mesh {
+            decl.push("uint bx_m0 = 0u;".into());
+            decl.push("uint bx_ms_prim = 0x80000000u;".into());
+            decl.push("bool bx_ms_has_prim = false;".into());
         }
         decl.into_iter().map(|d| format!("    {d}")).collect()
     }
@@ -4688,6 +4911,195 @@ pub fn translate_pair_rooted(
         vs_hlsl,
         ps_hlsl,
         layout,
+    })
+}
+
+/// HLSL for a translated mesh + pixel pipeline, and the host layout description the shim needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshTranslation {
+    pub ms_hlsl: String,
+    pub ps_hlsl: String,
+    /// `USE CB`, `USE TEX`, `USE SMP`, `USE UAVBUF`, `USE UAVTEX` and `USE ROOT` lines.
+    pub layout: String,
+}
+
+/// The most output bytes of one D3D12 mesh shader group (vertex and primitive outputs).
+const MESH_OUTPUT_BYTES: u32 = 32 * 1024;
+
+/// The HLSL mesh shader for a translated console mesh shader, and the `paramN` outputs it
+/// passes to the pixel shader (as `build_vs`).
+///
+/// The console code runs as before; each thread keeps the vertex and primitive it exported.
+/// After the group has run, the counts the code sent (`bx_ms_alloc`) go to
+/// `SetMeshOutputCounts`, in uniform control flow, and thread i writes vertex i and primitive
+/// i. A null primitive, or one with an index past the vertex count, becomes a degenerate
+/// triangle.
+pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
+    let [nx, ny, nz] = t.numthreads;
+    if nx == 0 || ny == 0 || nz == 0 {
+        return refuse("mesh shader [numthreads] has a zero dimension");
+    }
+    let threads = t.group_threads();
+    if threads > 128 {
+        return refuse(format!(
+            "mesh shader group of {threads} threads (D3D12 allows 128)"
+        ));
+    }
+    let (mv, mp) = (t.ms_max_vertices, t.ms_max_primitives);
+    if mv == 0 || mp == 0 || mv > 256 || mp > 256 {
+        return refuse(format!(
+            "mesh shader output of {mv} vertices and {mp} primitives"
+        ));
+    }
+    if mv > threads || mp > threads {
+        // Thread i exports vertex i and primitive i: more outputs than threads cannot be
+        // written by this model.
+        return refuse(format!(
+            "mesh shader outputs {mv} vertices and {mp} primitives from {threads} threads"
+        ));
+    }
+    if !t.sends_alloc {
+        return refuse("mesh shader sends no output allocation (s_sendmsg 9)");
+    }
+    let Some(pos) = t.exports.get("pos0") else {
+        return refuse("MS exports no position");
+    };
+    if !t.exports.contains_key("prim") {
+        return refuse("MS exports no primitive");
+    }
+    let mut params: Vec<String> = t
+        .exports
+        .keys()
+        .filter(|k| k.starts_with("param"))
+        .cloned()
+        .collect();
+    params.sort();
+    let bytes = mv * 16 * (1 + params.len() as u32) + mp * 12;
+    if bytes > MESH_OUTPUT_BYTES {
+        return refuse(format!(
+            "mesh shader outputs {bytes} bytes (D3D12 allows {MESH_OUTPUT_BYTES})"
+        ));
+    }
+    let mut outs = vec!["float4 pos : SV_Position".to_string()];
+    outs.extend(
+        params
+            .iter()
+            .map(|p| format!("float4 {p} : PARAM{}", &p[5..])),
+    );
+    let mut src = t.resources();
+    src.push("groupshared uint bx_ms_alloc;".into());
+    src.push(format!("struct MSOut {{ {}; }};", outs.join("; ")));
+    src.push("[outputtopology(\"triangle\")]".into());
+    src.push(format!("[numthreads({nx}, {ny}, {nz})]"));
+    src.push(format!(
+        "void main(uint bx_gi : SV_GroupIndex, uint3 bx_gid : SV_GroupID, out vertices MSOut bx_verts[{mv}], out indices uint3 bx_tris[{mp}]) {{"
+    ));
+    src.extend(t.regs());
+    src.push("    if (bx_gi == 0u) { bx_ms_alloc = 0u; }".into());
+    src.push("    GroupMemoryBarrierWithGroupSync();".into());
+    src.extend(t.lines.iter().cloned());
+    src.push("    GroupMemoryBarrierWithGroupSync();".into());
+    // GS_ALLOC_REQ: vertices in m0 bits 11:0, primitives from bit 12.
+    src.push(format!(
+        "    uint bx_nv = min(bx_ms_alloc & 0xfffu, {mv}u);"
+    ));
+    src.push(format!(
+        "    uint bx_np = min((bx_ms_alloc >> 12) & 0xfffu, {mp}u);"
+    ));
+    src.push("    SetMeshOutputCounts(bx_nv, bx_np);".into());
+    src.push("    if (bx_gi < bx_nv) {".into());
+    src.push(format!(
+        "        bx_verts[bx_gi].pos = float4({});",
+        pos.join(", ")
+    ));
+    for p in &params {
+        src.push(format!(
+            "        bx_verts[bx_gi].{p} = float4({});",
+            t.exports[p].join(", ")
+        ));
+    }
+    src.push("    }".into());
+    src.push("    if (bx_gi < bx_np) {".into());
+    src.push(
+        "        uint3 bx_idx = uint3(bx_ms_prim & 0x1ffu, (bx_ms_prim >> 10) & 0x1ffu, (bx_ms_prim >> 20) & 0x1ffu);"
+            .into(),
+    );
+    src.push(
+        "        bool bx_null = !bx_ms_has_prim || (bx_ms_prim >> 31) != 0u || any(bx_idx >= bx_nv);"
+            .into(),
+    );
+    src.push("        bx_tris[bx_gi] = bx_null ? uint3(0u, 0u, 0u) : bx_idx;".into());
+    src.push("    }".into());
+    src.push("}".into());
+    Ok((src.join("\n") + "\n", params))
+}
+
+/// The host layout lines of a translation's stages: `USE CB`, `USE TEX`, `USE SMP`, `USE TEXARR`,
+/// `USE UAVBUF`, `USE UAVTEX`, `USE ROOT`.
+fn use_lines(stages: &[&Translator]) -> String {
+    let use_line = |kind: &str, (table, entry): (u32, u32)| {
+        if table == 0 {
+            format!("USE {kind} {entry}\n")
+        } else {
+            format!("USE {kind} {table} {entry}\n")
+        }
+    };
+    let union = |f: fn(&Translator) -> &BTreeSet<(u32, u32)>| -> BTreeSet<(u32, u32)> {
+        stages.iter().flat_map(|t| f(t).iter().copied()).collect()
+    };
+    let mut layout = String::new();
+    for cb in union(|t| &t.cbs) {
+        layout.push_str(&use_line("CB", cb));
+    }
+    for tex in union(|t| &t.textures) {
+        layout.push_str(&use_line("TEX", tex));
+    }
+    for (table, entry) in union(|t| &t.samplers) {
+        layout.push_str(&format!("USE SMP {table} {entry}\n"));
+    }
+    let arrays: BTreeSet<(u32, u8)> = stages
+        .iter()
+        .flat_map(|t| t.texture_arrays.iter().copied())
+        .collect();
+    for (table, dim) in arrays {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
+    }
+    for ub in union(|t| &t.uav_buffers) {
+        layout.push_str(&use_line("UAVBUF", ub));
+    }
+    for ut in union(|t| &t.uav_textures) {
+        layout.push_str(&use_line("UAVTEX", ut));
+    }
+    let roots: BTreeSet<usize> = stages.iter().flat_map(|t| t.root_uses()).collect();
+    for param in roots {
+        layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    layout
+}
+
+/// Translates a console mesh shader and pixel shader of decoded instructions. `numthreads`,
+/// `max_vertices` and `max_primitives` come from the mesh shader's `PSV0` part.
+pub fn translate_mesh_pair_rooted(
+    ms: &[Inst],
+    ps: &[Inst],
+    numthreads: [u32; 3],
+    max_vertices: u32,
+    max_primitives: u32,
+    root: Option<&RootLayout>,
+) -> Result<MeshTranslation, Unsupported> {
+    let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
+    let mut pt = match root {
+        Some(layout) => Translator::with_root(Stage::Pixel, layout.clone()),
+        None => Translator::new(Stage::Pixel),
+    };
+    mt.run(ms)?;
+    pt.run(ps)?;
+    let (ms_hlsl, params) = build_ms(&mt)?;
+    let ps_hlsl = build_ps(&pt, &params)?;
+    Ok(MeshTranslation {
+        ms_hlsl,
+        ps_hlsl,
+        layout: use_lines(&[&mt, &pt]),
     })
 }
 

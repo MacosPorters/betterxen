@@ -159,6 +159,32 @@ pub fn psv0_numthreads(blob: &[u8]) -> Option<[u32; 3]> {
     Some([x, y, z])
 }
 
+/// The program kind in the version word of a container's `DXIL` part (DXIL's
+/// `ProgramVersion`: kind in bits 31:16; 0 pixel, 1 vertex, 5 compute, 13 mesh,
+/// 14 amplification).
+pub fn dxil_program_kind(blob: &[u8]) -> Option<u32> {
+    Some(u32_at(dxbc_chunk(blob, b"DXIL")?, 0)? >> 16)
+}
+
+/// A mesh shader's outputs from its `PSV0` part: the most vertices and primitives one group
+/// writes, and whether they are triangles. The layout is the public DXC's `PSVRuntimeInfo0`
+/// (`MSInfo`: `MaxOutputVertices` and `MaxOutputPrimitives` as `uint16` at bytes 12 and 14)
+/// and `PSVRuntimeInfo1` (`ShaderStage` at byte 24, `MeshOutputTopology` at byte 27: 1 line,
+/// 2 triangle).
+pub fn psv0_mesh_outputs(blob: &[u8]) -> Option<(u32, u32, bool)> {
+    let payload = dxbc_chunk(blob, b"PSV0")?;
+    let info_size = u32_at(payload, 0)? as usize;
+    if info_size < 36 || payload.len() < 4 + 36 {
+        return None;
+    }
+    let info = &payload[4..];
+    if info[24] != 13 {
+        return None;
+    }
+    let half = |at: usize| u32::from(u16::from_le_bytes([info[at], info[at + 1]]));
+    Some((half(12), half(14), info[27] == 2))
+}
+
 /// Extract section 6 (RDNA 2 machine code) from an `ACCC` chunk carrying an `FSPX` v1 section
 /// table (either 16-byte `{id, offset, size, 0}` entries or 12-byte `{id, offset, size}` entries).
 fn extract_accc_fspx_code(blob: &[u8]) -> Option<Result<Vec<u8>, ContainerError>> {
@@ -413,5 +439,35 @@ mod tests {
         let blob = build_dxbc(&[(b"PSV0", &psv0), (b"ACCC", &fspx)]);
         assert_eq!(psv0_numthreads(&blob), Some([8, 8, 1]));
         assert_eq!(code_words(&blob).unwrap(), vec![0xBF81_0000]);
+    }
+
+    #[test]
+    fn reads_the_dxil_program_kind_and_mesh_outputs() {
+        // DXIL part: ProgramVersion 0x000D0065 (mesh, SM 6.5), then the rest of its header.
+        let mut dxil = 0x000D_0065u32.to_le_bytes().to_vec();
+        dxil.extend_from_slice(&[0u8; 20]);
+        // PSV0 (52-byte runtime info): MSInfo with 64 vertices and 126 primitives, stage 13,
+        // triangle topology, [numthreads(128, 1, 1)].
+        let mut psv0 = vec![0u8; 4 + 52];
+        psv0[0..4].copy_from_slice(&52u32.to_le_bytes());
+        psv0[4 + 12..4 + 14].copy_from_slice(&64u16.to_le_bytes());
+        psv0[4 + 14..4 + 16].copy_from_slice(&126u16.to_le_bytes());
+        psv0[4 + 24] = 13;
+        psv0[4 + 27] = 2;
+        psv0[4 + 36..4 + 40].copy_from_slice(&128u32.to_le_bytes());
+        psv0[4 + 40..4 + 44].copy_from_slice(&1u32.to_le_bytes());
+        psv0[4 + 44..4 + 48].copy_from_slice(&1u32.to_le_bytes());
+        let blob = build_dxbc(&[(b"PSV0", &psv0), (b"DXIL", &dxil)]);
+        assert_eq!(dxil_program_kind(&blob), Some(13));
+        assert_eq!(psv0_mesh_outputs(&blob), Some((64, 126, true)));
+        assert_eq!(psv0_numthreads(&blob), Some([128, 1, 1]));
+        // Line topology, and a stage other than mesh.
+        psv0[4 + 27] = 1;
+        let lines = build_dxbc(&[(b"PSV0", &psv0)]);
+        assert_eq!(psv0_mesh_outputs(&lines), Some((64, 126, false)));
+        psv0[4 + 24] = 5;
+        let compute = build_dxbc(&[(b"PSV0", &psv0)]);
+        assert_eq!(psv0_mesh_outputs(&compute), None);
+        assert_eq!(dxil_program_kind(&compute), None);
     }
 }
