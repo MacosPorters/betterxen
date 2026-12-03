@@ -1730,8 +1730,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
     // #823: a stuck exiting Wine process holds wired GPU memory until reboot. Refuse before
-    // any guest, prefix init, or wineserver work.
-    match supervise::inspect_stuck_exiting_wine() {
+    // any guest, prefix init, or wineserver work. A process only passing through its exit (the
+    // previous run's guest, say) is waited for, up to 10 s, and not counted.
+    match supervise::inspect_lasting_stuck_exiting_wine() {
         Ok(stuck) => {
             if let Some(message) = supervise::preflight_message(&stuck) {
                 diag(format_args!("error: {message}"));
