@@ -144,8 +144,11 @@ struct Gate {
 
 DWORD WINAPI release_gate(void* param) {
     const Gate* gate = static_cast<const Gate*>(param);
+    std::printf("stalled child: release thread running\n");
     while (!exists(gate->quit_file)) Sleep(50);
+    std::printf("stalled child: quit file seen; signalling the gate fence\n");
     gate->fence->Signal(1);   // from the CPU: the queue's wait ends
+    std::printf("stalled child: gate fence signalled\n");
     return 0;
 }
 
@@ -309,8 +312,9 @@ int main(int argc, char** argv) {
            WaitForSingleObject(spi.hProcess, 100) == WAIT_TIMEOUT) {
     }
     const bool alive_when_marked = marked && WaitForSingleObject(spi.hProcess, 0) == WAIT_TIMEOUT;
-    std::printf("stall marker %s %llu ms after the stop request\n", marked ? "written" : "not written",
-                static_cast<unsigned long long>(GetTickCount64() - stall_requested));
+    std::printf("stall marker %s %llu ms after the stop request (stop file %s)\n", marked ? "written" : "not written",
+                static_cast<unsigned long long>(GetTickCount64() - stall_requested),
+                exists(stall_stop) ? "present" : "missing");
     check(marked, "a stop that cannot drain its queue writes the stall marker within 30 s");
     check(alive_when_marked, "the stalled child is still running when the marker appears (it did not end itself)");
     if (FILE* f = std::fopen(stall_quit.c_str(), "wb")) std::fclose(f);

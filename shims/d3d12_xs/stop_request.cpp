@@ -23,7 +23,12 @@ constexpr DWORD kDrainLimitMs = 10000;
 /* How long submissions already past the check get to return from the host. */
 constexpr DWORD kInflightLimitMs = 5000;
 
+/* How long after the stop request a drain that has not finished counts as a stall, even when a host
+ * call of the drain itself does not return. */
+constexpr DWORD kStallReportMs = kInflightLimitMs + kDrainLimitMs + 2000;
+
 std::atomic<bool> g_stopping{false};
+std::atomic<bool> g_stall_reported{false};
 std::atomic<int> g_inflight{0};
 std::mutex g_queues_lock;
 std::vector<ID3D12CommandQueue*> g_queues;   // one reference each, kept for the process
@@ -45,8 +50,9 @@ bool report_stall(const char* detail) {
     return ok;
 }
 
-/* Logs that the stop is left to the launcher, after telling it the GPU is stalled. */
+/* Logs that the stop is left to the launcher, after telling it the GPU is stalled. Once. */
 void leave_stalled(const char* what) {
+    if (g_stall_reported.exchange(true)) return;
     const bool told = report_stall(what);
     char detail[320];
     std::snprintf(detail, sizeof(detail), "%s: the GPU is stalled; the stop is left to the launcher (%s)", what,
@@ -101,10 +107,22 @@ int drain(char* detail, size_t detail_size) {
     return failed;
 }
 
+/* Reports a stall when the drain has not decided in time, also when a host call of the drain
+ * never returns. A drain that finishes later still ends the process. */
+DWORD WINAPI stall_deadline(void*) {
+    Sleep(kStallReportMs);
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "the drain did not finish within %lu ms of the stop request",
+                  static_cast<unsigned long>(kStallReportMs));
+    leave_stalled(detail);
+    return 0;
+}
+
 DWORD WINAPI watch(void*) {
     while (GetFileAttributesA(g_stop_file.c_str()) == INVALID_FILE_ATTRIBUTES) Sleep(kPollMs);
     g_stopping.store(true);
     log_line(BX_LOG_INFO, "stop requested by the launcher: no further submissions; draining the host queues");
+    if (HANDLE timer = CreateThread(nullptr, 0, stall_deadline, nullptr, 0, nullptr)) CloseHandle(timer);
     const ULONGLONG inflight_deadline = GetTickCount64() + kInflightLimitMs;
     while (g_inflight.load() > 0 && GetTickCount64() < inflight_deadline) Sleep(1);
     char detail[192];
@@ -123,6 +141,7 @@ DWORD WINAPI watch(void*) {
     log_line(BX_LOG_INFO, detail);
     // TerminateProcess, not ExitProcess: the title's threads may hold locks or wait for work that
     // was dropped, and DLL detach would run the title's and the host's teardown on top of them.
+    g_stall_reported.store(true);   // no stall report from here on
     TerminateProcess(GetCurrentProcess(), kStopExitCode);
     return 0;
 }
