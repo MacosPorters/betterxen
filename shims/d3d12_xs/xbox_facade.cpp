@@ -292,7 +292,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue_x(void* self, cons
     D3D12_COMMAND_QUEUE_DESC pc{};
     pc.Type = desc->Type;
     pc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-    pc.Flags = desc->Flags;
+    pc.Flags = bx_host_queue_flags(desc->Flags, "CreateCommandQueueX");   // bits 24-27: console priority
     char detail[160];
     std::snprintf(detail, sizeof(detail), "type=%d flags=0x%x engine_or_pipe=%u queue=%u (indices not used by the host)",
                   static_cast<int>(desc->Type), static_cast<unsigned>(desc->Flags), desc->EngineOrPipeIndex,
