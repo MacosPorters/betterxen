@@ -7,7 +7,10 @@
 //! A stop first asks: when the guest was given a stop-request file (`BX_STOP_FILE`), that file is
 //! created and the guest gets [`STOP_REQUEST_WAIT`] to end itself. `d3d12_xs` then drains its GPU
 //! queues and ends the process with no GPU work left. Only a guest still live after that gets
-//! signals (#823). A stop then sends SIGTERM and waits out a grace period before SIGKILL. A guest
+//! signals (#823). A guest whose queues do not drain reports a GPU stall by writing the stall
+//! marker ([`stall_marker`]); it then gets a longer [`STALL_GRACE`] to end itself (a title's own
+//! hang watchdog ends it 30-40 s after rendering stops), and no signal is sent before that ends.
+//! A stop then sends SIGTERM and waits out a grace period before SIGKILL. A guest
 //! that exits on SIGTERM is not killed: SIGKILL of a GPU-stalled guest can leave Wine stuck exiting
 //! (`ps` state containing `E`) and holding wired GPU memory until reboot. `bx-cli run` refuses
 //! to start while such a process is already there.
@@ -27,6 +30,24 @@ const SERVER_WAIT: Duration = Duration::from_secs(15);
 /// How long a guest that was asked to stop (#823) has to end itself before it gets signals.
 /// `d3d12_xs` gives submissions in progress 5 s and its queues 10 s to drain.
 pub const STOP_REQUEST_WAIT: Duration = Duration::from_secs(20);
+/// How long a guest that reported a GPU stall after a stop request (#823) has to end itself
+/// before it gets any signal, counted from the report. A process killed with GPU work stuck in
+/// flight can stay in the kernel's exit for good, holding wired GPU memory until reboot, while a
+/// stalled title's own hang watchdog ends it cleanly 30-40 s after rendering stops (5 of 5 runs
+/// in #823). `bx-cli run --stall-grace` overrides it.
+pub const STALL_GRACE: Duration = Duration::from_secs(60);
+
+/// The file a guest creates when it cannot drain its GPU queues after a stop request: the stop
+/// file's path with `.stalled` appended. `d3d12_xs` appends the same suffix to the Windows path in
+/// `BX_STOP_FILE`, which names the same file.
+pub fn stall_marker(stop_file: &Path) -> std::path::PathBuf {
+    let mut name = stop_file.as_os_str().to_owned();
+    name.push(".stalled");
+    name.into()
+}
+
+/// A launcher event worth keeping in the run log: an event name and its detail.
+pub type Note<'a> = &'a mut dyn FnMut(&str, &str);
 
 /// Signals that stop the run: the guest group is terminated and the environment cleaned up.
 /// SIGQUIT (Ctrl-\) is included so it cannot kill `bx-cli` and leave the guest running (#461).
@@ -168,12 +189,15 @@ pub fn supervise(
 
 /// [`supervise`] for a guest that was given `stop_file` as its stop-request file: a stop creates
 /// that file and waits up to [`STOP_REQUEST_WAIT`] for the guest to end itself before signalling
-/// it (#823).
+/// it (#823). A guest that reports a GPU stall ([`stall_marker`]) in that wait gets `stall_grace`
+/// from the report instead. What the stop did is passed to `note` for the run log.
 pub fn supervise_requesting(
     command: Command,
     timeout: Option<Duration>,
     signal: impl Fn() -> i32,
     stop_file: &Path,
+    stall_grace: Duration,
+    note: Note<'_>,
 ) -> std::io::Result<Outcome> {
     supervise_stopping(
         command,
@@ -183,7 +207,9 @@ pub fn supervise_requesting(
         suspend_self,
         Stopping {
             request: Some((stop_file, STOP_REQUEST_WAIT)),
+            stall_grace,
             grace: GRACE,
+            note,
         },
         |_| {},
     )
@@ -207,18 +233,22 @@ fn supervise_with(
         suspend,
         Stopping {
             request: None,
+            stall_grace: STALL_GRACE,
             grace: GRACE,
+            note: &mut |_, _| {},
         },
         |_| {},
     )
 }
 
 /// How a stop proceeds: the stop-request file and how long the guest has after it is written,
-/// then the grace period between SIGTERM and SIGKILL.
-#[derive(Clone, Copy)]
+/// how long a guest that reports a GPU stall has from that report, then the grace period between
+/// SIGTERM and SIGKILL, and where launcher events for the run log go.
 struct Stopping<'a> {
     request: Option<(&'a Path, Duration)>,
+    stall_grace: Duration,
     grace: Duration,
+    note: Note<'a>,
 }
 
 /// [`supervise_with`] with the stop request, the grace period and a hook around each signal sent to the guest
@@ -232,6 +262,7 @@ fn supervise_stopping(
     stopping: Stopping<'_>,
     mut observe: impl FnMut(libc::c_int),
 ) -> std::io::Result<Outcome> {
+    let note = stopping.note;
     // A background process group is stopped by SIGTTIN if it reads the terminal, so a terminal
     // is replaced by end-of-file. Piped and redirected input is passed through.
     if std::io::stdin().is_terminal() {
@@ -271,18 +302,58 @@ fn supervise_stopping(
     if let Some((stop_file, wait)) = stopping.request {
         match std::fs::write(stop_file, b"stop\n") {
             Ok(()) => {
-                let deadline = Instant::now() + wait;
-                while Instant::now() < deadline && group_still_live(&child) {
+                let marker = stall_marker(stop_file);
+                let requested = Instant::now();
+                let mut deadline = requested + wait;
+                let mut stalled: Option<Instant> = None;
+                // The marker is looked for on every poll, the last one too, so a stall reported
+                // just before the wait ends still extends it.
+                while group_still_live(&child) {
+                    if stalled.is_none() && marker.exists() {
+                        let now = Instant::now();
+                        stalled = Some(now);
+                        deadline =
+                            deadline.max(now.checked_add(stopping.stall_grace).unwrap_or(deadline));
+                        note(
+                            "stop_guest_stalled",
+                            &format!(
+                                "the guest reported a GPU stall {:.1}s after the stop request; waiting up to {}s for it to end itself before any signal",
+                                now.duration_since(requested).as_secs_f64(),
+                                stopping.stall_grace.as_secs()
+                            ),
+                        );
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                     std::thread::sleep(POLL);
                 }
                 if !group_still_live(&child) {
+                    if let Some(at) = stalled {
+                        note(
+                            "stop_stall_ended",
+                            &format!(
+                                "the stalled guest ended itself {:.1}s after reporting the stall; no signal sent",
+                                at.elapsed().as_secs_f64()
+                            ),
+                        );
+                    }
                     wait_until(&mut child, Instant::now() + GRACE)?;
                     return Ok(Outcome::Stopped(stop));
                 }
-                eprintln!(
-                    "bx-cli: the guest did not end itself within {}s of the stop request; signalling it",
-                    wait.as_secs()
-                );
+                match stalled {
+                    Some(_) => note(
+                        "stop_stall_grace_expired",
+                        &format!(
+                            "the stalled guest did not end itself within {}s of reporting the stall; signalling it",
+                            stopping.stall_grace.as_secs()
+                        ),
+                    ),
+                    None => eprintln!(
+                        "bx-cli: the guest did not end itself within {}s of the stop request; signalling it",
+                        wait.as_secs()
+                    ),
+                }
             }
             Err(error) => eprintln!(
                 "bx-cli: cannot write the stop request {}: {error}; signalling the guest",
@@ -876,28 +947,48 @@ PID PGID STAT COMMAND
         timeout: Duration,
         grace: Duration,
     ) -> (Outcome, Vec<(i32, Instant)>) {
-        noted_requested_stop(script, timeout, None, grace)
+        noted_requested_stop(script, timeout, None, grace).0
     }
 
-    /// [`noted_stop`] with a stop-request file and how long the guest gets after it is written.
+    /// A stop's outcome, the signals sent with when, and the run-log notes.
+    type Noted = ((Outcome, Vec<(i32, Instant)>), Vec<String>);
+
+    /// [`noted_stop`] with a stop-request file and how long the guest has after it is written.
     fn noted_requested_stop(
         script: &str,
         timeout: Duration,
         request: Option<(&Path, Duration)>,
         grace: Duration,
-    ) -> (Outcome, Vec<(i32, Instant)>) {
+    ) -> Noted {
+        noted_stalled_stop(script, timeout, request, STALL_GRACE, grace)
+    }
+
+    /// [`noted_requested_stop`] with the stall grace, also returning the run-log notes.
+    fn noted_stalled_stop(
+        script: &str,
+        timeout: Duration,
+        request: Option<(&Path, Duration)>,
+        stall_grace: Duration,
+        grace: Duration,
+    ) -> Noted {
         let mut signals = Vec::new();
+        let mut notes = Vec::new();
         let outcome = supervise_stopping(
             shell(script),
             Some(timeout),
             || 0,
             || false,
             |_| {},
-            Stopping { request, grace },
+            Stopping {
+                request,
+                stall_grace,
+                grace,
+                note: &mut |event, detail| notes.push(format!("{event}: {detail}")),
+            },
             |signal| signals.push((signal, Instant::now())),
         )
         .unwrap();
-        (outcome, signals)
+        ((outcome, signals), notes)
     }
 
     // #823 follow-up: a process that leaves state E is not stuck; one that stays is.
@@ -925,7 +1016,7 @@ PID PGID STAT COMMAND
             "while [ ! -e '{}' ]; do sleep 0.05; done; exit 0",
             file.display()
         );
-        let (outcome, signals) = noted_requested_stop(
+        let ((outcome, signals), _) = noted_requested_stop(
             &script,
             Duration::from_millis(150),
             Some((&file, Duration::from_secs(10))),
@@ -947,7 +1038,7 @@ PID PGID STAT COMMAND
         let _ = std::fs::remove_file(&file);
         let wait = Duration::from_millis(400);
         let started = Instant::now();
-        let (outcome, signals) = noted_requested_stop(
+        let ((outcome, signals), _) = noted_requested_stop(
             "exec sleep 30",
             Duration::from_millis(150),
             Some((&file, wait)),
@@ -963,6 +1054,128 @@ PID PGID STAT COMMAND
             first >= Duration::from_millis(150) + wait,
             "SIGTERM came {first:?} after the start"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A guest that waits for the stop file, reports a stall through the marker after
+    /// `report_after` seconds, then runs `then`.
+    fn stalling_guest(file: &Path, report_after: &str, then: &str) -> String {
+        format!(
+            "while [ ! -e '{stop}' ]; do sleep 0.05; done; sleep {report_after}; echo stalled > '{marker}'; {then}",
+            stop = file.display(),
+            marker = stall_marker(file).display(),
+        )
+    }
+
+    fn stop_dir(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bx-stop-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("stop");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(stall_marker(&file));
+        (dir, file)
+    }
+
+    #[test]
+    fn the_stall_marker_is_the_stop_file_with_stalled_appended() {
+        assert_eq!(
+            stall_marker(Path::new("/tmp/p/.bx-stop-request-42")),
+            Path::new("/tmp/p/.bx-stop-request-42.stalled")
+        );
+    }
+
+    // #823: a guest that reports a GPU stall and then ends itself (as a title's hang watchdog
+    // does) inside the stall grace gets no signal, though it outlives the stop-request wait.
+    #[test]
+    fn a_stalled_guest_that_ends_itself_inside_the_stall_grace_is_not_signalled() {
+        let (dir, file) = stop_dir("stall-ends");
+        let wait = Duration::from_millis(400);
+        let timeout = Duration::from_millis(150);
+        let started = Instant::now();
+        let ((outcome, signals), notes) = noted_stalled_stop(
+            &stalling_guest(&file, "0.1", "sleep 1.5; exit 5"),
+            timeout,
+            Some((&file, wait)),
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        );
+        let took = started.elapsed();
+        assert!(matches!(outcome, Outcome::Stopped(Stop::TimedOut)));
+        assert!(signals.is_empty(), "{signals:?}");
+        assert!(
+            took >= timeout + Duration::from_millis(1500),
+            "the guest outlived the stop-request wait: the run ended after {took:?}"
+        );
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("stop_guest_stalled: "), "{notes:?}");
+        assert!(notes[1].starts_with("stop_stall_ended: "), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #823: a stalled guest that never ends itself is signalled only after the stall grace, and
+    // SIGKILL comes only after SIGTERM's own grace.
+    #[test]
+    fn a_stalled_guest_gets_no_signal_before_the_stall_grace_ends() {
+        let (dir, file) = stop_dir("stall-stuck");
+        let wait = Duration::from_millis(300);
+        let timeout = Duration::from_millis(150);
+        let stall_grace = Duration::from_millis(1500);
+        let grace = Duration::from_millis(300);
+        let started = Instant::now();
+        let ((outcome, signals), notes) = noted_stalled_stop(
+            &stalling_guest(&file, "0.1", "trap '' TERM; sleep 30"),
+            timeout,
+            Some((&file, wait)),
+            stall_grace,
+            grace,
+        );
+        assert!(matches!(outcome, Outcome::Stopped(Stop::TimedOut)));
+        assert_eq!(signals.len(), 2, "{signals:?}");
+        assert_eq!(signals[0].0, libc::SIGTERM);
+        assert_eq!(signals[1].0, libc::SIGKILL);
+        // The marker cannot appear before the stop file, so the stall grace runs at least
+        // until timeout + stall_grace.
+        let first = signals[0].1.saturating_duration_since(started);
+        assert!(
+            first >= timeout + stall_grace,
+            "SIGTERM came {first:?} after the start, inside the stall grace"
+        );
+        let kill = signals[1].1.saturating_duration_since(signals[0].1);
+        assert!(kill >= grace, "SIGKILL followed SIGTERM after {kill:?}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].starts_with("stop_guest_stalled: "), "{notes:?}");
+        assert!(
+            notes[1].starts_with("stop_stall_grace_expired: "),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #823: a guest that reports no stall within the stop-request wait is signalled after that
+    // wait, not after the stall grace.
+    #[test]
+    fn a_guest_that_reports_no_stall_keeps_the_usual_wait() {
+        let (dir, file) = stop_dir("no-stall");
+        let wait = Duration::from_millis(400);
+        let timeout = Duration::from_millis(150);
+        let started = Instant::now();
+        let ((_, signals), notes) = noted_stalled_stop(
+            &stalling_guest(&file, "5", "sleep 30"),
+            timeout,
+            Some((&file, wait)),
+            Duration::from_secs(30),
+            Duration::from_millis(300),
+        );
+        assert!(
+            !signals.is_empty() && signals[0].0 == libc::SIGTERM,
+            "{signals:?}"
+        );
+        let first = signals[0].1.saturating_duration_since(started);
+        assert!(
+            first < Duration::from_secs(4),
+            "SIGTERM came {first:?} after the start"
+        );
+        assert!(notes.is_empty(), "{notes:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -60,7 +60,8 @@ struct SpaceInfo {
 };
 
 // custom: an AsyncOp from another translation unit (XGameSave), see runtime_internal.h.
-enum class Operation : uint32_t { add_user, game_license, custom };
+// provider: a title-implemented XAsyncProvider started with XAsyncBegin (#775).
+enum class Operation : uint32_t { add_user, game_license, custom, provider };
 
 struct AsyncState {
     const AsyncBlock* owner;
@@ -85,6 +86,10 @@ std::unordered_set<void*> users;
 std::unordered_set<void*> stores;
 // Finished custom operations awaiting their Result call, keyed by AsyncState::sequence.
 std::map<uint64_t, std::unique_ptr<AsyncOp>> finished_ops;
+struct ProviderCall;
+// XAsyncBegin calls from XAsyncBegin until their result is read (or the block is reused),
+// keyed by AsyncState::sequence.
+std::map<uint64_t, std::shared_ptr<ProviderCall>> provider_calls;
 
 HRESULT create_handle(std::unordered_set<void*>& handles, void** out) {
     auto handle = reinterpret_cast<void*>(next_handle);
@@ -259,7 +264,10 @@ HRESULT begin(AsyncBlock* block, Operation operation, void* store = nullptr, std
             return illegal_method_call;
         }
         // An unconsumed result of an earlier operation on this block is abandoned.
-        if (previous.owner == block) finished_ops.erase(previous.sequence);
+        if (previous.owner == block) {
+            finished_ops.erase(previous.sequence);
+            provider_calls.erase(previous.sequence);
+        }
         write_state(block, {block, next_operation++, E_PENDING, operation, runtime_generation,
                             false, block->callback != nullptr, false, false});
         work->queued = true;
@@ -283,6 +291,115 @@ bool callback_running(uint64_t sequence, DWORD caller) {
     }
     return false;
 }
+
+// --- XAsyncProvider (XAsyncBegin, XAsyncSchedule, XAsyncComplete, XAsyncGetResult; #775) ---
+// Contract: the public XAsyncProvider.h header and its reference pages. The provider is called
+// with Begin inside XAsyncBegin, with DoWork for every XAsyncSchedule, with Cancel for
+// XAsyncCancel, with GetResult from XAsyncGetResult, and with Cleanup once at the end: right
+// after completion when there is no payload (a failure or a zero size), otherwise after the
+// payload was read. A completed call queues the block's completion callback.
+
+// Public XAsyncProviderData and XAsyncOp.
+struct ProviderData {
+    AsyncBlock* async;
+    size_t bufferSize;
+    void* buffer;
+    void* context;
+};
+enum ProviderOp : uint32_t { kProviderBegin, kProviderDoWork, kProviderGetResult, kProviderCancel, kProviderCleanup };
+using ProviderFn = HRESULT (CALLBACK*)(uint32_t op, const ProviderData* data);
+
+// Public XAsync docs: XAsyncGetResult on a call with no payload.
+constexpr HRESULT kNotSupported = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+
+struct ProviderCall {
+    ProviderFn provider = nullptr;
+    ProviderData data{};
+    const void* identity = nullptr;
+    uint64_t sequence = 0;
+    QueueRef queue;
+    std::unique_ptr<CompletionTask> completion;
+    size_t required = 0;
+    bool completed = false;   // guarded by state_mutex
+    bool cleaned = false;     // guarded by state_mutex
+};
+
+// Caller holds state_mutex.
+size_t provider_required_size(const ProviderCall& call) {
+    return call.required;
+}
+
+// Caller holds state_mutex.
+std::shared_ptr<ProviderCall> find_provider_call(const AsyncBlock* block) {
+    const auto state = read_state(block);
+    if (state.owner != block || state.operation != Operation::provider) return nullptr;
+    const auto found = provider_calls.find(state.sequence);
+    return found == provider_calls.end() ? nullptr : found->second;
+}
+
+void complete_provider_call(const std::shared_ptr<ProviderCall>& call, HRESULT result, size_t required) {
+    // E_PENDING means the provider has more work and will schedule it.
+    if (result == E_PENDING) return;
+    std::unique_ptr<CompletionTask> completion;
+    bool cleanup_now = false;
+    QueueRef queue;
+    {
+        std::lock_guard lock(state_mutex);
+        if (call->completed) return;
+        call->completed = true;
+        call->required = SUCCEEDED(result) ? required : 0;
+        cleanup_now = FAILED(result) || call->required == 0;
+        call->cleaned = cleanup_now;
+        auto state = read_state(call->data.async);
+        if (state.owner == call->data.async && state.sequence == call->sequence) {
+            state.status = result;
+            completion = std::move(call->completion);
+            if (completion) completion->sequence = state.sequence;
+            write_state(call->data.async, state);
+        }
+        // Without a payload nothing is left to read: the block state alone answers
+        // XAsyncGetStatus and XAsyncGetResult, so the call is not kept (a title need not call
+        // XAsyncGetResult for such a call, and may free the block).
+        if (cleanup_now) provider_calls.erase(call->sequence);
+        // The queue is only needed to queue the completion; do not keep it alive past that.
+        queue = std::move(call->queue);
+    }
+    if (cleanup_now) call->provider(kProviderCleanup, &call->data);
+    if (completion) submit(queue, Port::completion, std::move(completion), true);
+}
+
+void cancel_provider_call(const std::shared_ptr<ProviderCall>& call) {
+    {
+        std::lock_guard lock(state_mutex);
+        if (call->completed) return;
+    }
+    call->provider(kProviderCancel, &call->data);
+}
+
+// One XAsyncSchedule: DoWork on the block's work port. A failure other than E_PENDING
+// completes the call with that failure.
+class ProviderWorkTask final : public Task {
+public:
+    explicit ProviderWorkTask(std::shared_ptr<ProviderCall> call) : call_(std::move(call)) {}
+
+    void run(const QueueRef&) override {
+        {
+            std::lock_guard lock(state_mutex);
+            if (call_->completed) return;
+        }
+        const HRESULT hr = call_->provider(kProviderDoWork, &call_->data);
+        if (FAILED(hr) && hr != E_PENDING) complete_provider_call(call_, hr, 0);
+    }
+
+    // The queue was closed or terminated before the work ran.
+    void cancel(const QueueRef&) override {
+        cancel_provider_call(call_);
+        complete_provider_call(call_, E_ABORT, 0);
+    }
+
+private:
+    std::shared_ptr<ProviderCall> call_;
+};
 
 HRESULT copy_text(const char* text, size_t size, char* out, size_t* used) {
     if (used) *used = 0;
@@ -345,6 +462,7 @@ bool release_runtime_ref() {
         users.clear();
         stores.clear();
         finished_ops.clear();
+        provider_calls.clear();
         bx::gdk::release_game_save_state();
         bx::gdk::release_package_state();
     }
@@ -612,6 +730,12 @@ HRESULT WINAPI XAsyncGetResultSize(AsyncBlock* block, size_t* size) {
                 *size = found->second->result_size();
                 break;
             }
+            case Operation::provider: {
+                // A call without payload is forgotten when it completes (size 0).
+                const auto found = provider_calls.find(state.sequence);
+                *size = found == provider_calls.end() ? 0 : provider_required_size(*found->second);
+                break;
+            }
         }
     }
     return state.status;
@@ -619,12 +743,150 @@ HRESULT WINAPI XAsyncGetResultSize(AsyncBlock* block, size_t* size) {
 
 void WINAPI XAsyncCancel(AsyncBlock* block) {
     if (!block) return;
-    std::lock_guard lock(state_mutex);
-    auto state = read_state(block);
-    if (state.owner == block && state.status == E_PENDING) {
-        state.cancel_requested = true;
-        write_state(block, state);
+    std::shared_ptr<ProviderCall> call;
+    {
+        std::lock_guard lock(state_mutex);
+        auto state = read_state(block);
+        if (state.owner == block && state.status == E_PENDING) {
+            state.cancel_requested = true;
+            write_state(block, state);
+            if (state.operation == Operation::provider) call = find_provider_call(block);
+        }
     }
+    // A provider cancels its own work and reports it with XAsyncComplete(E_ABORT).
+    if (call) cancel_provider_call(call);
+}
+
+// Not exported: XAsyncBegin, XAsyncSchedule, XAsyncComplete and XAsyncGetResult are reached
+// through IXGameRuntimeCore slots 7, 9, 10 and 11 (com_dispatch.cpp).
+HRESULT WINAPI XAsyncBegin(AsyncBlock* block, void* context, const void* identity, const char* /*name*/,
+                           ProviderFn provider) {
+    if (!block || !provider) return E_INVALIDARG;
+    const auto queue = acquire_queue(block->queue);
+    if (!queue) return block->queue ? E_HANDLE : E_OUTOFMEMORY;
+    std::shared_ptr<ProviderCall> call;
+    try {
+        call = std::make_shared<ProviderCall>();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    call->provider = provider;
+    call->data = {block, 0, nullptr, context};
+    call->identity = identity;
+    call->queue = queue;
+    if (block->callback) {
+        call->completion.reset(new (std::nothrow) CompletionTask(block));
+        if (!call->completion) return E_OUTOFMEMORY;
+    }
+    {
+        std::lock_guard lock(state_mutex);
+        if (!runtime_refs) return runtime_not_initialized;
+        const auto previous = read_state(block);
+        if (previous.owner == block &&
+            (previous.status == E_PENDING || previous.callback_pending ||
+             callback_running(previous.sequence, GetCurrentThreadId()))) {
+            return illegal_method_call;
+        }
+        if (previous.owner == block) {
+            finished_ops.erase(previous.sequence);
+            provider_calls.erase(previous.sequence);
+        }
+        call->sequence = next_operation++;
+        try {
+            provider_calls[call->sequence] = call;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        write_state(block, {block, call->sequence, E_PENDING, Operation::provider, runtime_generation, false,
+                            block->callback != nullptr, false, false});
+    }
+    const HRESULT hr = provider(kProviderBegin, &call->data);
+    if (FAILED(hr)) {
+        // The call did not start: the block reports the failure, no completion callback runs.
+        {
+            std::lock_guard lock(state_mutex);
+            auto state = read_state(block);
+            if (state.owner == block && state.sequence == call->sequence && !call->completed) {
+                call->completed = true;
+                call->cleaned = true;
+                state.status = hr;
+                state.callback_pending = false;
+                state.result_consumed = true;
+                write_state(block, state);
+            }
+            provider_calls.erase(call->sequence);
+        }
+        provider(kProviderCleanup, &call->data);
+        return hr;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI XAsyncSchedule(AsyncBlock* block, uint32_t delay_ms) {
+    if (!block) return E_INVALIDARG;
+    std::shared_ptr<ProviderCall> call;
+    QueueRef queue;
+    {
+        std::lock_guard lock(state_mutex);
+        call = find_provider_call(block);
+        if (!call) return E_INVALIDARG;
+        if (call->completed) return illegal_method_call;
+        queue = call->queue;
+    }
+    auto task = std::unique_ptr<Task>(new (std::nothrow) ProviderWorkTask(call));
+    if (!task) return E_OUTOFMEMORY;
+    task->due_ms = delay_ms == 0 ? 0 : GetTickCount64() + delay_ms;
+    return submit(queue, Port::work, std::move(task)) ? S_OK : E_ABORT;
+}
+
+void WINAPI XAsyncComplete(AsyncBlock* block, HRESULT result, size_t required) {
+    if (!block) return;
+    std::shared_ptr<ProviderCall> call;
+    {
+        std::lock_guard lock(state_mutex);
+        call = find_provider_call(block);
+    }
+    if (call) complete_provider_call(call, result, required);
+}
+
+HRESULT WINAPI XAsyncGetResult(AsyncBlock* block, const void* identity, size_t size, void* buffer, size_t* used) {
+    if (used) *used = 0;
+    if (!block) return E_INVALIDARG;
+    std::shared_ptr<ProviderCall> call;
+    size_t required = 0;
+    {
+        std::lock_guard lock(state_mutex);
+        auto state = read_state(block);
+        if (state.owner != block) return E_INVALIDARG;
+        if (state.status == E_PENDING) return E_PENDING;
+        if (state.operation != Operation::provider || state.result_consumed) return illegal_method_call;
+        const auto found = provider_calls.find(state.sequence);
+        if (found == provider_calls.end()) {
+            // Completed without payload, so the call was released at completion. (The identity
+            // check needs the call, so it applies only to calls with a payload.)
+            return FAILED(state.status) ? state.status : kNotSupported;
+        }
+        call = found->second;
+        // An identity given to XAsyncBegin must be given again here.
+        if (call->identity && call->identity != identity) return E_INVALIDARG;
+        if (FAILED(state.status)) return state.status;
+        if (call->required == 0) return kNotSupported;
+        if (!buffer) return E_INVALIDARG;
+        if (size < call->required) return insufficient_buffer;
+        required = call->required;
+        // Taken now, so a second XAsyncGetResult cannot read the payload again.
+        state.result_consumed = true;
+        write_state(block, state);
+        provider_calls.erase(found);
+    }
+    call->data.buffer = buffer;
+    call->data.bufferSize = size;
+    const HRESULT hr = call->provider(kProviderGetResult, &call->data);
+    call->data.buffer = nullptr;
+    call->data.bufferSize = 0;
+    call->provider(kProviderCleanup, &call->data);
+    if (SUCCEEDED(hr) && used) *used = required;
+    return hr;
 }
 
 HRESULT WINAPI XUserAddAsync(uint32_t options, AsyncBlock* block) {
@@ -663,6 +925,42 @@ bool WINAPI bx_xuser_is_handle(void* user) {
     return users.contains(user);
 }
 
+// The one offline user's ids: its Xbox user id (XUserGetId) and its local id (XUserGetLocalId).
+// Every handle to that user, duplicates included, reports the same two ids.
+constexpr uint64_t kOfflineUserId = 0x0009000000000001ULL;
+constexpr uint64_t kOfflineLocalId = 1;
+// XGameErr.h: E_GAMEUSER_USER_NOT_FOUND, "User matching the id was not found".
+constexpr HRESULT kUserNotFound = static_cast<HRESULT>(0x89245104L);
+
+// Not exported: reached through IXUser slot 9.
+HRESULT WINAPI bx_xuser_get_local_id(void* user, uint64_t* local_id) {
+    if (!local_id) return E_POINTER;
+    std::lock_guard lock(state_mutex);
+    if (!users.contains(user)) return runtime_invalid_handle;
+    *local_id = kOfflineLocalId;
+    return S_OK;
+}
+
+// Not exported: XUserFindUserByLocalId (IXUser slot 10) and XUserFindUserById (slot 12). A
+// user is found while the title holds a handle to it; the result is a new handle, which the
+// title closes on its own. The not-found codes are the documented ones: ERROR_NOT_FOUND for a
+// local id (XUserFindUserByLocalId page), E_GAMEUSER_USER_NOT_FOUND for an id.
+HRESULT WINAPI bx_xuser_find(bool by_local_id, uint64_t value, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    std::lock_guard lock(state_mutex);
+    if (!runtime_refs) return runtime_not_initialized;
+    const bool match = !users.empty() && value == (by_local_id ? kOfflineLocalId : kOfflineUserId);
+    if (!match) return by_local_id ? HRESULT_FROM_WIN32(ERROR_NOT_FOUND) : kUserNotFound;
+    return create_handle(users, out);
+}
+
+// Not exported: whether store is an open XStoreContextHandle.
+bool WINAPI bx_xstore_is_context(void* store) {
+    std::lock_guard lock(state_mutex);
+    return runtime_refs && stores.contains(store);
+}
+
 void WINAPI XUserCloseHandle(void* user) {
     std::lock_guard lock(state_mutex);
     users.erase(user);
@@ -672,7 +970,7 @@ HRESULT WINAPI XUserGetId(void* user, uint64_t* id) {
     if (!id) return E_POINTER;
     std::lock_guard lock(state_mutex);
     if (!users.contains(user)) return runtime_invalid_handle;
-    *id = 0x0009000000000001ULL;
+    *id = kOfflineUserId;
     return S_OK;
 }
 
@@ -799,18 +1097,7 @@ OFFLINE_STUB(XUserGetTokenAndSignatureResultSize, (AsyncBlock*, size_t*))
 OFFLINE_STUB(XUserGetTokenAndSignatureResult, (AsyncBlock*, size_t, void*, void**, size_t*))
 OFFLINE_STUB(XUserResolvePrivilegeWithUiAsync, (void*, uint32_t, uint32_t, AsyncBlock*))
 OFFLINE_STUB(XUserResolvePrivilegeWithUiResult, (AsyncBlock*))
-OFFLINE_STUB(XStoreAcquireLicenseForPackageAsync, (void*, const char*, AsyncBlock*))
-OFFLINE_STUB(XStoreAcquireLicenseForPackageResult, (AsyncBlock*, void**))
-OFFLINE_STUB(XStoreAcquireLicenseForDurablesAsync, (void*, const char*, AsyncBlock*))
-OFFLINE_STUB(XStoreAcquireLicenseForDurablesResult, (AsyncBlock*, void**))
-OFFLINE_STUB(XStoreQueryEntitledProductsAsync, (void*, uint32_t, uint32_t, AsyncBlock*))
-OFFLINE_STUB(XStoreQueryEntitledProductsResult, (AsyncBlock*, void**))
-OFFLINE_STUB(XStoreQueryAssociatedProductsAsync, (void*, uint32_t, uint32_t, AsyncBlock*))
-OFFLINE_STUB(XStoreQueryAssociatedProductsResult, (AsyncBlock*, void**))
-OFFLINE_STUB(XGameUiShowPlayerProfileCardAsync, (void*, uint64_t, AsyncBlock*))
-OFFLINE_STUB(XGameUiShowTextEntryAsync, (const char*, const char*, const char*, uint32_t, uint32_t, AsyncBlock*))
-OFFLINE_STUB(XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync, (AsyncBlock*))
-OFFLINE_STUB(XNetworkingQuerySecurityInformationForUrlAsync, (const char*, AsyncBlock*))
+// The XStore, XGameUi and XNetworking exports are in com_dispatch.cpp (#775).
 
 #undef OFFLINE_STUB
 

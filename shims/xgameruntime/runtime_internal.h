@@ -89,6 +89,11 @@ HRESULT WINAPI enumerate_container_info(void* self, void* provider, void* contex
                                         GameSaveContainerInfoCallback callback);
 HRESULT WINAPI enumerate_container_info_by_name(void* self, void* provider, const char* prefix, void* context,
                                                 GameSaveContainerInfoCallback callback);
+// The blob-info callback receives the public XGameSaveBlobInfo layout.
+using GameSaveBlobInfoCallback = bool(CALLBACK*)(const void* info, void* context);
+HRESULT WINAPI enumerate_blob_info(void* self, void* container, void* context, GameSaveBlobInfoCallback callback);
+HRESULT WINAPI enumerate_blob_info_by_name(void* self, void* container, const char* prefix, void* context,
+                                           GameSaveBlobInfoCallback callback);
 HRESULT WINAPI read_blob_data(void* self, void* container, const char** names, uint32_t* count, size_t size,
                               void* blobs);
 HRESULT WINAPI read_blob_data_async(void* self, void* container, const char** names, uint32_t count, void* async);
