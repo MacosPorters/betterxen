@@ -16,6 +16,7 @@
  * interface family; the fields after the base are ignored by the others. Command lists add a
  * put buffer and are not wrapped yet.
  */
+#include "console_formats.h"
 #include "proxy.h"
 
 #include <atomic>

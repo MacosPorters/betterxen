@@ -370,10 +370,10 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     }
     D3D12_RESOURCE_DESC host_desc = desc;
-    // Console tiling layouts and D3D12XBOX_RESOURCE_FLAG_* bits have no PC meaning.
-    constexpr UINT kPcResourceFlags = 0x1FF;
+    // Console tiling layouts and D3D12XBOX_RESOURCE_FLAG_* bits have no PC meaning; console 0x80 and
+    // 0x100 are not PC 0x80 and 0x100 (console_formats.h).
     host_desc.Layout = buffer ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(desc.Flags & kPcResourceFlags);
+    host_desc.Flags = bx_host_resource_flags(desc.Flags, method);
     // A buffer whose memory the host can wrap is that memory (unified_memory.h): no copy is made,
     // now or later. A refused one, and every buffer when that is off, gets a copy as before.
     if (buffer && allow_unified && bx_unified_enabled()) {

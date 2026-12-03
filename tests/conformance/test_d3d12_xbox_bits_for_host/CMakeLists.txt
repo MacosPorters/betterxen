@@ -1,0 +1,3 @@
+add_executable(test_d3d12_xbox_bits_for_host main.cpp)
+target_compile_definitions(test_d3d12_xbox_bits_for_host PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)
+target_link_libraries(test_d3d12_xbox_bits_for_host PRIVATE d3d12_xs xmem kernel32 uuid)
