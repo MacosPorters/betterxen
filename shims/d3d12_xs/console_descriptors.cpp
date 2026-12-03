@@ -339,7 +339,8 @@ void bx_console_mark_sampler(uint64_t title_handle, const D3D12_SAMPLER_DESC& ho
 
 void bx_console_mark_uav(uint64_t title_handle, ID3D12Resource* host, ID3D12Resource* counter,
                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc) {
-    if (!bx_console_shaders_enabled() || !title_handle || !host) return;
+    // No resource with a description is a null view (a depth-stencil texture's, console_formats.cpp).
+    if (!bx_console_shaders_enabled() || !title_handle || (!host && !host_desc)) return;
     View view;
     view.kind = ViewKind::Uav;
     view.resource = host;

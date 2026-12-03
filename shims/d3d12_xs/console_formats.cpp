@@ -70,7 +70,9 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
         BX_STUB_LOG("d3d12_xs.dll", "CreateUnorderedAccessView(depth-stencil resource)");
         // A null view needs a description; without one the descriptor is left as it was.
         if (desc) device->CreateUnorderedAccessView(nullptr, nullptr, desc, host_dest);
-        if (mark_handle) bx_console_mark_uav(mark_handle, host, counter, desc);
+        // The console marker is the same null view: resolving it at submission must not make the
+        // view the host cannot have (Metal ends the process on it).
+        if (mark_handle && desc) bx_console_mark_uav(mark_handle, nullptr, nullptr, desc);
         return;
     }
     device->CreateUnorderedAccessView(host, counter, desc, host_dest);
