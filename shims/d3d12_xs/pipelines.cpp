@@ -599,6 +599,51 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch_x(void* self, UINT x, UINT y, UINT 
     list->Dispatch(x, y, z);
 }
 
+/* DispatchMesh on an Xbox-layout list. A console mesh pipeline bound to the list is translated
+   and its host pipeline bound first, as for a draw (#814). */
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh(void* self, UINT x, UINT y, UINT z) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchMesh");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    if (list_skips(list, "DispatchMesh", true)) return;
+    bx_xbox_host<ID3D12GraphicsCommandList6>(self)->DispatchMesh(x, y, z);
+}
+
+/* DispatchMeshX (GDK d3d12_xs.h, Xbox command list slot 100): launches `groups_x` mesh shader
+   groups along x, the only group count the console form has (D3D12XBOX_DISPATCH_MESH_X_ARGUMENTS
+   holds one count; its other words are reserved or an amplification payload's address). Drawn as
+   DispatchMesh(groups_x, 1, 1) after binding the translated mesh pipeline (#814).
+   Not modelled, and logged instead of guessed:
+     - an indirect-arguments address: the group count is then in GPU memory; the call is skipped;
+     - more than 65535 groups, beyond D3D12's limit for one dimension; the call is skipped;
+     - a payload address (what an amplification shader hands its mesh groups) and `flags`, whose
+       values the header does not name: the groups run without them. */
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh_x(void* self, UINT groups_x, UINT64 flags, UINT64 indirect_args,
+                                                    UINT64 payload) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchMeshX");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    if (indirect_args) {
+        BX_STUB_LOG("d3d12_xs.dll", "DispatchMeshX(indirect arguments)");
+        return;
+    }
+    constexpr UINT kMaxGroups = 65535;   // D3D12: ThreadGroupCountX of DispatchMesh
+    if (groups_x > kMaxGroups) {
+        BX_STUB_LOG("d3d12_xs.dll", "DispatchMeshX(more than 65535 groups)");
+        return;
+    }
+    if (list_skips(list, "DispatchMeshX", true)) return;
+    if (flags || payload) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 4) {
+            char detail[160];
+            std::snprintf(detail, sizeof(detail),
+                          "DispatchMeshX flags 0x%llx, payload address %s: not applied; dispatched as DispatchMesh(%u, 1, 1)",
+                          static_cast<unsigned long long>(flags), payload ? "set" : "none", groups_x);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "dispatch_mesh_x", detail);
+        }
+    }
+    if (groups_x) bx_xbox_host<ID3D12GraphicsCommandList6>(self)->DispatchMesh(groups_x, 1, 1);
+}
+
 /* CopyResourceX (GDK d3d12_xs.h): CopyResource plus D3D12XBOX_COPY_FLAGS, which steer the console's
    compression metadata only, as for CopyTextureRegionX. */
 void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* dst, ID3D12Resource* src, UINT flags) {
