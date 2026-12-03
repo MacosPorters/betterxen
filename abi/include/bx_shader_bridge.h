@@ -249,9 +249,10 @@ void bx_shader_free_compute_translation(bx_shader_compute_translation_t* transla
  * the `USE` lines of bx_shader_translate_pair_rooted and bx_shader_translate_compute_rooted, and
  * no `FETCH` or `ATTR` lines (a mesh shader has no input layout). Unknown lines must be ignored.
  *
- * A pipeline with no pixel shader (a depth-only pass) passes `ps_bytes` NULL or `ps_len` 0: then
- * `ps_key` is 0, `ps_hlsl` is NULL with `ps_hlsl_len` 0, and the host pipeline is made with the mesh
- * shader alone. Older bridges return BX_SHADER_ERR_INVALID_BLOB for it.
+ * A pipeline with no pixel shader (a depth-only pass) passes `ps_bytes` NULL or `ps_len` 0, an
+ * exception to the rule that a NULL or empty input is BX_SHADER_ERR_INVALID_BLOB: then `ps_key` is
+ * 0 and `ps_hlsl` is NULL with `ps_hlsl_len` 0 (the caller makes its pipeline with the mesh shader
+ * alone). Older bridges return BX_SHADER_ERR_INVALID_BLOB for it.
  *
  * Statuses, ownership and thread safety are those of bx_shader_translate_pair_rooted, and the
  * result is freed with bx_shader_free_pair_translation. A mesh shader container without the
