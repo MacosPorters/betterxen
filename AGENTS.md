@@ -212,8 +212,8 @@ cargo build --locked -p bx-cli && lipo -archs target/debug/bx-cli   # must print
 scripts/build-shims.sh
 
 # 3. Live synthetic PE32+ conformance tests inside CrossOver 26.3 + Rosetta 2
-target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_veh_clwb.exe
-target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_shim_exports.exe
+scripts/gpu-lock.sh target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_veh_clwb.exe
+scripts/gpu-lock.sh target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_shim_exports.exe
 target/debug/bx-cli trace /tmp/bx-test.jsonl
 
 # 4. Repository Markdown link & hygiene check
@@ -236,3 +236,65 @@ These rules apply to every coding agent, whatever its model, vendor or plan. Sav
 - **Blocked work:** Do not re-review an unchanged PR that is waiting on an unresolved external blocker.
 - **Finish authorized work:** Carry an authorized task through to completion, including a merge that is authorized and eligible (Section 7), instead of stopping at intermediate reports. This grants no permission beyond Section 7.
 - **Escalate real uncertainty:** Raise genuine doubt about ABI compatibility, memory safety, concurrency, security, GPU synchronization, licensing or architecture with a maintainer rather than guessing.
+
+---
+
+## 10. Runs, Review and Parallel Work
+
+Learned from the December 2026 sessions, where game runs were wasted, crashes stayed unexplained for several runs, and many changes merged without independent review. Where this section and Sections 0–9 differ, the stricter rule applies.
+
+### Game runs are scarce experiments
+
+- **One question per run.** Before starting a run of the target build, write down what it must answer. If its outcome cannot answer it, add instrumentation first.
+- **Full diagnostics on every run:**
+  - exit and exception logging (`runtime_veh`: `process_exit`, `fatal_exception`; on by default);
+  - `MULLION_D3D12_GPU_ERRORS=1`, so a failed command buffer names its passes, and `MULLION_LOG_PATH`;
+  - frame dumps that start early: `BX_PRESENT_DUMP_FROM` at about 1000, with `BX_PRESENT_DUMP_EVERY` set so the 32 files span the whole expected run;
+  - a stack sample of every thread (macOS `sample`) whenever the run's log stays silent for 10 s.
+  
+  See [the run protocol](docs/process/working-method.md#run-protocol).
+- **Decode the outcome before anything else** (`bx-cli report` does it).
+  - **Exception-ended process:** the launcher's status is the low byte of the Windows exit code:
+    - 148 = `0xC0000094`, an integer division by zero;
+    - 3 = `0x80000003`, a breakpoint (usually the title's crash handler);
+    - 5 = `0xC0000005`, an access violation; after 30 s without frames it is the title's hang watchdog (`title_null_access`).
+  - **Signal:** 128 + the signal number: 137 = SIGKILL, 143 = SIGTERM, which a drained stop request (#835) also exits with.
+  - **Timeout:** 124 is `bx-cli run`'s own `--timeout`.
+  - **Collisions:** a low byte can collide with a guest's own exit code. An msvcrt `abort()` also exits 3. Confirm against `fatal_exception` and `process_exit`.
+  
+  Then read Mullion's flight record (`~/Library/Logs/Mullion/<exe>.flight`) and the `Device error` lines of the run output.
+- **An unexplained outcome calls for instrumentation, never for a series of runs.** Do not bisect by changing one thing per run. Add the logging that would have explained the outcome, and look the address up in the Ghidra results.
+- **Reproduce offline before the next run.** Turn a crash or stall seen in the title into a small synthetic program or a sweep on the host (formats, sizes, kinds), with each case in its own process and a time limit. An address in macOS code is symbolicated in a live process that loads the same libraries; within one boot the shared cache is at the same address in every process.
+- **One change under test per run.** A run tests `main` or `main` plus one branch. If changes must be stacked, each carries an environment switch that turns it off (as `BX_ALIAS_BARRIERS`, `BX_LAZY_TEXTURES` do), so the run report can attribute what happened.
+- **Never kill a process that may have GPU work in flight.** Use the cooperative stop (`BX_STOP_FILE`, #835). A test that can launch unbounded GPU work (for example indirect arguments read from memory under test) must bound every value it could read.
+
+### Review before merge, also for admin merges
+
+- When a person authorizes merging without the ruleset's approval, the change still gets an **independent review** first. A reviewer that did not write the change (another person, or a separate review agent given only the pull request) reads the diff against its tests and its contract. The review is posted on the pull request, and the merge waits for it.
+- No agent approves, or reviews as independent, work it or its own subagents wrote. A review agent the author's session starts counts as independent only if:
+  - it is given just the pull request and this file, not the author's conclusions (Section 5);
+  - it reports its findings to the pull request.
+  
+  It is still the author person's agent, so the merge stays a decision of that person (Section 7).
+- **Merge one pull request at a time.** After each merge, rebuild `main` and run the merged pull request's new test and Section 8 step 3 on the result before the next merge.
+
+### Parallel agents share one GPU
+
+- **Every GPU or Wine workload runs under `scripts/gpu-lock.sh`.** That covers title runs, conformance tests (Section 8 step 3 included), Mullion tests and suites (`tools/probes/unified-memory/suite.sh` takes it itself).
+  - The lock is machine-wide and waits; never bypass it.
+  - Stop a locked command with TERM, which the lock passes on. Never SIGKILL the wrapper.
+- A subagent is told:
+  - its own worktree;
+  - the files other agents are changing;
+  - the GPU lock;
+  - that it may not run the title.
+- **Keep a graphics track going in parallel with stability work.** A black frame never stops a run, so "fix what the run stops on" alone never reaches rendering.
+  - A person who runs several agents keeps one of them on rendering: translator coverage, descriptors and pipelines, measured on the shader corpus.
+  - Section 0's "pick exactly one thing" still holds for each agent.
+  - Each round reports translator coverage per stage, and whether dumped gameplay frames are non-black.
+
+### Reporting to the person
+
+- **A status is a few lines:** what changed, what runs now (with an estimate), and what is needed from the person.
+- During long waits, say what is being waited for and when it should end, instead of going silent.
+- State mistakes plainly when they are found, with what they cost.
