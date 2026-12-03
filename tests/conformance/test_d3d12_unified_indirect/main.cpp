@@ -340,18 +340,25 @@ int main() {
     }
 
     // Title memory as a title makes it, and an argument buffer placed in it at a page offset.
-    ULONG_PTR count = 1;
-    ULONG_PTR page = 0;
-    const bool allocated = XMemAllocatePhysicalPages(0, &count, &page) && count == 1;
-    auto* base = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, kPage, MEM_RESERVE | kMem64KPages, kXMemMappable | kXMemCpu, PAGE_READWRITE));
-    const bool mapped = allocated && base && XMemMapPhysicalPages(base, 1, &page) == base;
-    CHECK(mapped, "a physical page mapped into a reservation");
+    // BX_TEST_LARGE=1: a 32 MiB argument buffer with the arguments 20 MiB in, as the target build's.
+    char large_v[4] = {};
+    const bool large = GetEnvironmentVariableA("BX_TEST_LARGE", large_v, sizeof(large_v)) == 1 && large_v[0] == '1';
+    const ULONG_PTR pages_wanted = large ? 512 : 1;
+    const UINT64 region = large ? (20ull << 20) : 0;   // where in the buffer the arguments lie
+    ULONG_PTR count = pages_wanted;
+    static ULONG_PTR page_list[512] = {};
+    const bool allocated = XMemAllocatePhysicalPages(0, &count, page_list) && count == pages_wanted;
+    auto* base = static_cast<uint8_t*>(XMemVirtualAlloc(nullptr, pages_wanted * kPage, MEM_RESERVE | kMem64KPages,
+                                                         kXMemMappable | kXMemCpu, PAGE_READWRITE));
+    const bool mapped = allocated && base && XMemMapPhysicalPages(base, pages_wanted, page_list) == base;
+    CHECK(mapped, "%lu physical page(s) mapped into a reservation", static_cast<unsigned long>(pages_wanted));
     if (!mapped) return 1;
-    std::memset(base, 0, kPage);
-    uint8_t* args_at = base + 0x340;
+    std::memset(base, 0, pages_wanted * kPage);
+    uint8_t* const buffer_at = base + 0x340;
+    uint8_t* args_at = buffer_at + region;
     void* args = nullptr;
-    const D3D12_RESOURCE_DESC args_desc = buffer_desc(256);
-    hr = slot<CreatePlacedXFn>(g.dev, kDevCreatePlacedResourceX)(g.dev, reinterpret_cast<uintptr_t>(args_at), &args_desc,
+    const D3D12_RESOURCE_DESC args_desc = buffer_desc(large ? pages_wanted * kPage - 0x340 : 256);
+    hr = slot<CreatePlacedXFn>(g.dev, kDevCreatePlacedResourceX)(g.dev, reinterpret_cast<uintptr_t>(buffer_at), &args_desc,
                                                                  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, nullptr, __uuidof(ID3D12Resource),
                                                                  &args);
     CHECK(hr == S_OK && args, "CreatePlacedResourceX of the argument buffer hr=0x%08lx", static_cast<unsigned long>(hr));
@@ -370,7 +377,7 @@ int main() {
     std::memcpy(args_at + 12, cpu_args, sizeof(cpu_args));
     slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, out1, 0, upload, 0, kWords * 4);
     g.barrier(out1, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    dispatch(out1, 12);
+    dispatch(out1, region + 12);
     g.barrier(out1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     const bool ran1 = g.run();
     CHECK(ran1, "the indirect dispatch with CPU-written arguments in title memory completed within 10 s");
@@ -385,10 +392,10 @@ int main() {
     std::memcpy(args_at + 64, cpu_args, sizeof(cpu_args));   // what the CPU last wrote there: 3 groups
     slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, out2, 0, upload, 0, kWords * 4);
     g.barrier(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
-    slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, args, 64, upload, kWords * 4, 12);
+    slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, args, region + 64, upload, kWords * 4, 12);
     g.barrier(args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     g.barrier(out2, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    dispatch(out2, 64);
+    dispatch(out2, region + 64);
     g.barrier(out2, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     CHECK(g.run(), "the indirect dispatch with GPU-written arguments completed within 10 s");
     CHECK(read_words(g, out2, readback, words) && mismatches(words, 128) == 0,
