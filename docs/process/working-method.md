@@ -10,7 +10,7 @@ The short answer: run the build, fix the first thing it stops on, and open a pul
 
 No agent works without all of these. `bx-cli preflight` checks them and fails if one is missing:
 
-- an Apple Silicon Mac with CrossOver, D3DMetal and `mingw-w64`;
+- an Apple Silicon Mac with CrossOver, a bottle with Mullion installed, and `mingw-w64`;
 - **the project-authorized target build**;
 - **the GDK**, headers and compilers, under the project's authorization;
 - **the Ghidra results of the target build**: the static-analysis run (`RUN_REPORT.md`, `exports/`, `decompiled/`) covering its executable;
@@ -214,4 +214,4 @@ Everything else is the queue.
 
 ## The first handoffs
 
-When this method started, the first target-build runs had already found more than could be fixed at once. Those were filed as issues #664–#680. The ones that were only "a blocker with a fix on the way" close as their pull requests merge; the ones that remain open as handoffs are the larger pieces: the run tooling, the D3DMetal capability checks, the translator, the reference images and the record-and-replay tools.
+When this method started, the first target-build runs had already found more than could be fixed at once. Those were filed as issues #664–#680. The ones that were only "a blocker with a fix on the way" close as their pull requests merge; the ones that remain open as handoffs are the larger pieces: the run tooling, the host-layer capability checks, the translator, the reference images and the record-and-replay tools.

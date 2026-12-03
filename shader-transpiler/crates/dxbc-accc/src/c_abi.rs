@@ -355,7 +355,7 @@ pub unsafe extern "C" fn bx_shader_inspect(
 }
 
 /// Copy a DXIL container, or report that an ACCC-only container cannot be
-/// prepared for D3DMetal.
+/// prepared for the host.
 ///
 /// On [`BX_SHADER_OK`], `*out_bytes` is a copy of the first `container_size`
 /// bytes and `*out_len` is that size. Bytes past `container_size` are not

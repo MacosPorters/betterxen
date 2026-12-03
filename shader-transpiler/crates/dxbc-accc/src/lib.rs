@@ -1,7 +1,7 @@
 //! Track D (M1-D1): Clean-room DXBC / DXIL / ACCC (`FSPX`) shader container classifier.
 //!
 //! Parses standard DirectX `DXBC` containers to classify whether an incoming shader
-//! blob contains standard `DXIL` (fast path to D3DMetal 3.0), legacy `SHDR`/`SHEX`,
+//! blob contains standard `DXIL` (fast path to the host layer), legacy `SHDR`/`SHEX`,
 //! or console-compiled `ACCC` (`FSPX`) AMD RDNA 2 machine code.
 //!
 //! # Synthetic FSPX section table

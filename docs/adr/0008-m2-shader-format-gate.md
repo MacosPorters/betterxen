@@ -2,6 +2,8 @@
 
 Status: **Proposed** (2026-11-26, issue #466). The choice for M3 is the maintainers' to accept. The evidence below is from local Apple Silicon runs by the implementer and has not been independently reproduced.
 
+> **Superseded in part by [ADR 0012](0012-mullion-replaces-d3dmetal.md) (2026-12-03):** D3DMetal is no longer supported; Mullion is the graphics layer. The text below is kept as the record of the decision at the time.
+
 ## Context
 
 The roadmap's M2 gate asks which shader path M3 builds:
@@ -31,10 +33,10 @@ The gate needs a classifier that guest pipeline creation actually reaches, plus 
 | Observation | Source | Host and class |
 | --- | --- | --- |
 | A real DXC 1.9.2609 SM 6.6 compute shader (`fill_cs66`) creates a PSO through `d3d12_xs`, runs, and all 256 output words match the CPU reference. | `test_shader_gate` | Apple M5 Pro, macOS 27.2.1, CrossOver 26.3 (`26.3.0.39832`) bottle with `CX_GRAPHICS_BACKEND=d3dmetal`; class A, this host only |
-| The same shader, run outside Wine through `d3dmetal-native` against CrossOver's D3DMetal 3.0, matches 256/256. | [d3dmetal-harness](../../shader-transpiler/crates/d3dmetal-harness/README.md) (#417) | Same host; class A |
+| The same shader, run outside Wine through `d3dmetal-native` against CrossOver's D3DMetal 3.0, matches 256/256. | d3dmetal-harness (removed by ADR 0012) (#417) | Same host; class A |
 | An ACCC-only container is refused with `E_NOTIMPL` for compute and graphics, no host object is created, and the device stays usable. | `test_shader_gate` | Same bottle; class A |
 | In a bare CrossOver 26.3 prefix (vkd3d), SM 6.6 DXIL PSOs fail with `E_FAIL`. vkd3d reports `Cannot load DXIL conversion library`. | `test_shader_gate`, same host | Class A; DXIL needs the D3DMetal backend under CrossOver |
-| `[WaveSize(64)]` kernels and kernels with SM 6.6 64-bit atomics are created but never run on D3DMetal. | [D3DMetal GPU limits](../research/d3dmetal-gpu-limits.md#measured-constraints) (#453) | Apple M3 Pro, Wine 11.0 source build, D3DMetal 4.0b3; class A for that host |
+| `[WaveSize(64)]` kernels and kernels with SM 6.6 64-bit atomics are created but never run on D3DMetal. | D3DMetal GPU limits (a research note removed by ADR 0012; in the repository history) (#453) | Apple M3 Pro, Wine 11.0 source build, D3DMetal 4.0b3; class A for that host |
 | DXC records `[WaveSize(64)]` as `PSV0` lanes 64/64, and 64-bit atomics on typed resources as `SFI0` `0x400000`. 64-bit atomics on raw buffers set only `INT64_OPS` (`0x8000`), the same as other 64-bit integer use. | The #453 blobs, read by the gate and by a script | Class A |
 | Public sources do not establish a console-native shader container layout. BetterXen's `FSPX` is a clean-room synthetic layout, not a description of a console compiler's format. | `CLAIM-XBOX-ISA-ABI` (class U) in [claims.toml](../claims.toml); `shader-transpiler/crates/dxbc-accc/src/fspx.rs` | Source review |
 | A serialized console pipeline path exists for Series X\|S, with no public version-independent format. | `CLAIM-XBOX-ACO-SAMPLE` (class D) | Source review |
@@ -47,7 +49,7 @@ Runtime gate telemetry still covers only synthetic programs; no target-workload 
 Branch **D1** is proposed for M3:
 
 1. **Pass DXIL through the gate to D3DMetal.** This is the only path with measured, end-to-end execution evidence.
-2. **Spend M3 shader work on the two measured gaps,** within the [D3DMetal GPU limits](../research/d3dmetal-gpu-limits.md#measured-constraints):
+2. **Spend M3 shader work on the two measured gaps,** within the D3DMetal GPU limits (a research note removed by ADR 0012; in the repository history):
    - lower `WaveSize(64)` programs to 32-lane code;
    - lower SM 6.6 64-bit atomics to 32-bit operations or bounded lock emulation.
 

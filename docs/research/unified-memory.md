@@ -1,5 +1,7 @@
 # Unified memory: what d3d12_xs copies today, and a copy-free path
 
+> **Note (2026-12-03):** D3DMetal is no longer supported ([ADR 0012](../adr/0012-mullion-replaces-d3dmetal.md)). Its measurements are kept here as the comparison that decision rests on.
+
 Apple Silicon, like the console, gives the CPU and GPU one pool of memory. A title therefore
 expects the GPU to read the memory it writes, at the address it wrote it, with no copy. Under
 D3DMetal this note covers four things:

@@ -1,4 +1,4 @@
-// Probe P7 (Milestone 0): can GPU-written textures be reserved resources on D3DMetal, cost nothing
+// Probe P7 (Milestone 0): can GPU-written textures be reserved resources on the host layer, cost nothing
 // while unmapped, and work once tiles are mapped? One case per process: argv[1] = 0 render target,
 // 1 depth, 2 unordered access. Standalone and synthetic.
 #include <windows.h>

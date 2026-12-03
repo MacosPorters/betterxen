@@ -11,7 +11,7 @@ For each kernel in [`hlsl/`](hlsl), three compilers produce:
   payload is an `FSPX` package holding the RDNA 2 code;
 - **the console compiler's listing** of the RDNA 2 code for the same source, with encodings (compiler output, not
   Microsoft documentation);
-- **PC DXIL** from the public DXC, which runs on D3DMetal today and gives the reference result.
+- **PC DXIL** from the public DXC, which runs on the host layer (Mullion) and gives the reference result.
 
 ## What is committed and what is not
 
@@ -101,7 +101,7 @@ LLVM's public `gfx1030` disassembler (2026-11-28, Apple Silicon, CrossOver 26.3)
 
 ## Next steps
 
-1. A reference runner: dispatch each kernel's PC DXIL on D3DMetal with fixed inputs and record
+1. A reference runner: dispatch each kernel's PC DXIL on the host layer with fixed inputs and record
    the output buffers as expected results, plus CPU-computed expectations where the result is a
    pure function of the inputs.
 2. The decoder (Phase 1), checked instruction by instruction against LLVM's disassembly and the

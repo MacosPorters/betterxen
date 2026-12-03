@@ -126,7 +126,7 @@ The hybrid direction relies on an externally installed CrossOver. Nothing below 
 | DXVK | zlib | External | Retain the notice if ever distributed |
 | VKD3D-Proton | LGPL-2.1-or-later | External | Source headers carry the `or later` grant |
 | MoltenVK | Apache-2.0 | External | Compatible with GPL-3.0, not GPL-2.0; no `NOTICE` file at the pinned revision |
-| D3DMetal | Unverified: a third-party copy of the 4.0 `License.pdf` was reported; Apple's own copy was not read | User-supplied only; never bundled | The reported terms are non-commercial and no reverse engineering; the Apache-2.0 Game Porting Toolkit repository is not the D3DMetal license |
+| Mullion | LGPL-2.1-or-later per source file headers (`src/d3d12/*.cpp`, `src/mullion/*.cpp` read); the release ships `LICENSE`, `LICENSE-LLVM.txt` and DXMT's licences | User-installed into a CrossOver bottle; never bundled, linked or modified | ADR 0012; registry entry in research/upstream-registry.md |
 | Rosetta 2 | Unknown; Apple's license text was not read | External OS component | Never redistributed |
 
 Details, exact sources and the missing documents are in [research/crossover-licensing.md](research/crossover-licensing.md).

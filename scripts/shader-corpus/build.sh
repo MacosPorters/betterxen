@@ -4,7 +4,7 @@
 # Build the shader corpus (#649) locally. For every kernel in shader-transpiler/corpus/hlsl:
 #   <name>.xs.cso / .xs.lst   console container (DXIL + ACCC/FSPX) and listing, from xdxc
 #   <name>.pix.lst            console ISA listing with encodings, from the PIX compiler
-#   <name>.pc.cso             DXIL from the public PC DXC, for a D3DMetal reference run
+#   <name>.pc.cso             DXIL from the public PC DXC, for a reference run on the host layer
 #   <name>.code.bin / .aco.s  console machine code extracted from the ACCC chunk, and its
 #                             llvm-mc gfx1030 disassembly
 # Outputs go to $OUT (default target/shader-corpus, which git ignores) and must not be

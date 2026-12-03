@@ -1,4 +1,4 @@
-// Probe P6 (Milestone 0): what GPU-written textures cost on D3DMetal while they are never used.
+// Probe P6 (Milestone 0): what GPU-written textures cost on the host layer while they are never used.
 // Standalone and synthetic. Footprint is the process's phys_footprint, read through bx_host.
 #include <windows.h>
 #include <d3d12.h>
@@ -117,7 +117,7 @@ int main(int argc, char** argv) {
     g_a = small_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     g_b = small_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     submit_something();
-    // One case per process (argv[1]): D3DMetal keeps and reuses its pools, so cases run in one
+    // One case per process (argv[1]): a host may keep and reuse its pools, so cases run in one
     // process hide each other's cost.
     struct Case {
         const char* name;

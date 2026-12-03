@@ -1,4 +1,4 @@
-// Probe P5 (Milestone 0): what many small textures cost on D3DMetal, committed versus reserved.
+// Probe P5 (Milestone 0): what many small textures cost on the host layer, committed versus reserved.
 // Standalone and synthetic. Footprint is the process's phys_footprint, read through bx_host.
 #include <windows.h>
 #include <d3d12.h>

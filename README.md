@@ -2,12 +2,12 @@
 
 # BetterXen
 
-**An Xbox Series (`Scarlett`) compatibility layer for Apple Silicon Macs, built on CrossOver, Rosetta 2 and D3DMetal 3.0.**
+**An Xbox Series (`Scarlett`) compatibility layer for Apple Silicon Macs, built on CrossOver, Rosetta 2 and Mullion.**
 
 [![Hybrid build and shim checks](https://github.com/MacosPorters/betterxen/actions/workflows/hybrid-ci.yml/badge.svg?branch=main)](https://github.com/MacosPorters/betterxen/actions/workflows/hybrid-ci.yml)
 [![Repository hygiene](https://github.com/MacosPorters/betterxen/actions/workflows/hygiene.yml/badge.svg?branch=main)](https://github.com/MacosPorters/betterxen/actions/workflows/hygiene.yml)
 ![Platform: Apple Silicon](https://img.shields.io/badge/platform-Apple%20Silicon%20(ARM64)-1f6feb?logo=apple&logoColor=white)
-![Graphics: D3DMetal 3.0](https://img.shields.io/badge/graphics-D3DMetal%203.0%20%2F%20Metal-8957e5)
+![Graphics: Mullion](https://img.shields.io/badge/graphics-Mullion%20%2F%20Metal-8957e5)
 ![Stack: Rust + C++20 PE32+](https://img.shields.io/badge/stack-Rust%20%2B%20C%2B%2B20%20PE32%2B-dea584)
 ![Stage: Picture](https://img.shields.io/badge/stage-Picture-0969da)
 ![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2ea043)
@@ -15,7 +15,7 @@
 </div>
 
 > [!IMPORTANT]
-> **Experimental.** The goal is one project-authorized target build, fully playable on Apple Silicon Macs with 16 GB of memory. Today that build boots, reaches its frame loop and its first menus, and translates its own shaders at run time, but it shows almost no picture yet. CrossOver, Rosetta 2 and D3DMetal are installed separately and are never bundled or redistributed.
+> **Experimental.** The goal is one project-authorized target build, fully playable on Apple Silicon Macs with 16 GB of memory. Today that build boots, reaches its frame loop and its first menus, and translates its own shaders at run time, but it shows almost no picture yet. CrossOver, Rosetta 2 and Mullion are installed separately and are never bundled or redistributed.
 
 ## Where it stands
 
@@ -71,7 +71,7 @@ flowchart LR
 
 ## How it works
 
-Rosetta 2 executes the build's x86-64 code. CrossOver/Wine provides Win32. D3DMetal 3.0 translates Direct3D 12 to Metal. BetterXen supplies what is missing between an Xbox title and that stack:
+Rosetta 2 executes the build's x86-64 code. CrossOver/Wine provides Win32. Mullion, installed into a CrossOver bottle, translates Direct3D 12 to Metal, and lets a buffer be the title's own memory (ADR 0011, ADR 0012). BetterXen supplies what is missing between an Xbox title and that stack:
 
 - **Xbox Game OS shims** (`shims/`): x86-64 Windows DLLs, cross-compiled on macOS, that implement the Xbox runtime the title imports: memory, DirectStorage, the Xbox flavour of Direct3D 12, the GDK runtime, input and audio.
 - **A shader translator** (`shader-transpiler/`): console shaders are AMD RDNA 2 machine code. The translator turns them into HLSL, one rule per instruction, and the Direct3D shim compiles and caches the result.
@@ -98,7 +98,7 @@ flowchart TD
     subgraph External["External foundation (installed by the user)"]
         Wine["CrossOver 26.3+ / Wine"]
         Rosetta["Rosetta 2"]
-        D3DM["D3DMetal 3.0"]
+        D3DM["Mullion (Direct3D 12 on Metal)"]
     end
 
     CLI["bx-cli (native ARM64)\nsetup, preflight, run, report"]
@@ -132,7 +132,7 @@ Work is split into tracks with their own directories, around one frozen `abi/` c
 | `shims/runtime_veh/`, `shims/win32_bridge/` | A | C++20 (x86-64 PE) | `bx_runtime_veh.dll` (traps for instructions Rosetta 2 lacks, structured logging, fault diagnostics) and API-set forwarders ([ADR 0007](docs/adr/0007-api-set-shims-under-crossover.md)) |
 | `shims/xmem/`, `shims/xcrdapi/` | B | C++20 (x86-64 PE) | `xmem.dll` (Xbox memory APIs, physical page mapping) and `XCRDAPI.dll` (DirectStorage) |
 | `shims/d3d12_xs/`, `shims/xg_xs/`, `shims/ffx_bvh_hooks/` | C | C++20 (x86-64 PE) | The Xbox-layout Direct3D 12 layer, `PresentX`, console pipelines translated at first draw, title-memory resources, and the texture-layout shim |
-| `shader-transpiler/` | D | Rust | `gfx10-translate` (RDNA 2 decoder and translator to HLSL), `dxbc-accc` (container classifier; built for Windows as `bx_shader_bridge.dll`), `d3dmetal-harness` |
+| `shader-transpiler/` | D | Rust | `gfx10-translate` (RDNA 2 decoder and translator to HLSL), `dxbc-accc` (container classifier; built for Windows as `bx_shader_bridge.dll`) |
 | `shims/xgameruntime/`, `shims/gameinput/`, `shims/audio/` | E | C++20 (x86-64 PE) | Offline GDK runtime, `GameInput.dll`, and `AcpHal.dll` / `xapu.dll` / `chad.dll` |
 | [`tests/conformance/`](tests/conformance/README.md), `docs/` | F | C++20 (x86-64 PE), Markdown | 54 synthetic test programs, auto-discovered from `test_*/CMakeLists.txt`, and the documentation |
 
@@ -158,7 +158,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo build --locked -p bx-cli
 
-# 2. Host readiness: Apple Silicon, Rosetta 2, CrossOver, D3DMetal, mingw-w64
+# 2. Host readiness: Apple Silicon, Rosetta 2, CrossOver, a Mullion bottle, mingw-w64
 target/debug/bx-cli doctor
 
 # 3. Cross-compile the 16 C++ shim DLLs, build the Rust bx_shader_bridge.dll and the
@@ -174,7 +174,7 @@ target/debug/bx-cli trace /tmp/bx-test.jsonl
 python3 scripts/audit/docs_hygiene.py
 ```
 
-The graphics tests need a CrossOver bottle with D3DMetal (`--bottle <name> --backend d3dmetal`); in a plain prefix they skip.
+The graphics tests need a CrossOver bottle Mullion is installed into (`--bottle <name> --backend dxmt`); in a plain prefix they skip.
 
 ### Working on the project
 
@@ -191,7 +191,7 @@ Then point a coding agent at the repository and say **"work"**, or follow the sa
 
 | Command | Purpose |
 | --- | --- |
-| `bx-cli doctor` | Inspects the host: chip, memory, Rosetta 2, CrossOver, D3DMetal, `mingw-w64` |
+| `bx-cli doctor` | Inspects the host: chip, memory, Rosetta 2, CrossOver, Mullion bottles, `mingw-w64` |
 | `bx-cli setup [--find]` | Remembers where the target build, the GDK and the Ghidra results are on this machine, outside the repository |
 | `bx-cli preflight` | Checks everything work needs; fails if anything is missing |
 | `bx-cli run --exe <path> ...` | Runs a program under CrossOver with a cleared environment, the shim overrides and a JSONL log. For the target build it stages the GDK's libraries beside the shims |

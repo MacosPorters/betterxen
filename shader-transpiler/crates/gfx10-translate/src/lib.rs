@@ -1,6 +1,6 @@
 //! Track D: BetterXen's own GFX10.3 (RDNA 2) shader translator (roadmap, Picture stage).
 //!
-//! Console vertex and pixel shaders carry RDNA 2 machine code; D3DMetal needs DXIL. This crate
+//! Console vertex and pixel shaders carry RDNA 2 machine code; the host layer needs DXIL. This crate
 //! translates mechanically, one rule per instruction, with registers as variables:
 //!
 //! 1. [`container`]: the stage code inside a console container.

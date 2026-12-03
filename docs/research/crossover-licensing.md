@@ -9,7 +9,7 @@ Apple license text and no proprietary component was downloaded for this note.
 
 ## Distribution model
 
-BetterXen does not bundle, redistribute or modify CrossOver, D3DMetal, Rosetta 2
+BetterXen does not bundle, redistribute or modify CrossOver, Mullion, Rosetta 2
 or any of the open-source components listed below. The intended model is an
 externally installed CrossOver that BetterXen invokes as a separate program, with
 all third-party components supplied by their own distributors. This note records
@@ -27,8 +27,6 @@ starting point; it does not approve one.
 | DXVK | `57b2a7c1e87b`, master on 2026-11-25 | zlib | [`LICENSE`](https://raw.githubusercontent.com/doitsujin/dxvk/57b2a7c1e87b/LICENSE) | Not bundled or linked today | Permission to use, alter and redistribute freely; the notice must be retained |
 | VKD3D-Proton | `71cae091b065`, master on 2026-11-25 | LGPL-2.1-or-later | [`COPYING`](https://raw.githubusercontent.com/HansKristian-Work/vkd3d-proton/71cae091b065/COPYING) | Not bundled or linked today | `COPYING` grants "either version 2.1 … or any later version"; the `LICENSE` file is the LGPL 2.1 text |
 | MoltenVK | `5189f8de86ec`, main on 2026-11-25 | Apache-2.0 | [`LICENSE`](https://raw.githubusercontent.com/KhronosGroup/MoltenVK/5189f8de86ec/LICENSE) | Not bundled or linked today | Compatible with GPL-3.0, not GPL-2.0. There is no `NOTICE` file at this pin, so Apache-2.0 §4(d) does not apply; §4(a)–(c) (license copy, change notices, retained notices) do |
-| Apple Game Porting Toolkit repository | `main`, read 2026-11-25 | Apache-2.0 | [`LICENSE`](https://raw.githubusercontent.com/apple/game-porting-toolkit/main/LICENSE) | Not bundled | This is the repository's license for its porting resources. It is not the license for the separately distributed D3DMetal framework |
-| D3DMetal | Game Porting Toolkit 4.0, reported | Unconfirmed: a third-party copy of the 4.0 `License.pdf` was read outside this repository; Apple's own download was not read | Third-party copy: `Sikarugir-App/Sikarugir` at `5446b7d18072`, `D3DMetal/{1.1,2.0,2.1,3.0,4.0}/License.pdf` | User-supplied only; never bundled | Reported (evidence class D, not confirmed against Apple's copy): a personal licence to install, use and test for developing, testing or evaluating games on Apple hardware, distribution solely for non-commercial purposes, no use on non-Apple hardware, Framework and Redistributables not separable, and no reverse engineering (sections 2A, 2C, 2D). The missing document is Apple's own copy in the Game Porting Toolkit download. Do not treat the repository's Apache-2.0 license as D3DMetal's |
 | Rosetta 2 | macOS feature | Unknown: Apple's applicable software license was not read | [Apple Rosetta documentation](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment) | External OS component; not bundled | The documentation describes the translation environment; it is not the license grant |
 
 ## Compatibility with GPL-3.0-or-later
@@ -40,9 +38,8 @@ component. Invoking an externally installed CrossOver as a separate program does
 not make its components part of BetterXen's distributed work, and this note does
 not decide otherwise.
 
-The CrossOver EULA is recorded above; D3DMetal's own text is not. Neither may be
-bundled, linked or copied on the strength of this note alone: the product terms
-are restrictive, and D3DMetal's authoritative licence is still unread.
+The CrossOver EULA is recorded above. CrossOver may not be bundled, linked or
+copied on the strength of this note alone: the product terms are restrictive.
 
 GPL-2.0-only components cannot be combined into this GPL-3.0-or-later workspace.
 A comment on this issue identified MacBox and ScarlettMac as GPL-2.0; they are
@@ -55,13 +52,6 @@ not part of the component list above and this note does not rely on them.
   located elsewhere. The source page lists Wine, Vkd3d, DXVK and MoltenVK and
   does not list DXMT or VKD3D-Proton. Whether 26.3.0 ships DXMT, FEX and
   VKD3D-Proton, and at which revisions, is unknown.
-- **D3DMetal license.** It ships with the Game Porting Toolkit download; that
-  download was not made. A third-party copy of the 4.0 `License.pdf` (in
-  `Sikarugir-App/Sikarugir` at `5446b7d18072`) was reported to this issue with a
-  section-level summary, but it is not Apple's copy and stays evidence class D.
-  The `apple/game-porting-toolkit` repository is Apache-2.0 and does not
-  establish the framework's terms. Confirm the summary against Apple's own copy
-  before relying on it; until then D3DMetal is user-supplied and never bundled.
 - **Rosetta 2 terms.** Apple's license text was not read. Rosetta 2 stays an
   external macOS component and is never redistributed by BetterXen.
 - **Exact revisions.** The files above were read at these pins on 2026-11-25:
@@ -87,10 +77,5 @@ not part of the component list above and this note does not rely on them.
   at that pin for the absence of `NOTICE`, accessed 2026-11-25.
 - CodeWeavers, "CrossOver End User License Agreement", sections 2 and 3:
   <https://www.codeweavers.com/crossover/eula>, read in a browser 2026-11-25.
-- D3DMetal third-party copies: `Sikarugir-App/Sikarugir` at `5446b7d18072`,
-  `D3DMetal/{1.1,2.0,2.1,3.0,4.0}/License.pdf`. Not Apple's copy.
-- Apple Game Porting Toolkit repository `LICENSE`, apple/game-porting-toolkit at
-  `main`, accessed 2026-11-25. Repository license only; it is not the D3DMetal
-  license.
 - Apple, "About the Rosetta translation environment", accessed 2026-11-25.
   Documentation only, not the license text.

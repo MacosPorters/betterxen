@@ -210,7 +210,7 @@ After correctness passes, a measured block on the candidate can use:
 OUT=artifacts/hybrid-protocol/timing-01
 mkdir -p "$OUT"
 MTL_DEBUG_LAYER=0 MTL_SHADER_VALIDATION=0 "$B" bench \
-  --bottle betterxen-protocol --backends d3dmetal,dxmt --repeat 5 \
+  --bottle betterxen-protocol --backends dxmt --repeat 5 \
   --timeout 60 --min-start-free 50 --min-free 15 --expect PASS --out "$OUT" \
   -- "$PWD/artifacts/hybrid-workloads/x86_64/d3d11-frameloop.exe" 2000 \
   > "$OUT/bench-stdout.json"

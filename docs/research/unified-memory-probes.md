@@ -1,5 +1,7 @@
 # Unified memory probes (Milestone 0)
 
+> **Note (2026-12-03):** D3DMetal is no longer supported ([ADR 0012](../adr/0012-mullion-replaces-d3dmetal.md)). Its measurements are kept here as the comparison that decision rests on.
+
 Can title memory and GPU memory be the same pages under CrossOver and D3DMetal? These are the
 results of six synthetic probes, which use no title and no GDK material, and of one measured run of
 the target build (P4).
