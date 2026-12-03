@@ -187,6 +187,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
     desc = host_desc.of_resource(desc, "CreateCommittedResource3");
     clear = host_clear.of(clear, "CreateCommittedResource3");
     flags = bx_host_heap_flags(flags, "CreateCommittedResource3");
+    BxHostFormats host_castable;
+    castable = host_castable.of(formats, castable, "CreateCommittedResource3");
     auto* device = bx_xbox_host<ID3D12Device10>(self);
     return finish(device,
                   device->CreateCommittedResource3(heap, flags, desc, layout, clear, bx_xbox_unwrap_as(session), formats,

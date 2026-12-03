@@ -334,6 +334,44 @@ D3D12_PRIMITIVE_TOPOLOGY_TYPE host_topology_type(D3D12_PRIMITIVE_TOPOLOGY_TYPE t
     return type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : type;
 }
 
+/* Console-only formats in a pipeline's vertex input (console_formats.h). When one is present the
+   elements are copied into `host` and `layout` points at the copy, which must outlive the host call. */
+void host_input_layout(D3D12_INPUT_LAYOUT_DESC& layout, std::vector<D3D12_INPUT_ELEMENT_DESC>& host, const char* where) {
+    if (!layout.pInputElementDescs) return;
+    bool console = false;
+    for (UINT k = 0; k < layout.NumElements && !console; ++k) console = bx_is_console_only_format(layout.pInputElementDescs[k].Format);
+    if (!console) return;
+    host.assign(layout.pInputElementDescs, layout.pInputElementDescs + layout.NumElements);
+    for (D3D12_INPUT_ELEMENT_DESC& e : host) e.Format = bx_host_format(e.Format, where);
+    layout.pInputElementDescs = host.data();
+}
+
+/* Console-only formats in a stream's render-target, depth-stencil and vertex-input subobjects. */
+void host_stream_formats(std::vector<uint8_t>& stream, std::vector<D3D12_INPUT_ELEMENT_DESC>& elements) {
+    constexpr const char* kWhere = "CreatePipelineState";
+    const size_t rt_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
+    if (rt_at != SIZE_MAX) {
+        D3D12_RT_FORMAT_ARRAY formats{};
+        std::memcpy(&formats, &stream[rt_at], sizeof(formats));
+        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_format(f, kWhere);
+        std::memcpy(&stream[rt_at], &formats, sizeof(formats));
+    }
+    const size_t ds_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
+    if (ds_at != SIZE_MAX) {
+        DXGI_FORMAT depth{};
+        std::memcpy(&depth, &stream[ds_at], sizeof(depth));
+        depth = bx_host_format(depth, kWhere);
+        std::memcpy(&stream[ds_at], &depth, sizeof(depth));
+    }
+    const size_t layout_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+    if (layout_at != SIZE_MAX) {
+        D3D12_INPUT_LAYOUT_DESC layout{};
+        std::memcpy(&layout, &stream[layout_at], sizeof(layout));
+        host_input_layout(layout, elements, kWhere);
+        std::memcpy(&stream[layout_at], &layout, sizeof(layout));
+    }
+}
+
 HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
@@ -347,6 +385,10 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "HS", desc->HS, admitted.HS);
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "GS", desc->GS, admitted.GS);
     admitted.PrimitiveTopologyType = host_topology_type(desc->PrimitiveTopologyType);
+    for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_format(f, "CreateGraphicsPipelineState");
+    admitted.DSVFormat = bx_host_format(admitted.DSVFormat, "CreateGraphicsPipelineState");
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    host_input_layout(admitted.InputLayout, elements, "CreateGraphicsPipelineState");
     if (SUCCEEDED(hr)) hr = device->CreateGraphicsPipelineState(&admitted, riid, ppv);
     if (FAILED(hr)) return refused(device, hr, "graphics", riid, ppv);
     bx_xbox_rect_pipeline_created(static_cast<ID3D12PipelineState*>(*ppv), desc->InputLayout.pInputElementDescs,
@@ -391,6 +433,8 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         type = host_topology_type(type);
         std::memcpy(&stream[topology_at], &type, sizeof(type));
     }
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host vertex input, when it had console formats
+    host_stream_formats(stream, elements);
     // copy_stream renumbered the stream for the host and may have dropped Xbox-only records.
     const D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     // The shader gate refused a stage: console code. The pair is kept for its first draw.
