@@ -84,6 +84,8 @@ bool bx_unified_find_gpu_va(uint64_t va, D3D12_GPU_VIRTUAL_ADDRESS* host);
 /* Per queue submission: releases buffers dropped long enough ago and logs the counters. */
 void bx_unified_note_submission();
 
-/* placed_x.cpp: the title memory at [begin, end) changed under placed buffers made by
-   bx_unified_buffer. Called from the mapping listener. */
+/* placed_x.cpp: the title memory at [begin, end) changed (remapped, unmapped or freed): placed
+   buffers made by bx_unified_buffer over it are marked stale, and the range is recorded so that
+   copies of memory the title has freed are released. Called from the mapping listener, which is
+   registered whether or not unified memory is on; it must not call XMem functions. */
 extern "C" void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end);
