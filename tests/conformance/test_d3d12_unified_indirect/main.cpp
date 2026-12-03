@@ -436,6 +436,12 @@ int main() {
         CHECK(g.run(), "the indirect dispatch with arguments written through an aliasing buffer completed within 10 s");
         CHECK(read_words(g, out3, readback, words) && mismatches(words, 128) == 0,
               "the aliasing buffer's arguments were read: 2 groups ran, words 0..127 written (%u wrong)", mismatches(words, 128));
+        uint32_t held[3] = {};
+        std::memcpy(held, args_at + 128, sizeof(held));
+        unsigned written = 0;
+        for (UINT i = 0; i < kWords; ++i) written += words[i] != kUntouched;
+        std::printf("case 3: title memory holds (%u, %u, %u) after the run; %u of %u words written\n", held[0], held[1], held[2],
+                    written, kWords);
     }
 
     // 4. How the shim read them.
