@@ -181,6 +181,7 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
             ID3D12PipelineState* host = bx_console_pipeline_for_dispatch(console.get(), &threads);
             if (host && bx_console_dispatch_bound(list, console)) {
                 bx_console_record_dispatch(list, console);
+                bx_console_set_buffer_formats(list, console, true);
                 list->SetPipelineState(host);
                 {
                     std::lock_guard<std::mutex> guard(g_threads_lock);
@@ -200,6 +201,7 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
         } else if (draw && !bx_console_pipeline_is_compute(console.get())) {
             if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
                 bx_console_record_draw(list, console);
+                bx_console_set_buffer_formats(list, console, false);
                 list->SetPipelineState(host);
                 bx_xbox_rect_note_pipeline(list, host);
                 static std::atomic<uint64_t> drawn{0};
