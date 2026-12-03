@@ -49,6 +49,10 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **`bx-cli run` and `d3d12_xs`: a timeout or signal asks the guest to stop before signalling it, so a stopped run no longer leaves a stuck `(wine)` process holding wired GPU memory** (#823).
+  - **Cause:** a guest killed while the GPU still ran its work can stay in the kernel's exit for good (`ps` state `E`), ignoring every signal and holding several GB of wired memory until reboot. On Mullion this also happened when a healthy run was stopped while drawing.
+  - **Fix:** `bx-cli run` names a file in `BX_STOP_FILE` and, on a stop, creates it and waits up to 20 s before any signal. `d3d12_xs` then drops further submissions, waits up to 10 s for every host queue it has submitted to, and ends the process with exit code 143 (`stop_request` events). A queue that does not drain is a GPU stall: that is logged and the stop falls back to SIGTERM, then SIGKILL, as before.
+  - **Test:** new `test_d3d12_stop_request` (a GPU-busy child process is stopped through the file and must exit 143 with its queue drained); two new `bx-cli` unit tests.
 - **`d3d12_xs`: the shader gate refuses console-code containers the shader bridge cannot inspect** (#800).
   - **Cause:** a DXBC container with console code (`ACCC`) and no `DXIL` chunk was refused when the bridge classified it, or when no bridge was loaded. When the bridge could not inspect it, the gate passed it to the host (`pass_uninspected`). No PC host can compile console code, and the converter of the graphics layer used at the time faulted on it instead of returning an error.
   - **Fix:** such a container is now refused too (`decision=reject_accc_only_uninspected`). A refused compute shader comes back as the logged null pipeline (#722).

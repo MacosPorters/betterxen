@@ -2047,7 +2047,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::from(124);
         }
     };
-    let outcome = supervise::supervise(cmd, remaining, supervise::received_signal);
+    // #823: a stop asks the guest first, through this file, so it can end with no GPU work left.
+    let stop_file = environment_dir.join(format!(".bx-stop-request-{}", std::process::id()));
+    let _ = fs::remove_file(&stop_file);
+    cmd.env("BX_STOP_FILE", unix_to_wine_z_path(&stop_file));
+    let outcome =
+        supervise::supervise_requesting(cmd, remaining, supervise::received_signal, &stop_file);
+    let _ = fs::remove_file(&stop_file);
     let code = match &outcome {
         Ok(outcome) => outcome.exit_code(),
         Err(e) => {
