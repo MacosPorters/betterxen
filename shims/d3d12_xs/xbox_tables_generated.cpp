@@ -1238,10 +1238,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_11(void* self, ID3D12Pipelin
     BX_D3D_TRACE("XboxGraphicsCommandList", "ClearState");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->ClearState(bx_xbox_unwrap_as<ID3D12PipelineState>(a0));
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_15(void* self, ID3D12Resource * a0, UINT64 a1, ID3D12Resource * a2, UINT64 a3, UINT64 a4) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyBufferRegion");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyBufferRegion(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a0)), bx_xbox_unwrap_as<ID3D12Resource>(a2), a3 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a2)), a4);
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_18(void* self, ID3D12Resource * a0, const D3D12_TILED_RESOURCE_COORDINATE * a1, const D3D12_TILE_REGION_SIZE * a2, ID3D12Resource * a3, UINT64 a4, D3D12_TILE_COPY_FLAGS a5) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "CopyTiles");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTiles(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1, a2, bx_xbox_unwrap_as<ID3D12Resource>(a3), a4, a5);
@@ -1539,7 +1535,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_list_draw_instanced),
     reinterpret_cast<const void*>(&bx_xbox_list_draw_indexed_instanced),
     reinterpret_cast<const void*>(&bx_xbox_list_dispatch),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_15),
+    reinterpret_cast<const void*>(&bx_xbox_list_copy_buffer_region),
     reinterpret_cast<const void*>(&bx_xbox_list_copy_texture_region),
     reinterpret_cast<const void*>(&bx_xbox_list_copy_resource),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_18),
@@ -1691,7 +1687,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (49 forwarded, 46 shared, 55 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (48 forwarded, 47 shared, 55 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace
