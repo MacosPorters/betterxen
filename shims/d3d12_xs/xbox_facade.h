@@ -229,10 +229,23 @@ D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title);
  * for; false (and *host untouched) otherwise. */
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host);
 /* Unified title memory (unified_memory.h). A placed buffer whose host buffer is the title's memory
-   starts `bias` bytes into that host buffer: every call that names the buffer to the host with an
-   offset adds bx_xbox_buffer_bias(host) (0 for every other resource). bx_xbox_unified_buffer says
-   whether `host` is such a buffer and gives the title's address and description of it. */
+   starts `bias` bytes into that host buffer: bx_xbox_buffer_bias(host) (0 for every other
+   resource). A command that names the buffer with an offset resolves it with
+   bx_xbox_resolve_buffer, which also follows a remap. bx_xbox_unified_buffer says whether `host`
+   is such a buffer and gives the title's address and description of it. */
 uint64_t bx_xbox_buffer_bias(ID3D12Resource* host);
+/* For a command recorded now that names [offset, offset + bytes) of `host`: the host resource and
+   offset that hold those bytes. For such a buffer the offset gains the bias; after the title maps
+   other pages under it (it is stale), the bytes are found in the pages mapped there now
+   (bx_unified_cover), on a host resource other than `exclude` (a copy's other operand). Other
+   resources are left as they are. False, with both left unchanged, when the range lies outside the
+   title's buffer or cannot be wrapped; the caller then skips the operation and logs it
+   (bx_xbox_log_unresolved_buffer). Resolution happens when the command is recorded: a command
+   recorded before a remap and executed after it still uses the old pages (stated limit, #866). */
+bool bx_xbox_resolve_buffer(ID3D12Resource*& host, UINT64& offset, UINT64 bytes, ID3D12Resource* exclude = nullptr);
+/* Logs, sampled, what was done instead (`what`, e.g. "ResolveQueryData skipped") because
+   bx_xbox_resolve_buffer failed for a buffer (event unified_operand_unavailable). */
+void bx_xbox_log_unresolved_buffer(const char* what);
 bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESOURCE_DESC* title_desc, uint64_t* bias);
 /* A whole-resource copy between buffers of which one is such a buffer: its host buffer is larger
    than the title's buffer and starts before it, so the copy is made as a region of the title's
@@ -570,6 +583,24 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
 void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region_x(void* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
                                                           UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                                           const D3D12_BOX* box, UINT flags);
+/* The buffer side of a texture copy (a placed footprint), resolved with bx_xbox_resolve_buffer;
+   `other` is the copy's other resource. False when it cannot be resolved (logged; skip the copy). */
+bool bx_xbox_resolve_footprint(D3D12_TEXTURE_COPY_LOCATION& location, ID3D12Resource* other);
+/* PC methods that name a buffer with an offset (unified_operands.cpp): forwarded with the buffer
+   resolved by bx_xbox_resolve_buffer at recording time, so a remapped title buffer is used where
+   its pages are now. */
+void STDMETHODCALLTYPE bx_xbox_list_resolve_query_data(void* self, ID3D12QueryHeap* heap, D3D12_QUERY_TYPE type, UINT start,
+                                                       UINT count, ID3D12Resource* dst, UINT64 dst_offset);
+void STDMETHODCALLTYPE bx_xbox_list_set_predication(void* self, ID3D12Resource* buffer, UINT64 offset,
+                                                    D3D12_PREDICATION_OP op);
+void STDMETHODCALLTYPE bx_xbox_list_atomic_copy_buffer_uint(void* self, ID3D12Resource* dst, UINT64 dst_offset,
+                                                            ID3D12Resource* src, UINT64 src_offset, UINT dependents,
+                                                            ID3D12Resource* const* dependent_resources,
+                                                            const D3D12_SUBRESOURCE_RANGE_UINT64* dependent_ranges);
+void STDMETHODCALLTYPE bx_xbox_list_atomic_copy_buffer_uint64(void* self, ID3D12Resource* dst, UINT64 dst_offset,
+                                                              ID3D12Resource* src, UINT64 src_offset, UINT dependents,
+                                                              ID3D12Resource* const* dependent_resources,
+                                                              const D3D12_SUBRESOURCE_RANGE_UINT64* dependent_ranges);
 
 /* The same unwrap as ResourceBarrier, for structures a plain forward would pass through.
    Interface pointers become the hosted object, descriptor handles and GPU addresses are

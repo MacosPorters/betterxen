@@ -407,15 +407,14 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
         d.pResource = bx_xbox_unwrap_as(d.pResource);
         bx_xbox_texture_memory_for_write(d.pResource);
         bx_xbox_note_resource_use(d.pResource, 8);
-        // The buffer side names a buffer with an offset (xbox_facade.h, bx_xbox_buffer_bias).
-        if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += bx_xbox_buffer_bias(d.pResource);
     }
     if (src) {
         s = *src;
         s.pResource = bx_xbox_unwrap_as(s.pResource);
         bx_xbox_note_resource_use(s.pResource, 8);
-        if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += bx_xbox_buffer_bias(s.pResource);
     }
+    // The buffer side names a buffer with an offset, resolved where its pages are now (#866).
+    if ((dst && !bx_xbox_resolve_footprint(d, s.pResource)) || (src && !bx_xbox_resolve_footprint(s, d.pResource))) return;
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
 }
 

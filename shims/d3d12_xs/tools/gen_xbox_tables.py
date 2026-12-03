@@ -50,13 +50,6 @@ FAMILIES = {
     "ID3D12CommandQueue": ("ID3D12CommandQueue", "CommandQueue"),
     "ID3D12GraphicsCommandList8": ("ID3D12GraphicsCommandList7", "GraphicsCommandList"),
 }
-# Forwarded methods that name a buffer with an offset: method -> {offset parameter: its buffer}.
-BIASED = {
-    "ResolveQueryData": {5: 4},
-    "SetPredication": {1: 0},
-    "AtomicCopyBufferUINT": {1: 0, 3: 2},
-    "AtomicCopyBufferUINT64": {1: 0, 3: 2},
-}
 # Xbox-only slots implemented by hand in xbox_facade.cpp: family -> {method: function}.
 CUSTOM = {
     "Device": {"CreateCommandQueueX": "bx_xbox_device_create_command_queue_x",
@@ -124,6 +117,12 @@ CUSTOM = {
     "GraphicsCommandList": {"ResourceBarrier": "bx_xbox_list_resource_barrier",
                             "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
                             "CopyBufferRegion": "bx_xbox_list_copy_buffer_region",
+                            # Methods that name a buffer with an offset: the buffer may be title
+                            # memory, resolved where its pages are now (unified_operands.cpp).
+                            "ResolveQueryData": "bx_xbox_list_resolve_query_data",
+                            "SetPredication": "bx_xbox_list_set_predication",
+                            "AtomicCopyBufferUINT": "bx_xbox_list_atomic_copy_buffer_uint",
+                            "AtomicCopyBufferUINT64": "bx_xbox_list_atomic_copy_buffer_uint64",
                             "CopyResource": "bx_xbox_list_copy_resource",
                             "ResolveSubresource": "bx_xbox_list_resolve_subresource",
                             "CopyTextureRegionX": "bx_xbox_list_copy_texture_region_x",
@@ -300,11 +299,6 @@ def emit_forward(family, slot, name, pc, struct_return):
             call.append(f"u{i}.data()")
         else:
             call.append(f"a{i}")
-    # A buffer that is the title's own memory starts some bytes into its host buffer
-    # (unified_memory.h): an offset into a named buffer has that buffer's bias added.
-    for offset_index, resource_index in BIASED.get(name, {}).items():
-        resource = WRAPPABLE.match(params[resource_index][0]).group(2)
-        call[offset_index] = f"a{offset_index} + bx_xbox_buffer_bias(bx_xbox_unwrap_as<{resource}>(a{resource_index}))"
     wrap_out = len(params) >= 2 and canon(params[-2][0]) == "REFIID" and canon(params[-1][0]) == "void**"
     host = f"bx_xbox_host<{iface}>(self)"
     lines = [f"static {ret} STDMETHODCALLTYPE x_{family}_{slot}(void* self{''.join(', ' + d for d in decl)}) {{",

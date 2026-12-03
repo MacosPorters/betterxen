@@ -79,7 +79,15 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
                                                                 : bx_texture_element_bytes(desc->Format, &block);
         biased = *desc;
         host = bx_xbox_buffer_for_view(device, host, block ? 0 : element, &biased.Buffer.FirstElement, true);
-        biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
+        // The counter is resolved where its pages are now (#866). If it cannot be, the view keeps
+        // the counter's old pages (logged): a view without its counter would be a different view.
+        UINT64 counter_offset = biased.Buffer.CounterOffsetInBytes;
+        if (bx_xbox_resolve_buffer(counter, counter_offset, sizeof(UINT))) {
+            biased.Buffer.CounterOffsetInBytes = counter_offset;
+        } else {
+            bx_xbox_log_unresolved_buffer("CreateUnorderedAccessView kept its counter on the old pages");
+            biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
+        }
         desc = &biased;
     }
     if (host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
