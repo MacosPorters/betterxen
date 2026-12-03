@@ -928,6 +928,51 @@ HRESULT WINAPI enumerate_container_info(void*, void* provider, void* context, Ga
     return enumerate_container_info_by_name(nullptr, provider, nullptr, context, callback);
 }
 
+// XGameSaveEnumerateBlobInfoByName and XGameSaveEnumerateBlobInfo (#775). The callback gets one
+// XGameSaveBlobInfo per submitted blob whose name starts with the prefix (every blob without
+// one), in name order, until it returns false. As with the container enumeration, a container
+// that was never submitted has no blobs, and no lock is held while the callback runs.
+HRESULT WINAPI enumerate_blob_info_by_name(void*, void* container, const char* prefix, void* context,
+                                           GameSaveBlobInfoCallback callback) {
+    if (!callback) return E_INVALIDARG;
+    const auto typed = reinterpret_cast<bool(CALLBACK*)(const BlobInfo*, void*)>(callback);
+    const auto generation = active_runtime_generation();
+    std::vector<std::pair<std::string, uint32_t>> found;
+    try {
+        std::wstring dir;
+        std::string name;
+        {
+            std::lock_guard lock(handle_mutex);
+            const Provider* provider = nullptr;
+            const auto* open = find_container(container, generation, &provider);
+            if (!open) return stale_handle_error(generation);
+            dir = provider->dir;
+            name = open->name;
+        }
+        const std::string filter = prefix ? std::string(prefix) : std::string();
+        DirectoryLock lock(dir);
+        if (FAILED(lock.status())) return lock.status();
+        ContainerData data;
+        bool exists = false;
+        const auto hr = load_container(dir, name, data, exists);
+        if (FAILED(hr)) return hr;
+        for (const auto& [blob, bytes] : data.blobs) {   // std::map: name order
+            if (blob.starts_with(filter)) found.emplace_back(blob, static_cast<uint32_t>(bytes.size()));
+        }
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    for (const auto& [blob, size] : found) {
+        const BlobInfo info{blob.c_str(), size};
+        if (!typed(&info, context)) break;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI enumerate_blob_info(void*, void* container, void* context, GameSaveBlobInfoCallback callback) {
+    return enumerate_blob_info_by_name(nullptr, container, nullptr, context, callback);
+}
+
 // Synchronous public slots. Each one runs the async operation above on the process task
 // queue (a null XAsyncBlock queue) and waits. syncOnDemand is passed through and has no
 // effect, the same as InitializeProviderAsync. Signatures follow the public Microsoft Learn

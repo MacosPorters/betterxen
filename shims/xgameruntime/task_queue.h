@@ -19,6 +19,14 @@ struct Task {
 
     // GetTickCount64 deadline; zero means due immediately.
     uint64_t due_ms = 0;
+    // Set by XTaskQueueTerminate: the task is dispatched as usual but runs canceled.
+    bool canceled = false;
+    // Termination's own marker tasks, which a terminated lane still accepts.
+    bool control = false;
+    void execute(const QueueRef& queue) {
+        if (canceled) cancel(queue);
+        else run(queue);
+    }
     std::unique_ptr<Task> next;
 };
 
