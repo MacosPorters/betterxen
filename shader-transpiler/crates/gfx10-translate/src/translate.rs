@@ -897,15 +897,16 @@ impl Translator {
     /// A mesh shader translator: the group's thread count (`[numthreads]` from `PSV0`), the most
     /// vertices and primitives it outputs, and an optional root signature layout.
     ///
-    /// Entry registers and outputs (inferences from every mesh shader of the target build's
-    /// local corpus, 1,569 of 1,569, all `[numthreads(128, 1, 1)]` with 128 vertices and 128
-    /// triangles; AGENTS.md section 6; not yet checked with a probe of the project's own):
+    /// Entry registers and outputs (inferred from every mesh shader of the target build's local
+    /// corpus, 1,569 of 1,569, all `[numthreads(128, 1, 1)]` with 128 vertices and 128
+    /// triangles, and confirmed by probes of the project's own compiled with the console
+    /// compiler: docs/research/console-shader-abi.md, "Mesh stage"):
     /// * waves are 64 lanes; bits 27:24 of `s3` are the wave's index in the group, so the thread
     ///   index is `(s3 >> 24 & 15) * 64 + lane`. No other bit of `s3` is read on entry.
     /// * `v5` is read only as `v_readfirstlane_b32` followed by a right shift by 7: the group
     ///   index. It is modelled as `SV_GroupID.x << 7 | thread index`.
-    /// * root data starts at `s16` (s16 and s17 are 32-bit table pointers, read like `s8` of a
-    ///   vertex shader).
+    /// * root data starts at `s16`, in root-parameter order without padding (a table pointer
+    ///   is read like `s8` of a vertex shader).
     /// * `s_sendmsg 9` (GS_ALLOC_REQ) with `m0 = primitives << 12 | vertices` sets the output
     ///   counts. Thread i exports vertex i (`exp pos0`, `exp paramN`) and primitive i (`exp
     ///   prim`: vertex indices in bits 8:0, 18:10 and 28:20; bit 31 a null primitive).

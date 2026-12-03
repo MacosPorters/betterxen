@@ -31,7 +31,8 @@ struct BxConsolePipeline;
 
 /* `stream` is the host form of the title's stream (root signature unwrapped, topology type
    converted) with the title's shader stages still in it. Returns nullptr when console shaders
-   are disabled or the pipeline is neither a plain vertex/pixel pair nor a compute pipeline. */
+   are disabled or the pipeline is neither a plain vertex/pixel pair, a mesh/pixel pair (#814),
+   nor a compute pipeline. A mesh/pixel pair is drawn like a vertex/pixel pair, by DispatchMesh. */
 std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* device, const std::vector<uint8_t>& stream,
                                                               const std::vector<size_t>& stage_offsets,
                                                               const std::vector<const char*>& stage_names, size_t root_offset);
