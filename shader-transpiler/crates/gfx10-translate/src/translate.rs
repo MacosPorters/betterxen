@@ -5283,22 +5283,30 @@ fn use_lines(stages: &[&Translator]) -> String {
 
 /// Translates a console mesh shader and pixel shader of decoded instructions. `numthreads`,
 /// `max_vertices` and `max_primitives` come from the mesh shader's `PSV0` part.
+/// `ps` None: a pipeline with no pixel shader (a depth-only pass); `ps_hlsl` is then empty.
 pub fn translate_mesh_pair_rooted(
     ms: &[Inst],
-    ps: &[Inst],
+    ps: Option<&[Inst]>,
     numthreads: [u32; 3],
     max_vertices: u32,
     max_primitives: u32,
     root: Option<&RootLayout>,
 ) -> Result<MeshTranslation, Unsupported> {
     let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
+    mt.run(ms)?;
+    let (ms_hlsl, params) = build_ms(&mt)?;
+    let Some(ps) = ps else {
+        return Ok(MeshTranslation {
+            ms_hlsl,
+            ps_hlsl: String::new(),
+            layout: use_lines(&[&mt]),
+        });
+    };
     let mut pt = match root {
         Some(layout) => Translator::with_root(Stage::Pixel, layout.clone()),
         None => Translator::new(Stage::Pixel),
     };
-    mt.run(ms)?;
     pt.run(ps)?;
-    let (ms_hlsl, params) = build_ms(&mt)?;
     let ps_hlsl = build_ps(&pt, &params)?;
     Ok(MeshTranslation {
         ms_hlsl,

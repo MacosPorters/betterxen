@@ -57,8 +57,12 @@ pub fn translate_mesh_blobs_rooted(
         container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
     };
     let msi = decode(&words(ms, "MS")?).map_err(|e| Unsupported(format!("MS decode: {e}")))?;
+    if ps.is_empty() {
+        // no pixel shader: a depth-only mesh pass
+        return translate_mesh_pair_rooted(&msi, None, numthreads, vertices, primitives, root);
+    }
     let psi = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
-    translate_mesh_pair_rooted(&msi, &psi, numthreads, vertices, primitives, root)
+    translate_mesh_pair_rooted(&msi, Some(&psi), numthreads, vertices, primitives, root)
 }
 
 /// Decodes and translates a compute shader blob (console `DXBC` container with `PSV0` and
