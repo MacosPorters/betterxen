@@ -49,6 +49,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **`bx_runtime_veh`: an access to the null page from the title's code is logged as `title_null_access`, not as a page being remapped.** The target build's hang watchdog ends the process by writing to address 0 when its main loop has not advanced for 30 s. That write was logged as `remap_window_checked ... still unmapped after waiting for remaps`, so a title hang read as an xmem fault. The new event names the access, the address and the code offset. New test `test_veh_null_access`.
 - **`bx-cli run` and `d3d12_xs`: a timeout or signal asks the guest to stop before signalling it, so a stopped run no longer leaves a stuck `(wine)` process holding wired GPU memory** (#823).
   - **Cause:** a guest killed while the GPU still ran its work can stay in the kernel's exit for good (`ps` state `E`), ignoring every signal and holding several GB of wired memory until reboot. On Mullion this also happened when a healthy run was stopped while drawing.
   - **Fix:** `bx-cli run` names a file in `BX_STOP_FILE` and, on a stop, creates it and waits up to 20 s before any signal. `d3d12_xs` then drops further submissions, waits up to 10 s for every host queue it has submitted to, and ends the process with exit code 143 (`stop_request` events). A queue that does not drain is a GPU stall: that is logged and the stop falls back to SIGTERM, then SIGKILL, as before.
