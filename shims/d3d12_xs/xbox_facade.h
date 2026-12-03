@@ -347,6 +347,10 @@ bool bx_xbox_fence_slot(uint64_t address, ID3D12Fence** host);
 void bx_xbox_fence_forget(IUnknown* host);
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_fence_get_gpu_address_x(void* self);
 HRESULT STDMETHODCALLTYPE bx_xbox_fence_signal(void* self, UINT64 value);
+/* ID3D12Fence1::GetCreationFlags. The Xbox fence is hosted on ID3D12Fence, which every host has; the
+   call goes to the host's ID3D12Fence1 when it has one, and is D3D12_FENCE_FLAG_NONE (logged once)
+   when it has not. */
+D3D12_FENCE_FLAGS STDMETHODCALLTYPE bx_xbox_fence_get_creation_flags(void* self);
 /* ID3D12Heap1::GetProtectedResourceSession. The Xbox heap is hosted on ID3D12Heap, which every
    host has; the call goes to the host's ID3D12Heap1 when it has one. */
 HRESULT STDMETHODCALLTYPE bx_xbox_heap_get_protected_resource_session(void* self, REFIID riid, void** session);
