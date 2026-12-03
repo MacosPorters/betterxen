@@ -537,6 +537,8 @@ void bx_xbox_placed_note_submission();
 /* Command-list slots whose structures carry interface pointers, unwrapped before the host call.
    The Xbox ResourceBarrier also returns the actions it took; 0 is returned. */
 UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers);
+void STDMETHODCALLTYPE bx_xbox_list_copy_buffer_region(void* self, ID3D12Resource* dst, UINT64 dst_offset,
+                                                       ID3D12Resource* src, UINT64 src_offset, UINT64 bytes);
 void STDMETHODCALLTYPE bx_xbox_list_copy_resource(void* self, ID3D12Resource* dst, ID3D12Resource* src);
 void STDMETHODCALLTYPE bx_xbox_list_resolve_subresource(void* self, ID3D12Resource* dst, UINT dst_sub, ID3D12Resource* src,
                                                         UINT src_sub, DXGI_FORMAT format);

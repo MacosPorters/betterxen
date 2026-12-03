@@ -1240,17 +1240,63 @@ bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESO
     return true;
 }
 
+namespace {
+
+bool resolve_copy_buffer(ID3D12Resource*& host, UINT64& offset, UINT64 bytes, ID3D12Resource* exclude) {
+    if (!host || !bx_unified_enabled()) return true;
+    uint64_t title_va;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = find_host_locked(host);
+        if (i == SIZE_MAX || !g_shadows[i].unified) return true;
+        const Shadow& s = g_shadows[i];
+        if (offset > s.size || bytes > s.size - offset) return false;
+        if (!s.stale) {
+            offset += s.host_bias;
+            return true;
+        }
+        title_va = s.title_va + offset;
+    }
+    // A remap leaves the original host resource on the old pages. Look up the
+    // current mapping for this region without holding the shadow lock.
+    return bx_unified_cover(title_va, bytes, 0, false, &host, &offset, exclude);
+}
+
+void record_buffer_copy(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, UINT64 dst_offset,
+                        ID3D12Resource* src, UINT64 src_offset, UINT64 bytes) {
+    if (!bytes) return;
+    if (!resolve_copy_buffer(src, src_offset, bytes, dst) ||
+        !resolve_copy_buffer(dst, dst_offset, bytes, src)) {
+        static std::atomic<uint64_t> failures{0};
+        uint64_t total;
+        if (sampled(failures, &total)) {
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "unified_copy_unavailable",
+                        "buffer copy skipped: a placed-buffer range is out of bounds or cannot be wrapped");
+        }
+        return;
+    }
+    list->CopyBufferRegion(dst, dst_offset, src, src_offset, bytes);
+}
+
+} // namespace
+
+void STDMETHODCALLTYPE bx_xbox_list_copy_buffer_region(void* self, ID3D12Resource* dst, UINT64 dst_offset,
+                                                       ID3D12Resource* src, UINT64 src_offset, UINT64 bytes) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "CopyBufferRegion");
+    record_buffer_copy(bx_xbox_host<ID3D12GraphicsCommandList>(self), bx_xbox_unwrap_as<ID3D12Resource>(dst), dst_offset,
+                       bx_xbox_unwrap_as<ID3D12Resource>(src), src_offset, bytes);
+}
+
 bool bx_xbox_copy_unified_buffers(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src) {
     if (!dst || !src || !bx_unified_enabled()) return false;
-    uint64_t dst_bias = 0, src_bias = 0;
     D3D12_RESOURCE_DESC dst_desc{}, src_desc{};
-    const bool dst_shared = bx_xbox_unified_buffer(dst, nullptr, &dst_desc, &dst_bias);
-    const bool src_shared = bx_xbox_unified_buffer(src, nullptr, &src_desc, &src_bias);
+    const bool dst_shared = bx_xbox_unified_buffer(dst, nullptr, &dst_desc, nullptr);
+    const bool src_shared = bx_xbox_unified_buffer(src, nullptr, &src_desc, nullptr);
     if (!dst_shared && !src_shared) return false;
     if (!dst_shared) dst->GetDesc(&dst_desc);
     if (!src_shared) src->GetDesc(&src_desc);
     if (dst_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || src_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return false;
-    list->CopyBufferRegion(dst, dst_bias, src, src_bias, dst_desc.Width < src_desc.Width ? dst_desc.Width : src_desc.Width);
+    record_buffer_copy(list, dst, 0, src, 0, dst_desc.Width < src_desc.Width ? dst_desc.Width : src_desc.Width);
     return true;
 }
 
@@ -1320,8 +1366,7 @@ void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
     }
     if (!hit) return;
     // The buffer still shows the pages it was made over. Views of it and memory bound by address
-    // are served from the pages now there (bx_unified_cover); a copy command that names the buffer
-    // itself still reads and writes the old pages (logged).
+    // and buffer copies recorded after the remap resolve the pages now there (bx_unified_cover).
     const uint64_t before = total.fetch_add(hit), after = before + hit;
     if (before == 0 || (after ^ before) > before) {
         char detail[200];

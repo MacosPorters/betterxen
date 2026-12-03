@@ -71,8 +71,10 @@ bool bx_unified_view_fits(uint64_t va, UINT element);
    caller takes no reference: the buffer is kept here until the title maps other pages under the
    range or frees it, and is released some submissions after that. `earlier_start` false: only a
    buffer that starts at a 64 KiB page will do. False when the range cannot be wrapped (counted and
-   logged) or no start fits the element size. */
-bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource** host, uint64_t* offset);
+   logged) or no start fits the element size. A copy may exclude its other operand so that the
+   two roles are represented by distinct host resources. */
+bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_start, ID3D12Resource** host, uint64_t* offset,
+                      ID3D12Resource* exclude = nullptr);
 
 /* The host GPU address of title address `va`, for [va, va + size) bound by address (vertex, index
    and root buffers): bx_unified_cover without an element size. */

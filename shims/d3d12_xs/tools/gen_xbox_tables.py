@@ -52,7 +52,6 @@ FAMILIES = {
 }
 # Forwarded methods that name a buffer with an offset: method -> {offset parameter: its buffer}.
 BIASED = {
-    "CopyBufferRegion": {1: 0, 3: 2},
     "ResolveQueryData": {5: 4},
     "SetPredication": {1: 0},
     "AtomicCopyBufferUINT": {1: 0, 3: 2},
@@ -124,6 +123,7 @@ CUSTOM = {
                        "GetGPUDescriptorHandleForHeapStart": "bx_xbox_heap_gpu_start"},
     "GraphicsCommandList": {"ResourceBarrier": "bx_xbox_list_resource_barrier",
                             "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
+                            "CopyBufferRegion": "bx_xbox_list_copy_buffer_region",
                             "CopyResource": "bx_xbox_list_copy_resource",
                             "ResolveSubresource": "bx_xbox_list_resolve_subresource",
                             "CopyTextureRegionX": "bx_xbox_list_copy_texture_region_x",

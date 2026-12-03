@@ -366,6 +366,26 @@ int main() {
         CHECK(got && wrong(got, 4096, 4) == 0, "a buffer on a whole page reads the page");
         CHECK(XMemMapPhysicalPages(d_at, 1, &pages[4]) == d_at, "another physical page mapped at the buffer's address");
         fill(d_at, 4096, 5);   // into the new page
+        got = g.read(d, 128, 512);
+        CHECK(got && std::memcmp(got, d_at + 128, 512) == 0,
+              "CopyBufferRegion through the original handle reads the remapped page");
+
+        g.stage(512, 6);
+        g.copy(d, 256, g.upload, 0, 512);
+        CHECK(g.run(), "CopyBufferRegion into the original handle completes after remap");
+        CHECK(wrong(d_at + 256, 512, 6) == 0, "the write lands at the requested offset in the remapped page");
+
+        fill(d_at, kPage, 5);
+        slot<CopyResourceFn>(g.list, kListCopyResource)(g.list, g.readback, d);
+        const bool copied = g.run();
+        CHECK(copied, "CopyResource from the original handle completes after remap");
+        void* whole = nullptr;
+        const D3D12_RANGE read_range{0, kPage};
+        const D3D12_RANGE no_write{0, 0};
+        const bool mapped = copied && slot<MapFn>(g.readback, kResMap)(g.readback, 0, &read_range, &whole) == S_OK;
+        CHECK(mapped && whole && wrong(static_cast<const uint8_t*>(whole), kPage, 5) == 0,
+              "CopyResource through the original handle reads the whole remapped page");
+        if (mapped) slot<UnmapFn>(g.readback, kResUnmap)(g.readback, 0, &no_write);
         void* d2 = g.placed(d_at, kPage);
         if (d2) {
             got = g.read(d2, 0, 4096);
