@@ -663,13 +663,14 @@ fn translate_mesh_pair_status(
     root: Option<&gfx10_translate::RootLayout>,
     out: &mut BxShaderPairTranslation,
 ) -> i32 {
-    if ms.is_empty() || ps.is_empty() {
+    // An empty `ps` is a pipeline with no pixel shader (a depth-only pass): ps_key 0, no ps_hlsl.
+    if ms.is_empty() {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
     out.vs_key = fnv1a64(ms);
-    out.ps_key = fnv1a64(ps);
+    out.ps_key = if ps.is_empty() { 0 } else { fnv1a64(ps) };
     if gfx10_translate::container::code_words(ms).is_err()
-        || gfx10_translate::container::code_words(ps).is_err()
+        || (!ps.is_empty() && gfx10_translate::container::code_words(ps).is_err())
     {
         return BX_SHADER_ERR_INVALID_BLOB;
     }
@@ -713,7 +714,13 @@ pub unsafe extern "C" fn bx_shader_translate_mesh_pair_rooted(
     unsafe { out.write(BxShaderPairTranslation::EMPTY) };
     let mut result = BxShaderPairTranslation::EMPTY;
     let status = match catch_unwind(AssertUnwindSafe(|| {
-        match (input_bytes(ms_bytes, ms_len), input_bytes(ps_bytes, ps_len)) {
+        // a null or empty pixel shader: a depth-only pass
+        let ps = if ps_bytes.is_null() || ps_len == 0 {
+            Some(&[][..])
+        } else {
+            input_bytes(ps_bytes, ps_len)
+        };
+        match (input_bytes(ms_bytes, ms_len), ps) {
             (Some(ms), Some(ps)) => {
                 if layout.is_null() {
                     translate_mesh_pair_status(ms, ps, None, &mut result)

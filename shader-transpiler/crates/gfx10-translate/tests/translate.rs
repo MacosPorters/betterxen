@@ -1769,12 +1769,41 @@ const MESH_TRIANGLE: &str = "d7650000 020100c1 d7660000 020200c1 9381ff03 000400
 /// v_interp_p1/p2 of attr0.x, exported to mrt0 (llvm-mc, gfx1030).
 const PS_ATTR0: &str = "c8080000 c8090001 f800180f 02020202 bf810000";
 
+/// A depth-only mesh pass (no pixel shader): the mesh shader alone, no pixel-shader HLSL, and its
+/// layout lines are the mesh shader's.
+#[test]
+fn mesh_shader_without_pixel_shader() {
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let ms = decode(&words(MESH_TRIANGLE)).unwrap();
+    let t = translate_mesh_pair_rooted(&ms, None, [128, 1, 1], 128, 128, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        t.ms_hlsl.contains("SetMeshOutputCounts(bx_nv, bx_np);"),
+        "{}",
+        t.ms_hlsl
+    );
+    assert!(t.ps_hlsl.is_empty());
+    let with_ps = translate_mesh_pair_rooted(
+        &ms,
+        Some(&decode(&words(PS_ATTR0)).unwrap()),
+        [128, 1, 1],
+        128,
+        128,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        t.ms_hlsl, with_ps.ms_hlsl,
+        "the mesh shader does not depend on the pixel shader"
+    );
+}
+
 #[test]
 fn mesh_shader_entry_registers_allocation_and_exports() {
     use gfx10_translate::translate_mesh_pair_rooted;
     let ms = decode(&words(MESH_TRIANGLE)).unwrap();
     let ps = decode(&words(PS_ATTR0)).unwrap();
-    let t = translate_mesh_pair_rooted(&ms, &ps, [128, 1, 1], 128, 128, None)
+    let t = translate_mesh_pair_rooted(&ms, Some(&ps), [128, 1, 1], 128, 128, None)
         .unwrap_or_else(|e| panic!("{e}"));
     let h = &t.ms_hlsl;
     for expected in [
@@ -1851,13 +1880,13 @@ fn mesh_shader_refusals() {
     assert!(build_ms(&t).unwrap_err().0.contains("no output allocation"));
     // More threads than D3D12 allows, and more outputs than threads.
     assert!(
-        translate_mesh_pair_rooted(&ms, &ps, [256, 1, 1], 128, 128, None)
+        translate_mesh_pair_rooted(&ms, Some(&ps), [256, 1, 1], 128, 128, None)
             .unwrap_err()
             .0
             .contains("D3D12 allows 128")
     );
     assert!(
-        translate_mesh_pair_rooted(&ms, &ps, [64, 1, 1], 128, 128, None)
+        translate_mesh_pair_rooted(&ms, Some(&ps), [64, 1, 1], 128, 128, None)
             .unwrap_err()
             .0
             .contains("from 64 threads")

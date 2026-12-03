@@ -429,7 +429,43 @@ fn a_mesh_shader_without_mesh_facts_is_refused_with_the_reason() {
         )
     };
     assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
-    let (status, mut t) = translate_mesh(&ms, &[]);
+    // An empty mesh shader is invalid; an empty pixel shader is a depth-only pass (below).
+    let (status, mut t) = translate_mesh(&[], &ps);
     assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
     unsafe { bx_shader_free_pair_translation(&mut t) };
+}
+
+/// A mesh-shader pipeline with no pixel shader (a depth-only pass): `ps_bytes` NULL or `ps_len`
+/// 0 gives the mesh shader's HLSL, `ps_key` 0 and no pixel-shader HLSL
+/// (abi/include/bx_shader_bridge.h).
+#[test]
+fn a_mesh_shader_without_a_pixel_shader_translates_alone() {
+    let ms = mesh_container(MESH_TRIANGLE, [128, 1, 1], Some((128, 128)));
+    for null in [true, false] {
+        let mut out = std::mem::MaybeUninit::<BxShaderPairTranslation>::uninit();
+        let empty: [u8; 0] = [];
+        // SAFETY: `ms` is readable, the pixel shader is NULL or empty, `out` is writable.
+        let status = unsafe {
+            bx_shader_translate_mesh_pair_rooted(
+                ms.as_ptr(),
+                ms.len(),
+                if null {
+                    std::ptr::null()
+                } else {
+                    empty.as_ptr()
+                },
+                0,
+                std::ptr::null(),
+                out.as_mut_ptr(),
+            )
+        };
+        // SAFETY: the bridge fills `out` in every case.
+        let mut t = unsafe { out.assume_init() };
+        assert_eq!(status, BX_SHADER_OK, "{}", text(t.reason, t.reason_len));
+        assert_eq!((t.vs_key, t.ps_key), (fnv1a64(&ms), 0));
+        assert!(text(t.vs_hlsl, t.vs_hlsl_len).contains("SetMeshOutputCounts(bx_nv, bx_np);"));
+        assert!(t.ps_hlsl.is_null() && t.ps_hlsl_len == 0);
+        // SAFETY: filled by the bridge and freed once.
+        unsafe { bx_shader_free_pair_translation(&mut t) };
+    }
 }
