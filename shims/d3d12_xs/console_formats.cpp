@@ -3,12 +3,13 @@
  * points that carry a format to the host and are otherwise plain forwarders. See
  * console_formats.h for the formats and the reason.
  *
- * Covered here: the three GetResourceAllocationInfo forms, CreatePlacedResource,
- * CreateReservedResource and the four view-creation methods. Resource descriptions also lose their
- * console layouts and Xbox-only flag bits, and initial states their Xbox-only bits (#770).
- * Committed resources and the placed (X) resources and views translate in committed.cpp and
- * placed_x.cpp. Pipeline-state formats are
- * not translated yet: no console pipeline is created on the host so far.
+ * Covered here: the three GetResourceAllocationInfo forms, the two GetCopyableFootprints forms,
+ * CreatePlacedResource / 1 / 2, CreateReservedResource / 1 / 2, CreateHeap / 1, CreateCommandQueue
+ * / 1 and the four view-creation methods. Resource descriptions also lose their console layouts
+ * and Xbox-only flag bits, heap descriptions their Xbox-only heap flag, queue descriptions their
+ * console priority, and initial states their Xbox-only bits (#770). Committed resources and the
+ * placed (X) resources and views translate in committed.cpp and placed_x.cpp, barriers and copies
+ * in xbox_facade.cpp, pipeline formats in pipelines.cpp and console_pipelines.cpp.
  */
 #include "console_formats.h"
 
@@ -26,13 +27,68 @@ DXGI_FORMAT view_format(ID3D12Resource* host_resource, DXGI_FORMAT format) {
     if (format != DXGI_FORMAT_UNKNOWN || !host_resource) return format;
     return host_resource->GetDesc().Format;
 }
+/* A reserved resource description as the host must see it. A reserved texture on PC must use a
+ * 64 KB swizzle, so the console layout it had becomes that, not UNKNOWN. */
+class ReservedDesc {
+public:
+    const D3D12_RESOURCE_DESC* of(const D3D12_RESOURCE_DESC* desc, const char* where) {
+        const D3D12_RESOURCE_DESC* host = translated_.of_resource(desc, where);
+        if (host && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && static_cast<UINT>(desc->Layout) >= kBxXboxLayoutFirst) {
+            tiled_ = *host;
+            tiled_.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+            host = &tiled_;
+        }
+        return host;
+    }
+
+private:
+    BxHostFormat<D3D12_RESOURCE_DESC> translated_;
+    D3D12_RESOURCE_DESC tiled_{};
+};
+
+/* A heap description without the Xbox-only heap flag. */
+const D3D12_HEAP_DESC* host_heap_desc(const D3D12_HEAP_DESC* desc, D3D12_HEAP_DESC& copy, const char* where) {
+    if (!desc || bx_host_heap_flags(desc->Flags) == desc->Flags) return desc;
+    copy = *desc;
+    copy.Flags = bx_host_heap_flags(desc->Flags, where);
+    return &copy;
+}
+
+/* A command queue description without the console priority bits. */
+const D3D12_COMMAND_QUEUE_DESC* host_queue_desc(const D3D12_COMMAND_QUEUE_DESC* desc, D3D12_COMMAND_QUEUE_DESC& copy,
+                                                const char* where) {
+    if (!desc || bx_host_queue_flags(desc->Flags) == desc->Flags) return desc;
+    copy = *desc;
+    copy.Flags = bx_host_queue_flags(desc->Flags, where);
+    return &copy;
+}
+} // namespace
+
+namespace {
+/* True the first time `value` of `field` is translated at the entry point `where` (a string
+ * literal, so its address names the site). A fixed lock-free table, because barriers translate on
+ * every call: a crowded table, or a hash collision, only leaves a later first translation unlogged. */
+bool first_at_site(const char* where, uint32_t field, uint32_t value) {
+    constexpr size_t kSlots = 1024;
+    static std::atomic<uint64_t> seen[kSlots];
+    uint64_t key = reinterpret_cast<uintptr_t>(where) * 0x9E3779B97F4A7C15ull ^ (static_cast<uint64_t>(field) << 32 | value);
+    key ^= key >> 29;
+    if (key == 0) key = 1;
+    for (size_t i = 0, at = key % kSlots; i < 32; ++i, at = (at + 1) % kSlots) {   // bounded probe
+        uint64_t current = seen[at].load(std::memory_order_relaxed);
+        if (current == key) return false;
+        if (current == 0) {
+            if (seen[at].compare_exchange_strong(current, key)) return true;
+            if (current == key) return false;
+        }
+    }
+    return false;
+}
 } // namespace
 
 void bx_note_console_format(DXGI_FORMAT format, const char* where) {
-    static std::atomic<uint32_t> noted{0};   // one bit per console-only format
     const int f = static_cast<int>(format);
-    const uint32_t bit = 1u << (f >= 189 ? f - 189 + 8 : f - 116);
-    if (noted.fetch_or(bit) & bit) return;
+    if (!first_at_site(where, 0xFF, static_cast<uint32_t>(f))) return;
     char detail[200];
     std::snprintf(detail, sizeof(detail),
                   "console-only format %d is translated for the host (view and clear format %d, resource format %d; first seen in %s)",
@@ -42,11 +98,19 @@ void bx_note_console_format(DXGI_FORMAT format, const char* where) {
 
 void bx_note_xbox_bits(BxXboxField field, UINT before, UINT after, const char* where) {
     if (before == after) return;
-    static const char* const kNames[] = {"layout", "resource flag", "heap flag", "resource state", "command queue flag"};
-    static std::atomic<uint32_t> noted[5] = {};   // one bit per removed bit; per swizzle mode for layouts
+    static const char* const kNames[] = {"layout", "resource flag", "heap flag", "resource state", "command queue flag",
+                                         "resource barrier flag"};
     const int i = static_cast<int>(field);
-    const uint32_t key = field == BxXboxField::Layout ? 1u << (before & 0x1F) : before & ~after;
-    if ((noted[i].fetch_or(key) & key) == key) return;
+    // Logged once per entry point for each console layout (swizzle mode) and each removed bit.
+    if (field == BxXboxField::Layout) {
+        if (!first_at_site(where, i, before & 0x1F)) return;
+    } else {
+        bool first = false;
+        for (uint32_t removed = before & ~after; removed; removed &= removed - 1) {
+            first |= first_at_site(where, i, removed & (0u - removed));
+        }
+        if (!first) return;
+    }
     char detail[224];
     std::snprintf(detail, sizeof(detail),
                   "Xbox-only %s value 0x%x is not passed to the host: 0x%x becomes 0x%x (first seen in %s)", kNames[i],
@@ -79,7 +143,15 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
                                                                 : bx_texture_element_bytes(desc->Format, &block);
         biased = *desc;
         host = bx_xbox_buffer_for_view(device, host, block ? 0 : element, &biased.Buffer.FirstElement, true);
-        biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
+        // The counter is resolved where its pages are now (#866). If it cannot be, the view keeps
+        // the counter's old pages (logged): a view without its counter would be a different view.
+        UINT64 counter_offset = biased.Buffer.CounterOffsetInBytes;
+        if (bx_xbox_resolve_buffer(counter, counter_offset, sizeof(UINT))) {
+            biased.Buffer.CounterOffsetInBytes = counter_offset;
+        } else {
+            bx_xbox_log_unresolved_buffer("CreateUnorderedAccessView kept its counter on the old pages");
+            biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
+        }
         desc = &biased;
     }
     if (host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
@@ -247,18 +319,11 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource(void* self, co
                                                                   D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
                                                                   REFIID riid, void** ppv) {
     BX_D3D_TRACE("XboxDevice", "CreateReservedResource");
-    BxHostFormat<D3D12_RESOURCE_DESC> host_desc;
+    ReservedDesc host_desc;
     BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
-    const D3D12_RESOURCE_DESC* host = host_desc.of_resource(desc, "CreateReservedResource");
-    // A reserved texture on PC must use a 64 KB swizzle; the console layout it had becomes that, not UNKNOWN.
-    D3D12_RESOURCE_DESC tiled{};
-    if (host && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && static_cast<UINT>(desc->Layout) >= kBxXboxLayoutFirst) {
-        tiled = *host;
-        tiled.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
-        host = &tiled;
-    }
     HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateReservedResource(
-        host, bx_host_state(state, "CreateReservedResource"), host_clear.of(clear, "CreateReservedResource"), riid, ppv);
+        host_desc.of(desc, "CreateReservedResource"), bx_host_state(state, "CreateReservedResource"),
+        host_clear.of(clear, "CreateReservedResource"), riid, ppv);
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateReservedResource", hr);
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
@@ -323,6 +388,126 @@ void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D
     bx_xbox_host<ID3D12Device>(self)->CreateDepthStencilView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     bx_xbox_note_target_view(bx_xbox_host_cpu_handle(dest).ptr, host_resource);
     bx_console_dsv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
+}
+
+/* The entry points below were plain generated forwarders before #770 was finished; each passes
+ * the same host-safe description as its older sibling above. */
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue(void* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID riid,
+                                                              void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateCommandQueue");
+    D3D12_COMMAND_QUEUE_DESC copy{};
+    const HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandQueue(host_queue_desc(desc, copy, "CreateCommandQueue"),
+                                                                            bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandQueue", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue1(void* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID creator,
+                                                               REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateCommandQueue1");
+    D3D12_COMMAND_QUEUE_DESC copy{};
+    const HRESULT hr = bx_xbox_host<ID3D12Device9>(self)->CreateCommandQueue1(
+        host_queue_desc(desc, copy, "CreateCommandQueue1"), creator, bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandQueue1", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_heap(void* self, const D3D12_HEAP_DESC* desc, REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateHeap");
+    D3D12_HEAP_DESC copy{};
+    const HRESULT hr =
+        bx_xbox_host<ID3D12Device>(self)->CreateHeap(host_heap_desc(desc, copy, "CreateHeap"), bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateHeap", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_heap1(void* self, const D3D12_HEAP_DESC* desc, ID3D12ProtectedResourceSession* session,
+                                                      REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateHeap1");
+    D3D12_HEAP_DESC copy{};
+    const HRESULT hr = bx_xbox_host<ID3D12Device4>(self)->CreateHeap1(host_heap_desc(desc, copy, "CreateHeap1"),
+                                                                      bx_xbox_unwrap_as(session), bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateHeap1", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+/* The footprints are the host format's and the host layout's (console_formats.h, known limits). */
+void STDMETHODCALLTYPE bx_xbox_device_get_copyable_footprints(void* self, const D3D12_RESOURCE_DESC* desc, UINT first, UINT count,
+                                                              UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts,
+                                                              UINT* rows, UINT64* row_bytes, UINT64* total) {
+    BX_D3D_TRACE("XboxDevice", "GetCopyableFootprints");
+    BxHostFormat<D3D12_RESOURCE_DESC> host;
+    bx_xbox_host<ID3D12Device>(self)->GetCopyableFootprints(host.of_resource(desc, "GetCopyableFootprints"), first, count, base,
+                                                            layouts, rows, row_bytes, total);
+}
+
+void STDMETHODCALLTYPE bx_xbox_device_get_copyable_footprints1(void* self, const D3D12_RESOURCE_DESC1* desc, UINT first, UINT count,
+                                                               UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts,
+                                                               UINT* rows, UINT64* row_bytes, UINT64* total) {
+    BX_D3D_TRACE("XboxDevice", "GetCopyableFootprints1");
+    BxHostFormat<D3D12_RESOURCE_DESC1> host;
+    bx_xbox_host<ID3D12Device8>(self)->GetCopyableFootprints1(host.of_resource(desc, "GetCopyableFootprints1"), first, count, base,
+                                                              layouts, rows, row_bytes, total);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource1(void* self, ID3D12Heap* heap, UINT64 offset,
+                                                                 const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES state,
+                                                                 const D3D12_CLEAR_VALUE* clear, REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreatePlacedResource1");
+    BxHostFormat<D3D12_RESOURCE_DESC1> host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    const HRESULT hr = bx_xbox_host<ID3D12Device8>(self)->CreatePlacedResource1(
+        bx_xbox_unwrap_as<ID3D12Heap>(heap), offset, host_desc.of_resource(desc, "CreatePlacedResource1"),
+        bx_host_state(state, "CreatePlacedResource1"), host_clear.of(clear, "CreatePlacedResource1"), bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreatePlacedResource1", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource2(void* self, ID3D12Heap* heap, UINT64 offset,
+                                                                 const D3D12_RESOURCE_DESC1* desc, D3D12_BARRIER_LAYOUT layout,
+                                                                 const D3D12_CLEAR_VALUE* clear, UINT32 formats,
+                                                                 DXGI_FORMAT* castable, REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreatePlacedResource2");
+    BxHostFormat<D3D12_RESOURCE_DESC1> host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    BxHostFormats host_castable;
+    const HRESULT hr = bx_xbox_host<ID3D12Device10>(self)->CreatePlacedResource2(
+        bx_xbox_unwrap_as<ID3D12Heap>(heap), offset, host_desc.of_resource(desc, "CreatePlacedResource2"), layout,
+        host_clear.of(clear, "CreatePlacedResource2"), formats, host_castable.of(formats, castable, "CreatePlacedResource2"),
+        bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreatePlacedResource2", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource1(void* self, const D3D12_RESOURCE_DESC* desc,
+                                                                   D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                                   ID3D12ProtectedResourceSession* session, REFIID riid,
+                                                                   void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateReservedResource1");
+    ReservedDesc host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    const HRESULT hr = bx_xbox_host<ID3D12Device4>(self)->CreateReservedResource1(
+        host_desc.of(desc, "CreateReservedResource1"), bx_host_state(state, "CreateReservedResource1"),
+        host_clear.of(clear, "CreateReservedResource1"), bx_xbox_unwrap_as(session), bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateReservedResource1", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
+}
+
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource2(void* self, const D3D12_RESOURCE_DESC* desc,
+                                                                   D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE* clear,
+                                                                   ID3D12ProtectedResourceSession* session, UINT32 formats,
+                                                                   DXGI_FORMAT* castable, REFIID riid, void** ppv) {
+    BX_D3D_TRACE("XboxDevice", "CreateReservedResource2");
+    ReservedDesc host_desc;
+    BxHostFormat<D3D12_CLEAR_VALUE> host_clear;
+    BxHostFormats host_castable;
+    const HRESULT hr = bx_xbox_host<ID3D12Device10>(self)->CreateReservedResource2(
+        host_desc.of(desc, "CreateReservedResource2"), layout, host_clear.of(clear, "CreateReservedResource2"),
+        bx_xbox_unwrap_as(session), formats, host_castable.of(formats, castable, "CreateReservedResource2"),
+        bx_xbox_host_riid(riid), ppv);
+    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateReservedResource2", hr);
+    return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
 } // extern "C"

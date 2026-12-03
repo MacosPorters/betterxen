@@ -1626,9 +1626,7 @@ bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESO
     return true;
 }
 
-namespace {
-
-bool resolve_copy_buffer(ID3D12Resource*& host, UINT64& offset, UINT64 bytes, ID3D12Resource* exclude) {
+bool bx_xbox_resolve_buffer(ID3D12Resource*& host, UINT64& offset, UINT64 bytes, ID3D12Resource* exclude) {
     if (!host || !bx_unified_enabled()) return true;
     uint64_t title_va;
     {
@@ -1645,14 +1643,21 @@ bool resolve_copy_buffer(ID3D12Resource*& host, UINT64& offset, UINT64 bytes, ID
     }
     // A remap leaves the original host resource on the old pages. Look up the
     // current mapping for this region without holding the shadow lock.
-    return bx_unified_cover(title_va, bytes, 0, false, &host, &offset, exclude);
+    ID3D12Resource* cover = nullptr;
+    uint64_t at = 0;
+    if (!bx_unified_cover(title_va, bytes, 0, false, &cover, &at, exclude)) return false;
+    host = cover;
+    offset = at;
+    return true;
 }
+
+namespace {
 
 void record_buffer_copy(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, UINT64 dst_offset,
                         ID3D12Resource* src, UINT64 src_offset, UINT64 bytes) {
     if (!bytes) return;
-    if (!resolve_copy_buffer(src, src_offset, bytes, dst) ||
-        !resolve_copy_buffer(dst, dst_offset, bytes, src)) {
+    if (!bx_xbox_resolve_buffer(src, src_offset, bytes, dst) ||
+        !bx_xbox_resolve_buffer(dst, dst_offset, bytes, src)) {
         static std::atomic<uint64_t> failures{0};
         uint64_t total;
         if (sampled(failures, &total)) {
@@ -1752,14 +1757,14 @@ void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
         });
     }
     if (!hit) return;
-    // The buffer still shows the pages it was made over. Views of it and memory bound by address
-    // and buffer copies recorded after the remap resolve the pages now there (bx_unified_cover).
+    // The buffer still shows the pages it was made over. Views of it, memory bound by address and
+    // commands recorded after the remap that name it resolve the pages now there (bx_unified_cover).
     const uint64_t before = total.fetch_add(hit), after = before + hit;
     if (before == 0 || (after ^ before) > before) {
         char detail[300];
         std::snprintf(detail, sizeof(detail),
                       "the title mapped other pages at 0x%llx..0x%llx under %zu shared placed buffer(s) (first 0x%llx, %llu bytes); "
-                      "their host buffers keep the pages they were made over (views, bound memory and buffer copies recorded "
+                      "their host buffers keep the pages they were made over (views, bound memory and commands recorded "
                       "from now on use the new pages); total=%llu",
                       static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), hit,
                       static_cast<unsigned long long>(first_va), static_cast<unsigned long long>(first_size),
