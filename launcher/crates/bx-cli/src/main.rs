@@ -1390,6 +1390,10 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 let seconds: u64 = args[i + 1]
                     .parse()
                     .map_err(|_| "--stall-grace needs a whole number of seconds")?;
+                // At most a day: the grace is added to the current time when a stall is reported.
+                if seconds > 86_400 {
+                    return Err("--stall-grace is at most 86400 seconds".into());
+                }
                 stall_grace = Duration::from_secs(seconds);
                 i += 2;
             }
@@ -2834,6 +2838,7 @@ mod tests {
         .unwrap();
         assert_eq!(run.timeout, Some(Duration::from_secs(30)));
         assert_eq!(run.stall_grace, supervise::STALL_GRACE);
+        assert!(parse_run_args(&args(&["--exe", "a.exe", "--stall-grace", "86401"])).is_err());
         let longer = parse_run_args(&args(&["--exe", "a.exe", "--stall-grace", "90"])).unwrap();
         assert_eq!(longer.stall_grace, Duration::from_secs(90));
         assert_eq!(run.backend.as_deref(), Some("dxmt"));

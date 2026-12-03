@@ -312,7 +312,8 @@ fn supervise_stopping(
                     if stalled.is_none() && marker.exists() {
                         let now = Instant::now();
                         stalled = Some(now);
-                        deadline = deadline.max(now + stopping.stall_grace);
+                        deadline =
+                            deadline.max(now.checked_add(stopping.stall_grace).unwrap_or(deadline));
                         note(
                             "stop_guest_stalled",
                             &format!(
