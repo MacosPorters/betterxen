@@ -24,7 +24,7 @@ uint64_t bx_title_memory_readable_extent(uint64_t address, uint64_t limit);
 enum class BxTitleCopy : unsigned {
     ShadowCreate,   // a placed or bound buffer's host copy, filled once when it is made
     BoundRefresh,   // VB/IB/root ranges bound from title memory, copied again at every submit
-    MappedSync,     // buffers the title keeps mapped, copied whole at every submit
+    MappedSync,     // pages the CPU changed in buffers the title keeps mapped, at every submit and Map
     MapRead,        // host to title, for the read range of a Map
     UnmapWrite,     // title to host, for the written range of an Unmap
     TextureUpload,  // texture contents read from title memory for a translated draw

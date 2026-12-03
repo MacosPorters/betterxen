@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -22,13 +23,43 @@ constexpr DWORD kDrainLimitMs = 10000;
 /* How long submissions already past the check get to return from the host. */
 constexpr DWORD kInflightLimitMs = 5000;
 
+/* How long after the stop request a drain that has not finished counts as a stall, even when a host
+ * call of the drain itself does not return. */
+constexpr DWORD kStallReportMs = kInflightLimitMs + kDrainLimitMs + 2000;
+
 std::atomic<bool> g_stopping{false};
+std::atomic<bool> g_stall_reported{false};
 std::atomic<int> g_inflight{0};
 std::mutex g_queues_lock;
 std::vector<ID3D12CommandQueue*> g_queues;   // one reference each, kept for the process
 std::string g_stop_file;
 
 void log_line(bx_log_level_t level, const char* detail) { bx_log_emit(level, "d3d12_xs", "stop_request", detail); }
+
+/* Tells the launcher the GPU is stalled (#823): creates BX_STOP_FILE + ".stalled", holding
+ * `detail`. bx-cli then waits longer before any signal, so the title's own hang watchdog can end
+ * the process instead of a kill that leaves it stuck exiting. Returns whether the file was made. */
+bool report_stall(const char* detail) {
+    const std::string marker = g_stop_file + kStallSuffix;
+    HANDLE file = CreateFileA(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, detail, static_cast<DWORD>(std::strlen(detail)), &written, nullptr) &&
+                    WriteFile(file, "\n", 1, &written, nullptr);
+    CloseHandle(file);
+    return ok;
+}
+
+/* Logs that the stop is left to the launcher, after telling it the GPU is stalled. Once. */
+void leave_stalled(const char* what) {
+    if (g_stall_reported.exchange(true)) return;
+    const bool told = report_stall(what);
+    char detail[320];
+    std::snprintf(detail, sizeof(detail), "%s: the GPU is stalled; the stop is left to the launcher (%s)", what,
+                  told ? "stall reported in the stop file's .stalled marker"
+                       : "cannot create the .stalled marker; the launcher will not wait longer");
+    log_line(BX_LOG_WARN, detail);
+}
 
 /* Waits for every remembered queue to finish its work. Returns how many did not, in time. */
 int drain(char* detail, size_t detail_size) {
@@ -76,30 +107,41 @@ int drain(char* detail, size_t detail_size) {
     return failed;
 }
 
+/* Reports a stall when the drain has not decided in time, also when a host call of the drain
+ * never returns. A drain that finishes later still ends the process. */
+DWORD WINAPI stall_deadline(void*) {
+    Sleep(kStallReportMs);
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "the drain did not finish within %lu ms of the stop request",
+                  static_cast<unsigned long>(kStallReportMs));
+    leave_stalled(detail);
+    return 0;
+}
+
 DWORD WINAPI watch(void*) {
     while (GetFileAttributesA(g_stop_file.c_str()) == INVALID_FILE_ATTRIBUTES) Sleep(kPollMs);
     g_stopping.store(true);
     log_line(BX_LOG_INFO, "stop requested by the launcher: no further submissions; draining the host queues");
+    if (HANDLE timer = CreateThread(nullptr, 0, stall_deadline, nullptr, 0, nullptr)) CloseHandle(timer);
     const ULONGLONG inflight_deadline = GetTickCount64() + kInflightLimitMs;
     while (g_inflight.load() > 0 && GetTickCount64() < inflight_deadline) Sleep(1);
     char detail[192];
     if (g_inflight.load() > 0) {
-        std::snprintf(detail, sizeof(detail),
-                      "%d submission(s) still inside the host after %lu ms; the GPU is not drained, the stop is left to the launcher",
-                      g_inflight.load(), static_cast<unsigned long>(kInflightLimitMs));
-        log_line(BX_LOG_WARN, detail);
+        std::snprintf(detail, sizeof(detail), "%d submission(s) still inside the host after %lu ms", g_inflight.load(),
+                      static_cast<unsigned long>(kInflightLimitMs));
+        leave_stalled(detail);
         return 0;
     }
     char drained[128];
     if (drain(drained, sizeof(drained)) != 0) {
-        std::snprintf(detail, sizeof(detail), "%s: the GPU is stalled; the stop is left to the launcher", drained);
-        log_line(BX_LOG_WARN, detail);
+        leave_stalled(drained);
         return 0;
     }
     std::snprintf(detail, sizeof(detail), "%s: no GPU work left; ending the process (exit %u)", drained, kStopExitCode);
     log_line(BX_LOG_INFO, detail);
     // TerminateProcess, not ExitProcess: the title's threads may hold locks or wait for work that
     // was dropped, and DLL detach would run the title's and the host's teardown on top of them.
+    g_stall_reported.store(true);   // no stall report from here on
     TerminateProcess(GetCurrentProcess(), kStopExitCode);
     return 0;
 }
