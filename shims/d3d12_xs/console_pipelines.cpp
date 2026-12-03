@@ -733,7 +733,13 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
     for (size_t i = 0; i < stage_offsets.size(); ++i) {
         D3D12_SHADER_BYTECODE code{};
         std::memcpy(&code, &stream[stage_offsets[i]], sizeof(code));
-        if (!code.pShaderBytecode || !code.BytecodeLength) continue;
+        if (!code.pShaderBytecode || !code.BytecodeLength) {
+            // An empty PS subobject ({pointer, 0} or {NULL, 0}): no pixel shader. Its place is kept so
+            // the host stream gets an empty bytecode there, not the title's pointer (which the host
+            // may read, and which may not outlive this call).
+            if (std::strcmp(stage_names[i], "PS") == 0) p->ps_at = stage_offsets[i];
+            continue;
+        }
         const auto* bytes = static_cast<const uint8_t*>(code.pShaderBytecode);
         if (std::strcmp(stage_names[i], "VS") == 0) {
             if (p->is_mesh) unsupported = "a mesh shader beside a vertex shader";
@@ -760,8 +766,10 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         std::memcpy(&host_root, &stream[root_offset], sizeof(host_root));
         return bx_console_compute_pipeline_create(device, host_root, cs_bytecode);
     }
-    if (!unsupported && (has_cs || p->vs_code.empty() || p->ps_code.empty())) {
-        unsupported = p->is_mesh ? "a mesh shader without a pixel shader" : "no vertex/pixel pair";
+    // A mesh pipeline without a pixel shader is a depth-only pass: the mesh shader alone is
+    // translated and the host pipeline has no pixel shader (bx_shader_translate_mesh_pair_rooted).
+    if (!unsupported && (has_cs || p->vs_code.empty() || (p->ps_code.empty() && !p->is_mesh))) {
+        unsupported = "no vertex/pixel pair";
     }
     const size_t so_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT);
     if (so_at != SIZE_MAX) {
@@ -960,8 +968,9 @@ void prepare(BxConsolePipeline* p) {
     if (status == BX_SHADER_OK) {
         const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);
         const uint64_t before = g_compiled.load();
+        const bool depth_only = p->is_mesh && p->ps_code.empty();   // no pixel shader to compile
         const bool compiled = compile(out.vs_hlsl, out.vs_hlsl_len, p->is_mesh ? CompileStage::Mesh : CompileStage::Vertex, p->vs_dxil, why) &&
-                              compile(out.ps_hlsl, out.ps_hlsl_len, CompileStage::Pixel, p->ps_dxil, why);
+                              (depth_only || compile(out.ps_hlsl, out.ps_hlsl_len, CompileStage::Pixel, p->ps_dxil, why));
         unsigned fetch = 0;
         bool fetched = false;
         for (size_t at = 0; compiled && at < layout.size();) {
@@ -1128,9 +1137,9 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
     if (found != p->variants.end()) return found->second;
     std::vector<uint8_t> stream = p->stream;
     const D3D12_SHADER_BYTECODE vs{p->vs_dxil.data(), p->vs_dxil.size()};
-    const D3D12_SHADER_BYTECODE ps{p->ps_dxil.data(), p->ps_dxil.size()};
+    const D3D12_SHADER_BYTECODE ps = p->ps_dxil.empty() ? D3D12_SHADER_BYTECODE{} : D3D12_SHADER_BYTECODE{p->ps_dxil.data(), p->ps_dxil.size()};
     std::memcpy(&stream[p->vs_at], &vs, sizeof(vs));
-    std::memcpy(&stream[p->ps_at], &ps, sizeof(ps));
+    if (p->ps_at != SIZE_MAX) std::memcpy(&stream[p->ps_at], &ps, sizeof(ps));   // none in a depth-only mesh pass
     if (p->layout_at != SIZE_MAX && !p->is_mesh) {
         const D3D12_INPUT_LAYOUT_DESC layout{p->elements.data(), static_cast<UINT>(p->elements.size())};
         std::memcpy(&stream[p->layout_at], &layout, sizeof(layout));
