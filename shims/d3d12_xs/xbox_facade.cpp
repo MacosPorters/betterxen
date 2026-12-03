@@ -358,27 +358,64 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
     D3D12_RESOURCE_BARRIER inline_copy[kInline];
     D3D12_RESOURCE_BARRIER* copy = count <= kInline ? inline_copy : new (std::nothrow) D3D12_RESOURCE_BARRIER[count];
     if (!copy) return 0;
+    // The console's states and barrier flags carry Xbox-only bits (console_formats.h); the host
+    // gets the PC part. A transition whose two states differ only in those bits is a console
+    // compression barrier with no host meaning, and is left out rather than passed as a
+    // transition to the state the resource is already in.
+    UINT kept = 0;
     for (UINT i = 0; i < count; ++i) {
-        copy[i] = barriers[i];
-        switch (copy[i].Type) {
+        D3D12_RESOURCE_BARRIER& b = copy[kept];
+        b = barriers[i];
+        b.Flags = bx_host_barrier_flags(b.Flags, "ResourceBarrier");
+        switch (b.Type) {
         case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-            copy[i].Transition.pResource = bx_xbox_unwrap_as(copy[i].Transition.pResource);
-            bx_xbox_note_resource_use(copy[i].Transition.pResource, 2);
+            b.Transition.pResource = bx_xbox_unwrap_as(b.Transition.pResource);
+            bx_xbox_note_resource_use(b.Transition.pResource, 2);
+            b.Transition.StateBefore = bx_host_state(b.Transition.StateBefore, "ResourceBarrier");
+            b.Transition.StateAfter = bx_host_state(b.Transition.StateAfter, "ResourceBarrier");
+            if (b.Transition.StateBefore == b.Transition.StateAfter &&
+                barriers[i].Transition.StateBefore != barriers[i].Transition.StateAfter) {
+                static std::atomic<uint64_t> dropped{0};
+                const uint64_t k = ++dropped;
+                if ((k & (k - 1)) == 0) {
+                    char detail[200];
+                    std::snprintf(detail, sizeof(detail),
+                                  "a transition 0x%x -> 0x%x differs only in Xbox-only state bits and is not passed to the "
+                                  "host; total=%llu",
+                                  static_cast<unsigned>(barriers[i].Transition.StateBefore),
+                                  static_cast<unsigned>(barriers[i].Transition.StateAfter), static_cast<unsigned long long>(k));
+                    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "xbox_transition_dropped", detail);
+                }
+                // UAV -> UAV with Xbox bits: the title may rely on it to order its unordered-access
+                // writes, so a UAV barrier on the resource takes its place (the begin half of a
+                // split pair is dropped; its end half carries the barrier).
+                if ((b.Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
+                    !(b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) {
+                    ID3D12Resource* resource = b.Transition.pResource;
+                    b = D3D12_RESOURCE_BARRIER{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    b.UAV.pResource = resource;
+                    break;
+                }
+                continue;
+            }
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-            copy[i].Aliasing.pResourceBefore = bx_xbox_unwrap_as(copy[i].Aliasing.pResourceBefore);
-            copy[i].Aliasing.pResourceAfter = bx_xbox_unwrap_as(copy[i].Aliasing.pResourceAfter);
+            b.Aliasing.pResourceBefore = bx_xbox_unwrap_as(b.Aliasing.pResourceBefore);
+            b.Aliasing.pResourceAfter = bx_xbox_unwrap_as(b.Aliasing.pResourceAfter);
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_UAV:
-            copy[i].UAV.pResource = bx_xbox_unwrap_as(copy[i].UAV.pResource);
-            bx_xbox_note_resource_use(copy[i].UAV.pResource, 2);
+            b.UAV.pResource = bx_xbox_unwrap_as(b.UAV.pResource);
+            bx_xbox_note_resource_use(b.UAV.pResource, 2);
             break;
         default:
             break;
         }
+        ++kept;
     }
+    count = kept;
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    list->ResourceBarrier(count, copy);
+    if (count) list->ResourceBarrier(count, copy);
     // After barriers that name a buffer over title memory, or every UAV: one aliasing barrier
     // with no resources (xbox_facade.h), in a call of its own so the host handles the title's
     // barriers as before.
@@ -407,15 +444,24 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_texture_region(void* self, const D3D12_
         d.pResource = bx_xbox_unwrap_as(d.pResource);
         bx_xbox_texture_memory_for_write(d.pResource);
         bx_xbox_note_resource_use(d.pResource, 8);
-        // The buffer side names a buffer with an offset (xbox_facade.h, bx_xbox_buffer_bias).
-        if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) d.PlacedFootprint.Offset += bx_xbox_buffer_bias(d.pResource);
+        // The footprint's format reaches the host as a PC format (console_formats.h); its offset
+        // is resolved below with the buffer (bx_xbox_resolve_footprint).
+        if (d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            d.PlacedFootprint.Footprint.Format = bx_host_format(d.PlacedFootprint.Footprint.Format, "CopyTextureRegion");
+        }
     }
     if (src) {
         s = *src;
         s.pResource = bx_xbox_unwrap_as(s.pResource);
         bx_xbox_note_resource_use(s.pResource, 8);
-        if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) s.PlacedFootprint.Offset += bx_xbox_buffer_bias(s.pResource);
+        // The footprint's format reaches the host as a PC format (console_formats.h); its offset
+        // is resolved below with the buffer (bx_xbox_resolve_footprint).
+        if (s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            s.PlacedFootprint.Footprint.Format = bx_host_format(s.PlacedFootprint.Footprint.Format, "CopyTextureRegion");
+        }
     }
+    // The buffer side names a buffer with an offset, resolved where its pages are now (#866).
+    if ((dst && !bx_xbox_resolve_footprint(d, s.pResource)) || (src && !bx_xbox_resolve_footprint(s, d.pResource))) return;
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyTextureRegion(dst ? &d : nullptr, x, y, z, src ? &s : nullptr, box);
 }
 

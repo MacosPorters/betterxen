@@ -7,9 +7,10 @@
  *   - bound_refresh: a vertex buffer bound from plain title memory (VirtualAlloc, no Direct3D
  *     resource) is copied to its host buffer at every submission of the list that binds it, so
  *     after N submissions of a 64 KiB binding the total is N x 64 KiB;
- *   - mapped_sync: a committed UPLOAD buffer the title keeps mapped is copied whole at every
- *     submission: each submission while a 4 KiB buffer stays mapped adds the same amount, at least
- *     4 KiB (the shim copies the console allocation behind it); after Unmap the total stops growing.
+ *   - mapped_sync: a committed UPLOAD buffer the title keeps mapped sends the pages the CPU wrote
+ *     since the last copy at every submission (#782): the test writes all 4 KiB of the buffer once
+ *     after Map, so submission 1 adds exactly 4096, submission 2 (nothing written) adds nothing,
+ *     and after Unmap the total stops growing.
  * Expected values come from these sizes and submission counts, not from the shim.
  *
  * Both are the copy path. Unified title memory (ADR 0011, on by default since ADR 0012) shares
@@ -197,6 +198,7 @@ int main() {
     const D3D12_RANGE nothing_read{0, 0};
     hr = slot<MapFn>(upload, kResMap)(upload, 0, &nothing_read, &mapped);
     CHECK(hr == S_OK && mapped, "upload Map hr=0x%08lx", static_cast<unsigned long>(hr));
+    if (mapped) std::memset(mapped, 0x3C, static_cast<size_t>(kUploadBytes));   // every byte of the buffer, once
     submit();
     submit();
     // Submissions 3 and 4: unmapped, with nothing written.
@@ -214,11 +216,10 @@ int main() {
     }
     const long long sync1 = counter(log, 1, "mapped_sync"), sync2 = counter(log, 2, "mapped_sync");
     const long long sync4 = counter(log, 4, "mapped_sync");
-    // The whole buffer is copied each time: at least its 4 KiB width (the shim copies its console
-    // allocation, which may be larger), and the same amount at each submission while it is mapped.
-    CHECK(sync1 >= static_cast<long long>(kUploadBytes) && sync2 - sync1 == sync1,
-          "each submission while the buffer is mapped adds the same amount, at least 4096, to mapped_sync (%lld, %lld)",
-          sync1, sync2);
+    // What the CPU wrote is sent once: the buffer's 4 KiB at submission 1, nothing at submission 2.
+    CHECK(sync1 == static_cast<long long>(kUploadBytes), "submission 1 sends the 4096 bytes written after Map (mapped_sync=%lld)",
+          sync1);
+    CHECK(sync2 == sync1, "submission 2 sends nothing: no page changed since (%lld -> %lld)", sync1, sync2);
     CHECK(sync4 == sync2, "unmapped, the buffer is no longer copied at submit (%lld -> %lld)", sync2, sync4);
     CHECK(counter(log, 3, "bound_refresh") == -1, "no record at submission 3 (logged at powers of two)");
 

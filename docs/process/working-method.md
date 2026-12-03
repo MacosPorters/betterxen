@@ -1,6 +1,6 @@
 # Working Method: Run, Fix, Pull Request
 
-**Status: in effect since 2026-11-29** (#662), together with [AGENTS.md §0](../../AGENTS.md). The pinned ladder issue is #663.
+**Status: in effect since 2026-11-29** (#662), together with [AGENTS.md §0](../../AGENTS.md). The ladder is [docs/ladder.md](../ladder.md) (it was the pinned issue #663, then #724).
 
 BetterXen is built by collaborators who each have the project-authorized target build, the GDK and the target build's Ghidra results, and who work by pointing a coding agent at this repository and saying **"work"**. This document answers one question for an agent that has just been told to work: *what is the single most useful thing to do now, and how do I do it without colliding with the other agents?*
 
@@ -44,7 +44,7 @@ The [roadmap](../roadmap.md) is a ladder of stages the target build reaches: **B
 | --- | --- |
 | A blocker someone is fixing | An open pull request titled with its signature (a draft while in progress) |
 | A blocker someone found and could not finish | A **handoff issue** (label `handoff`, plus `stage: <name>`) |
-| The current stage and its latest gate result | The pinned **ladder issue** (label `ladder`) |
+| The current stage and its latest gate result | [docs/ladder.md](../ladder.md) |
 | What needs a person | Label `needs-human` |
 | Rules | AGENTS.md and this document, changed by pull request |
 
@@ -74,7 +74,7 @@ AGENTS.md §0 has the binding version. In short, in strict order:
 3. **Then review.** The oldest open, non-draft pull request from *another* person that has no current review. Merge it if it is approved, green and not your person's. Review comes before new work because unreviewed work is worth nothing to the next run.
 4. **Then a handoff issue** of the current stage that no pull request covers.
 5. **Then run the build** and fix the first thing it stops on that no open pull request covers.
-6. **If the run stops on nothing,** make the stage's ten-run gate check and post it on the ladder issue with `needs-human`.
+6. **If the run stops on nothing,** make the stage's ten-run gate check and record it in [docs/ladder.md](../ladder.md) by pull request; if it passes, label that pull request `needs-human`.
 
 An agent stops and labels `needs-human` whenever it meets a decision that is not its to make: a decision gate, a licence or provenance question, a rule change, or two sources of truth that disagree.
 
@@ -151,6 +151,11 @@ It ends with a ten-run summary and a list of **signatures**, the strings pull re
 - a stack sample of every thread when the log goes silent for 10 s.
 
 The exit status is decoded first, as the low byte of the Windows exit code (148 = integer division by zero, 3 = breakpoint). Every GPU workload takes `scripts/gpu-lock.sh`.
+
+**How a run is stopped** (#823). A process killed while its GPU work is stuck can stay in the kernel's exit until reboot, holding wired GPU memory, so `bx-cli run` never kills first:
+- on `--timeout` or a signal it creates the guest's stop-request file (`BX_STOP_FILE`) and waits up to 20 s. `d3d12_xs` drops further submissions, drains its queues and ends the process with 143;
+- a queue that does not drain within 10 s is a GPU stall. `d3d12_xs` then creates `<BX_STOP_FILE>.stalled` (at the latest 17 s after the request, even if a host call of the drain does not return) and leaves the stop to the launcher. The launcher waits `--stall-grace` seconds (60 by default) from that report for the guest to end itself (a title's hang watchdog ends it 30–40 s after rendering stops) and sends no signal before that. The run log gets `bx_cli` events `stop_guest_stalled`, then `stop_stall_ended` or `stop_stall_grace_expired`;
+- only a guest still running after that gets SIGTERM, and SIGKILL 5 s later.
 
 **What exists today** (#664): `bx-cli report <log.jsonl>...` produces the per-run report and the summary with signatures from run logs, and `bx-cli run` records how each run ended. Not yet in the launcher: the offline runner, per-session bottles, the machine-wide lock, thread stacks on a stall, and stall detection itself (frames are logged at powers of two, so a log cannot yet tell a stall from slow presentation). The machine-wide GPU lock exists as `scripts/gpu-lock.sh`; stall sampling and exit-status decoding are still done by the run script and by hand.
 

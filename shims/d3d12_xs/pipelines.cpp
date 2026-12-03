@@ -26,6 +26,7 @@
 #include "shader_gate.h"
 
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -333,6 +334,44 @@ D3D12_PRIMITIVE_TOPOLOGY_TYPE host_topology_type(D3D12_PRIMITIVE_TOPOLOGY_TYPE t
     return type > D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE : type;
 }
 
+/* Console-only formats in a pipeline's vertex input (console_formats.h). When one is present the
+   elements are copied into `host` and `layout` points at the copy, which must outlive the host call. */
+void host_input_layout(D3D12_INPUT_LAYOUT_DESC& layout, std::vector<D3D12_INPUT_ELEMENT_DESC>& host, const char* where) {
+    if (!layout.pInputElementDescs) return;
+    bool console = false;
+    for (UINT k = 0; k < layout.NumElements && !console; ++k) console = bx_is_console_only_format(layout.pInputElementDescs[k].Format);
+    if (!console) return;
+    host.assign(layout.pInputElementDescs, layout.pInputElementDescs + layout.NumElements);
+    for (D3D12_INPUT_ELEMENT_DESC& e : host) e.Format = bx_host_format(e.Format, where);
+    layout.pInputElementDescs = host.data();
+}
+
+/* Console-only formats in a stream's render-target, depth-stencil and vertex-input subobjects. */
+void host_stream_formats(std::vector<uint8_t>& stream, std::vector<D3D12_INPUT_ELEMENT_DESC>& elements) {
+    constexpr const char* kWhere = "CreatePipelineState";
+    const size_t rt_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
+    if (rt_at != SIZE_MAX) {
+        D3D12_RT_FORMAT_ARRAY formats{};
+        std::memcpy(&formats, &stream[rt_at], sizeof(formats));
+        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_format(f, kWhere);
+        std::memcpy(&stream[rt_at], &formats, sizeof(formats));
+    }
+    const size_t ds_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
+    if (ds_at != SIZE_MAX) {
+        DXGI_FORMAT depth{};
+        std::memcpy(&depth, &stream[ds_at], sizeof(depth));
+        depth = bx_host_format(depth, kWhere);
+        std::memcpy(&stream[ds_at], &depth, sizeof(depth));
+    }
+    const size_t layout_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+    if (layout_at != SIZE_MAX) {
+        D3D12_INPUT_LAYOUT_DESC layout{};
+        std::memcpy(&layout, &stream[layout_at], sizeof(layout));
+        host_input_layout(layout, elements, kWhere);
+        std::memcpy(&stream[layout_at], &layout, sizeof(layout));
+    }
+}
+
 HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppv) {
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = nullptr;
@@ -346,6 +385,10 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "HS", desc->HS, admitted.HS);
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "GS", desc->GS, admitted.GS);
     admitted.PrimitiveTopologyType = host_topology_type(desc->PrimitiveTopologyType);
+    for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_format(f, "CreateGraphicsPipelineState");
+    admitted.DSVFormat = bx_host_format(admitted.DSVFormat, "CreateGraphicsPipelineState");
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
+    host_input_layout(admitted.InputLayout, elements, "CreateGraphicsPipelineState");
     if (SUCCEEDED(hr)) hr = device->CreateGraphicsPipelineState(&admitted, riid, ppv);
     if (FAILED(hr)) return refused(device, hr, "graphics", riid, ppv);
     bx_xbox_rect_pipeline_created(static_cast<ID3D12PipelineState*>(*ppv), desc->InputLayout.pInputElementDescs,
@@ -390,6 +433,8 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         type = host_topology_type(type);
         std::memcpy(&stream[topology_at], &type, sizeof(type));
     }
+    std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host vertex input, when it had console formats
+    host_stream_formats(stream, elements);
     // copy_stream renumbered the stream for the host and may have dropped Xbox-only records.
     const D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     // The shader gate refused a stage: console code. The pair is kept for its first draw.
@@ -750,6 +795,15 @@ bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSi
     const bool shared = bx_xbox_unified_buffer(arguments, nullptr, nullptr, nullptr) ||
                         (count && bx_xbox_unified_buffer(count, nullptr, nullptr, nullptr));
     if (!shared) return false;
+    // BX_INDIRECT_COPY=0 lets the host read the arguments where they are, to measure the host's own
+    // behaviour for a report upstream (#824). Not for runs: the target build stalls without the copy.
+    static const bool copy = [] {
+        char v[4] = {};
+        const bool off = GetEnvironmentVariableA("BX_INDIRECT_COPY", v, sizeof(v)) > 0 && v[0] == '0';
+        if (off) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "indirect_arguments", "BX_INDIRECT_COPY=0: the host reads arguments in title memory directly");
+        return !off;
+    }();
+    if (!copy) return false;
     const UINT stride = signature_stride(signature);
     if (!stride) return false;
     const uint64_t bytes = static_cast<uint64_t>(stride) * max_commands;
@@ -757,14 +811,30 @@ bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSi
     ID3D12Resource* ring = nullptr;
     uint64_t base = 0;
     if (!ring_slot(list, count ? count_at + sizeof(UINT) : bytes, &ring, &base)) return false;
+    // Both buffers are resolved where their pages are now (#866); the copy of the arguments stops
+    // at the end of the title's buffer (a count may limit the commands to those it holds).
+    UINT64 copied = bytes;
+    D3D12_RESOURCE_DESC desc{};
+    if (bx_xbox_unified_buffer(arguments, nullptr, &desc, nullptr) && arguments_offset < desc.Width &&
+        copied > desc.Width - arguments_offset) {
+        copied = desc.Width - arguments_offset;
+    }
+    if (!bx_xbox_resolve_buffer(arguments, arguments_offset, copied) ||
+        (count && !bx_xbox_resolve_buffer(count, count_offset, sizeof(UINT)))) {
+        bx_xbox_log_unresolved_buffer("ExecuteIndirect skipped");
+        return true;
+    }
     // The arguments may have been written through another host buffer over the same title memory
     // since the title's last barrier (xbox_facade.h, bx_xbox_alias_barriers).
     if (bx_xbox_alias_barriers()) bx_xbox_record_alias_barrier(list, BxAliasSite::BeforeIndirectCopy);
     // The ring is COMMON between commands: the copies promote it to COPY_DEST.
-    list->CopyBufferRegion(ring, base, arguments, arguments_offset + bx_xbox_buffer_bias(arguments), bytes);
-    if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset + bx_xbox_buffer_bias(count), sizeof(UINT));
+    list->CopyBufferRegion(ring, base, arguments, arguments_offset, copied);
+    if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset, sizeof(UINT));
     transition(list, ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    list->ExecuteIndirect(signature, max_commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
+    // Only whole commands that were copied run: the rest of the slot holds an earlier call's
+    // arguments (a title naming commands past its buffer is invalid input; review of #871).
+    const UINT commands = static_cast<UINT>(std::min<uint64_t>(max_commands, copied / stride));
+    list->ExecuteIndirect(signature, commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
     transition(list, ring, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
     static std::atomic<uint64_t> n{0};
     const uint64_t k = ++n;
