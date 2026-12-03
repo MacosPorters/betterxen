@@ -156,13 +156,25 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
     ID3D12DescriptorHeap* host = nullptr;
     // A shader-visible CBV/SRV/UAV heap gets a ring of host descriptors past the title's, for the
     // array slices of translated draws that index their tables (console_descriptors.cpp).
-    const UINT ring = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-                              (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
-                          ? bx_console_array_ring_size()
-                          : 0;
+    UINT ring = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                        (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+                    ? bx_console_array_ring_size()
+                    : 0;
     D3D12_DESCRIPTOR_HEAP_DESC host_desc = *desc;
     host_desc.NumDescriptors += ring;
     HRESULT hr = device->CreateDescriptorHeap(&host_desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&host));
+    if (ring && (FAILED(hr) || !host)) {
+        // The host may not hold that many shader-visible descriptors: the title's heap without a ring,
+        // whose tables translated work then cannot index (logged when bound, console_array_slice).
+        char why[160];
+        std::snprintf(why, sizeof(why), "the host refused %u + %u descriptors (hr=0x%08lx); the heap is made without an array-slice ring",
+                      desc->NumDescriptors, ring, static_cast<unsigned long>(hr));
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "descriptor_heap_ring", why);
+        if (host) host->Release();
+        host = nullptr;
+        ring = 0;
+        hr = device->CreateDescriptorHeap(desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&host));
+    }
     if (FAILED(hr) || !host) return FAILED(hr) ? hr : E_FAIL;
 
     const UINT size = bx_xbox_descriptor_size(desc->Type);

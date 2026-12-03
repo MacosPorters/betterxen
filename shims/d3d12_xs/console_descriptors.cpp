@@ -34,7 +34,11 @@
  * table's heap (descriptor_heaps.cpp), bound when the work is recorded and filled at submission with
  * each entry as a texture and as a raw buffer, and a metadata buffer of the entry count and each
  * entry's format code and stride. A buffer entry is read from a copy of its title memory (up to
- * 64 KiB, and up to kSliceCopyBudget per submission), else from its host buffer.
+ * 64 KiB, and up to kSliceCopyBudget per submission), else from its host buffer (logged). A slice a
+ * recorded list holds is not given to another table until the list is reset (RingState).
+ *
+ * The upload ring that holds those copies and the constant copies is fenced per submission
+ * (ring_put): a copy never goes over bytes a submission still in flight may read.
  *
  * Limits, logged when met: a registered texture is kept referenced until the shim releases it
  * (placed_x.cpp releases implicit shadows the title has replaced; their markers then resolve to null
@@ -54,9 +58,11 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -144,19 +150,62 @@ bool readable(uint64_t address, uint64_t size) {
     return bx_title_memory_present(address, size);
 }
 
-/* `size` bytes at `src`, copied to an upload ring at a 256-byte-aligned offset: the ring, the offset
-   and the bytes taken (`size` rounded up to 256, zero-filled). The ring wraps: at 16 MiB it holds at
-   least 256 buffers of the largest size, far more than the draws of the lists in flight. */
+/* The upload ring's bytes are fenced per submission: each bx_console_submit that copies into it gets
+   a value of its queue's ring fence, signaled after the submission's lists (bx_console_submitted),
+   and a copy never goes over bytes a submission whose value has not completed may read. When the
+   ring has no room, a copy waits up to 2 s for the oldest such submission and is refused (logged)
+   after that, or at once when its own submission fills the ring. Copies happen only inside a
+   submission (t_token). */
+struct RingToken {
+    ID3D12Fence* fence = nullptr;   // the queue's ring fence; null outside a submission
+    uint64_t value = 0;
+    bool used = false;
+};
+thread_local RingToken t_token;
+thread_local std::unique_lock<std::mutex> t_queue_hold;   // the queue's submit lock, while t_token is set
+
+struct QueueRing {
+    std::mutex submit;   // one submission at a time per queue, so its fence values are signaled in order
+    ID3D12Fence* fence = nullptr;
+    uint64_t next = 0;
+    bool failed = false;
+};
+std::mutex g_queue_ring_lock;
+std::unordered_map<const void*, std::unique_ptr<QueueRing>> g_queue_rings;
+
+struct RingUse {
+    uint64_t begin, end;   // linear byte positions (position % kRing is the offset)
+    ID3D12Fence* fence;
+    uint64_t value;
+};
+constexpr uint64_t kRing = 16ull << 20;
+std::mutex g_upload_ring_lock;
+ID3D12Resource* g_upload_ring = nullptr;
+uint8_t* g_upload_mapped = nullptr;
+uint64_t g_upload_head = 0;
+std::deque<RingUse> g_upload_uses;   // oldest first
+
+void log_ring_refusal(const char* why, uint64_t size) {
+    static std::atomic<uint64_t> refused{0};
+    uint64_t total = 0;
+    if (sampled(refused, &total)) {
+        log(BX_LOG_WARN, "console_upload_ring", "a copy of %llu bytes is not made: %s; total=%llu", static_cast<unsigned long long>(size),
+            why, static_cast<unsigned long long>(total));
+    }
+}
+
+/* `size` bytes at `src`, copied to the upload ring at a 256-byte-aligned offset: the ring, the offset
+   and the bytes taken (`size` rounded up to 256, zero-filled). False (logged) when the ring has no
+   room the GPU is done with. */
 bool ring_put(ID3D12Device* device, const void* src, uint64_t size, ID3D12Resource** out_ring, uint64_t* out_offset,
               uint64_t* out_bytes) {
-    constexpr uint64_t kRing = 16ull << 20;
-    static ID3D12Resource* ring = nullptr;
-    static uint8_t* mapped = nullptr;
-    static uint64_t cursor = 0;
-    static std::mutex lock;
     if (!size || size > 65536) return false;
-    std::lock_guard<std::mutex> guard(lock);
-    if (!ring) {
+    if (!t_token.fence) {
+        log_ring_refusal("there is no submission fence for it", size);
+        return false;
+    }
+    std::unique_lock<std::mutex> guard(g_upload_ring_lock);
+    if (!g_upload_ring) {
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_UPLOAD;
         D3D12_RESOURCE_DESC d{};
@@ -166,21 +215,74 @@ bool ring_put(ID3D12Device* device, const void* src, uint64_t size, ID3D12Resour
         d.SampleDesc.Count = 1;
         d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                   __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ring))) ||
-            FAILED(ring->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
-            ring = nullptr;
+                                                   __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_upload_ring))) ||
+            FAILED(g_upload_ring->Map(0, nullptr, reinterpret_cast<void**>(&g_upload_mapped)))) {
+            g_upload_ring = nullptr;
             return false;
         }
     }
     const uint64_t aligned = (size + 255) & ~255ull;
-    if (cursor + aligned > kRing) cursor = 0;
-    std::memset(mapped + cursor, 0, aligned);
-    std::memcpy(mapped + cursor, src, size);
-    *out_ring = ring;
-    *out_offset = cursor;
+    uint64_t pos = 0;
+    for (;;) {
+        while (!g_upload_uses.empty() && g_upload_uses.front().fence->GetCompletedValue() >= g_upload_uses.front().value) {
+            g_upload_uses.pop_front();
+        }
+        pos = g_upload_head;
+        if (pos % kRing + aligned > kRing) pos += kRing - pos % kRing;   // never split across the end
+        const uint64_t tail = g_upload_uses.empty() ? pos : g_upload_uses.front().begin;
+        if (pos + aligned - tail <= kRing) break;
+        const RingUse oldest = g_upload_uses.front();
+        if (oldest.fence == t_token.fence && oldest.value == t_token.value) {
+            log_ring_refusal("this submission's own copies fill the 16 MiB upload ring", size);
+            return false;
+        }
+        static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        guard.unlock();
+        const bool done = event && SUCCEEDED(oldest.fence->SetEventOnCompletion(oldest.value, event)) &&
+                          WaitForSingleObject(event, 2000) == WAIT_OBJECT_0;
+        guard.lock();
+        if (!done && oldest.fence->GetCompletedValue() < oldest.value) {
+            log_ring_refusal("the upload ring is full, and an earlier submission still reading it has not finished in 2 s", size);
+            return false;
+        }
+    }
+    uint8_t* at = g_upload_mapped + pos % kRing;
+    std::memset(at, 0, aligned);
+    std::memcpy(at, src, size);
+    if (!g_upload_uses.empty() && g_upload_uses.back().fence == t_token.fence && g_upload_uses.back().value == t_token.value) {
+        g_upload_uses.back().end = pos + aligned;
+    } else {
+        g_upload_uses.push_back({pos, pos + aligned, t_token.fence, t_token.value});
+    }
+    g_upload_head = pos + aligned;
+    t_token.used = true;
+    *out_ring = g_upload_ring;
+    *out_offset = pos % kRing;
     *out_bytes = aligned;
-    cursor += aligned;
     return true;
+}
+
+/* Starts a submission's use of the upload ring on `queue` (bx_console_submitted ends it). */
+void begin_ring_submission(ID3D12CommandQueue* queue) {
+    QueueRing* qr = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_queue_ring_lock);
+        auto& slot = g_queue_rings[queue];
+        if (!slot) slot = std::make_unique<QueueRing>();
+        qr = slot.get();
+    }
+    t_queue_hold = std::unique_lock<std::mutex>(qr->submit);
+    if (!qr->fence && !qr->failed) {
+        ID3D12Device* device = nullptr;
+        if (FAILED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&qr->fence)))) {
+            qr->fence = nullptr;
+            qr->failed = true;
+            log(BX_LOG_WARN, "console_upload_ring", "no ring fence for a queue; translated work on it gets no copies of title memory");
+        }
+        if (device) device->Release();
+    }
+    t_token = RingToken{qr->fence, qr->fence ? ++qr->next : 0, false};
 }
 
 /* The title's data at `title_va`, copied to the upload ring (ring_put). */
@@ -210,6 +312,7 @@ struct Slice {
     const ID3D12DescriptorHeap* heap;   // host heap, not referenced: checked again at submission
     uint64_t table;                     // the title's table
     UINT index;                         // the slice's first descriptor in the host heap
+    UINT at;                            // its position in the ring (index - the title's descriptors)
     UINT span;
     bool textures, buffers;
 };
@@ -227,20 +330,31 @@ struct Draw {
     std::vector<Slice> slices;
 };
 
-/* Per heap with a ring: where the next slice goes, and the slices taken since the ring last wrapped,
-   by (table, span). Draws of the same table share its slice; it is filled at each submission with
-   what the table holds then. When the ring wraps, a slice of a list still in flight may be given to
-   another table: that list then reads the other table's views, but a slot only ever holds its own
-   kind of view (slices start at multiples of kSliceAlign) or a null one. */
+/* Per heap with a ring: the slices placed in it, by (table, span) and by position, and where the next
+   one goes. Draws of the same table share its slice; it is filled at each submission with what the
+   table holds then. A slice that a recorded list holds (from the draw that took it until the list is
+   reset or released) is never given to another table: placement skips it, and when every place is
+   held the new slice is not bound (logged). A slice of a list that was reset while the GPU still runs
+   it may be given to another table: that list then reads the other table's views, but a slot only
+   ever holds its own kind of view (slices start at multiples of kSliceAlign) or a null one. */
+struct Placed {
+    uint64_t table;
+    UINT span;
+    UINT size;
+    UINT holders;   // draws of recorded lists that use the slice
+};
 struct RingState {
-    UINT cursor = 0;
-    std::map<std::pair<uint64_t, UINT>, UINT> slices;
+    UINT cursor = 0;                                     // ring-relative
+    std::map<std::pair<uint64_t, UINT>, UINT> slices;   // (table, span) -> ring-relative position
+    std::map<UINT, Placed> placed;                       // ring-relative position -> slice
 };
 std::mutex g_ring_lock;
 std::unordered_map<const void*, RingState> g_rings;
 std::atomic<uint64_t> g_ring_wraps{0};
+std::atomic<uint64_t> g_ring_full{0};
 
-/* The slice of `span` entries of the title table at `table` in its heap's ring, or false. */
+/* The slice of `span` entries of the title table at `table` in its heap's ring, held for one draw
+   (release_slice), or false. */
 bool take_slice(uint64_t table, UINT span, BxDescriptorRing* ring, UINT* index) {
     if (!bx_xbox_descriptor_ring(table, ring)) return false;
     const UINT size = slice_size(span);
@@ -249,22 +363,68 @@ bool take_slice(uint64_t table, UINT span, BxDescriptorRing* ring, UINT* index) 
     RingState& state = g_rings[ring->heap];
     auto it = state.slices.find({table, span});
     if (it != state.slices.end()) {
-        *index = it->second;
+        ++state.placed[it->second].holders;
+        *index = ring->title_count + it->second;
         return true;
     }
-    if (state.cursor + size > ring->size) {
-        state.cursor = 0;
-        state.slices.clear();
-        uint64_t total = 0;
-        if (sampled(g_ring_wraps, &total)) {
-            log(BX_LOG_INFO, "console_array_ring", "the array-slice ring of a descriptor heap (%u descriptors) wrapped; total=%llu",
-                ring->size, static_cast<unsigned long long>(total));
+    // From the cursor, the first run of `size` places that no held slice overlaps, wrapping once.
+    UINT at = state.cursor;
+    bool wrapped = false;
+    for (;;) {
+        if (at + size > ring->size) {
+            if (wrapped) {
+                uint64_t total = 0;
+                if (sampled(g_ring_full, &total)) {
+                    log(BX_LOG_WARN, "console_array_slice",
+                        "the array-slice ring of a descriptor heap (%u descriptors) has no room that recorded lists do not hold "
+                        "for a slice of %u entries; total=%llu",
+                        ring->size, span, static_cast<unsigned long long>(total));
+                }
+                return false;
+            }
+            wrapped = true;
+            at = 0;
+            uint64_t total = 0;
+            if (sampled(g_ring_wraps, &total)) {
+                log(BX_LOG_INFO, "console_array_ring", "the array-slice ring of a descriptor heap (%u descriptors) wrapped; total=%llu",
+                    ring->size, static_cast<unsigned long long>(total));
+            }
         }
+        // The slices that overlap [at, at + size): the one before `at`, if it reaches past it, and
+        // those that start inside.
+        auto first = state.placed.upper_bound(at);
+        if (first != state.placed.begin() && std::prev(first)->first + std::prev(first)->second.size > at) --first;
+        UINT held_end = 0;
+        for (auto p = first; p != state.placed.end() && p->first < at + size; ++p) {
+            if (p->second.holders) held_end = p->first + p->second.size;
+        }
+        if (held_end) {
+            at = held_end;
+            continue;
+        }
+        while (first != state.placed.end() && first->first < at + size) {
+            state.slices.erase({first->second.table, first->second.span});
+            first = state.placed.erase(first);
+        }
+        break;
     }
-    *index = ring->title_count + state.cursor;
-    state.cursor += size;
-    state.slices.emplace(std::make_pair(table, span), *index);
+    state.placed[at] = Placed{table, span, size, 1};
+    state.slices.emplace(std::make_pair(table, span), at);
+    state.cursor = at + size;
+    *index = ring->title_count + at;
     return true;
+}
+
+/* A draw no longer uses its slices (its list was reset or released, or it repeated the draw before it). */
+void release_slices(const std::vector<Slice>& slices) {
+    if (slices.empty()) return;
+    std::lock_guard<std::mutex> guard(g_ring_lock);
+    for (const Slice& slice : slices) {
+        auto state = g_rings.find(slice.heap);
+        if (state == g_rings.end()) continue;   // the heap was released
+        auto placed = state->second.placed.find(slice.at);
+        if (placed != state->second.placed.end() && placed->second.holders) --placed->second.holders;
+    }
 }
 
 std::mutex g_list_lock;
@@ -531,7 +691,7 @@ static void record_work(ID3D12GraphicsCommandList* list, const std::shared_ptr<B
             const D3D12_GPU_DESCRIPTOR_HANDLE gpu{ring.host_gpu + static_cast<UINT64>(index) * ring.increment};
             if (compute) list->SetComputeRootDescriptorTable(arrays[a].host_param, gpu);
             else list->SetGraphicsRootDescriptorTable(arrays[a].host_param, gpu);
-            draw.slices.push_back({ring.heap, table, index, arrays[a].span, arrays[a].textures, arrays[a].buffers});
+            draw.slices.push_back({ring.heap, table, index, index - ring.title_count, arrays[a].span, arrays[a].textures, arrays[a].buffers});
         }
     }
     std::lock_guard<std::mutex> guard(g_list_lock);
@@ -541,6 +701,7 @@ static void record_work(ID3D12GraphicsCommandList* list, const std::shared_ptr<B
         draws.back().slices.size() == draw.slices.size() &&
         std::equal(draw.slices.begin(), draw.slices.end(), draws.back().slices.begin(),
                    [](const Slice& x, const Slice& y) { return x.heap == y.heap && x.index == y.index; })) {
+        release_slices(draw.slices);   // the draw before holds them
         return;
     }
     draws.push_back(std::move(draw));
@@ -795,22 +956,31 @@ void fill_buffer(ID3D12Device* device, const View& view, ID3D12Resource* owner, 
         const uint64_t bytes = view.bytes ? view.bytes : view.cbv.SizeInBytes;
         ID3D12Resource* ring = nullptr;
         uint64_t offset = 0, taken = 0;
-        if (bytes <= 65536 && *copied + bytes <= kSliceCopyBudget && ring_copy(device, view.title_va, bytes, &ring, &offset, &taken)) {
-            *copied += taken;
-            raw_buffer(device, ring, offset, (bytes + 3) & ~3ull, host);
-            return;
+        const char* why = bytes > 65536                        ? "it is larger than 64 KiB"
+                          : *copied + bytes > kSliceCopyBudget ? "this submission's copy budget is spent"
+                                                               : nullptr;
+        if (!why) {
+            if (ring_copy(device, view.title_va, bytes, &ring, &offset, &taken)) {
+                *copied += taken;
+                raw_buffer(device, ring, offset, (bytes + 3) & ~3ull, host);
+                return;
+            }
+            why = "its title memory is not readable or the upload ring is full";
         }
-        // Too large to copy, or not readable: the host buffer the view was made in, which holds the
-        // title's data when its memory is shared and its last upload otherwise.
+        // Not copied: the host buffer the view was made in, which holds the title's data when its
+        // memory is shared and its last upload otherwise (logged either way).
         const uint64_t base = owner ? owner->GetGPUVirtualAddress() : 0;
         const uint64_t at = view.cbv.BufferLocation;
+        char what[160];
         if (owner && at >= base && (at - base) % 4 == 0 && at - base < owner->GetDesc().Width) {
             const uint64_t room = owner->GetDesc().Width - (at - base);
             raw_buffer(device, owner, at - base, bytes < room ? bytes : room, host);
-            if (bytes > 65536) log_slice_miss(e, "is read from its host buffer: it is larger than 64 KiB", bytes);
+            std::snprintf(what, sizeof(what), "is read from its host buffer, which may hold an older upload: %s", why);
+            log_slice_miss(e, what, bytes);
             return;
         }
-        log_slice_miss(e, "is read as null: it could not be copied and has no host buffer", bytes);
+        std::snprintf(what, sizeof(what), "is read as null: %s, and it has no host buffer", why);
+        log_slice_miss(e, what, bytes);
         raw_buffer(device, nullptr, 0, 0, host);
         return;
     }
@@ -831,6 +1001,17 @@ void fill_buffer(ID3D12Device* device, const View& view, ID3D12Resource* owner, 
 void fill_slice(ID3D12Device* device, const Slice& slice, BxTextureUploads* uploads, uint64_t* copied) {
     BxDescriptorRing ring{};
     if (!bx_xbox_descriptor_ring(slice.table, &ring) || ring.heap != slice.heap) return;   // the heap is gone
+    // A heap made again at the same address may have another ring: write only inside this one.
+    if (slice.index < ring.title_count || slice.index - ring.title_count > ring.size ||
+        slice_size(slice.span) > ring.title_count + ring.size - slice.index) {
+        static std::atomic<uint64_t> outside{0};
+        uint64_t total = 0;
+        if (sampled(outside, &total)) {
+            log(BX_LOG_WARN, "console_array_slice", "an array slice at descriptor %u (%u entries) lies outside its heap's ring (%u + %u); not filled; total=%llu",
+                slice.index, slice.span, ring.title_count, ring.size, static_cast<unsigned long long>(total));
+        }
+        return;
+    }
     const auto host = [&](UINT k) {
         return D3D12_CPU_DESCRIPTOR_HANDLE{ring.host_cpu + static_cast<SIZE_T>(slice.index + k) * ring.increment};
     };
@@ -881,7 +1062,17 @@ void fill_slice(ID3D12Device* device, const Slice& slice, BxTextureUploads* uplo
     if (ring_put(device, meta.data(), meta.size() * sizeof(uint32_t), &buffer, &offset, &taken)) {
         raw_buffer(device, buffer, offset, (meta.size() * sizeof(uint32_t) + 3) & ~3ull, host(1));
     } else {
-        raw_buffer(device, nullptr, 0, 0, host(1));   // reads n = 0: every index reads the null entry
+        // A null metadata view reads n = 0, so every index reads entry 0: entry 0 is made null too,
+        // and the slice reads only zeros (logged).
+        raw_buffer(device, nullptr, 0, 0, host(1));
+        null_texture(device, host(2));
+        raw_buffer(device, nullptr, 0, 0, host(3));
+        uint64_t total = 0;
+        if (sampled(g_slice_misses, &total)) {
+            log(BX_LOG_WARN, "console_array_slice",
+                "the metadata of an array slice (%u entries) did not fit in the upload ring; the slice reads 0; total=%llu", slice.span,
+                static_cast<unsigned long long>(total));
+        }
     }
 }
 
@@ -893,6 +1084,13 @@ void bx_console_forget_array_ring(const void* host_heap) {
 }
 
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {
+    std::vector<Draw> draws;
+    {
+        std::lock_guard<std::mutex> guard(g_list_lock);
+        auto it = g_draws.find(list);
+        if (it != g_draws.end()) draws = std::move(it->second);
+    }
+    for (const Draw& draw : draws) release_slices(draw.slices);
     std::lock_guard<std::mutex> guard(g_list_lock);
     g_draws.erase(list);
     g_tables.erase(list);
@@ -964,6 +1162,7 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
         }
     }
     if (draws.empty()) return;
+    if (queue) begin_ring_submission(queue);
     UploadContext* ctx = queue ? upload_context(queue) : nullptr;
     std::unique_lock<std::mutex> held;
     BxTextureUploads uploads{nullptr, nullptr, 0, false, nullptr};
@@ -979,7 +1178,8 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             uploads = BxTextureUploads{ctx->list, ctx->fence, ctx->next, false, queue};
         }
     }
-    std::unordered_set<uint64_t> done;   // entries and slices written for this submission
+    std::unordered_set<uint64_t> done;   // entries written for this submission
+    std::set<std::pair<const void*, UINT>> filled;   // slices written for it: (host heap, first descriptor)
     uint64_t copied = 0;                 // bytes of buffers copied into slices for it
     for (const Draw& draw : draws) {
         ID3D12Device* device = nullptr;
@@ -998,9 +1198,7 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             else resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
         }
         for (const Slice& slice : draw.slices) {
-            if (!done.insert((reinterpret_cast<uintptr_t>(slice.heap) << 1 ^ (static_cast<uint64_t>(slice.index) << 3)) | 7).second) {
-                continue;
-            }
+            if (!filled.insert({slice.heap, slice.index}).second) continue;
             fill_slice(device, slice, uploads.list ? &uploads : nullptr, &copied);
         }
     }
@@ -1015,4 +1213,12 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             ++ctx->turn;
         }
     }
+}
+
+void bx_console_submitted(ID3D12CommandQueue* queue) {
+    if (!t_queue_hold.owns_lock()) return;
+    if (t_token.used && queue) queue->Signal(t_token.fence, t_token.value);
+    t_token = RingToken{};
+    t_queue_hold.unlock();
+    t_queue_hold = std::unique_lock<std::mutex>();
 }

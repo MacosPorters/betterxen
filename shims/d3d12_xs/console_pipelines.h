@@ -137,3 +137,6 @@ void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
    contents copied for those views are uploaded by a list of the shim's own, executed on `queue`
    first. */
 void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count);
+/* The lists of the submission bx_console_submit prepared were all given to the host queue: the upload
+   ring's copies for it are fenced from here. Call on every path after bx_console_submit. */
+void bx_console_submitted(ID3D12CommandQueue* queue);
