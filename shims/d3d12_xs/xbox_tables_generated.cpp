@@ -662,8 +662,6 @@ static HRESULT STDMETHODCALLTYPE x_Fence_9(void* self, UINT64 a0, HANDLE a1) {
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxFence", "SetEventOnCompletion", hr);
     return hr;
 }
-/* Xbox-only method */
-static UINT64 STDMETHODCALLTYPE x_Fence_11(void*) { BX_VTABLE_STUB_LOG("XboxFence", 11u, "GetCreationFlags"); return 0; }
 
 const void* const kFenceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_query_interface),
@@ -677,7 +675,7 @@ const void* const kFenceTable[] = {
     reinterpret_cast<const void*>(&x_Fence_8),
     reinterpret_cast<const void*>(&x_Fence_9),
     reinterpret_cast<const void*>(&bx_xbox_fence_signal),
-    reinterpret_cast<const void*>(&x_Fence_11),
+    reinterpret_cast<const void*>(&bx_xbox_fence_get_creation_flags),
     reinterpret_cast<const void*>(&bx_xbox_fence_get_gpu_address_x),
 };
 
@@ -689,7 +687,7 @@ const IID kFenceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Fence1: 13 slots (6 forwarded, 6 shared, 1 stubs); hosted on ID3D12Fence. */
+/* ID3D12Fence1: 13 slots (6 forwarded, 7 shared, 0 stubs); hosted on ID3D12Fence. */
 const IID kHostFence = __uuidof(ID3D12Fence);
 
 static HRESULT STDMETHODCALLTYPE x_DescriptorHeap_3(void* self, REFGUID a0, UINT * a1, void * a2) {

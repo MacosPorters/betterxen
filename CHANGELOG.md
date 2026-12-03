@@ -10,6 +10,7 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Changed
+- **`GetCreationFlags` of an Xbox-layout fence answers instead of being an unimplemented slot.** The Xbox `ID3D12Fence1` table stays hosted on `ID3D12Fence` (every host has it); slot 11 now goes to the host's `ID3D12Fence1` when it has one (Mullion does) and returns `D3D12_FENCE_FLAG_NONE`, logged once (`fence_creation_flags`), when it has not. `gen_xbox_tables.py` names the hand-written function; tables regenerated. Test: `test_d3d12_fence_creation_flags`.
 - **The ladder and the patched-Mullion notice are pages, not pinned issues.**
   - `docs/ladder.md` holds the current stage, its gate, the latest result and dated status notes, replacing issue #724.
   - `docs/testing/mullion-patched-build.md` holds the upstream Mullion fixes BetterXen needs (dttdrv/mullion#438, #439) and how to install the patched build, replacing issue #854.
