@@ -25,6 +25,11 @@
  *      for G, then writes H; queue 1's list waits for F, then writes G. It completes within 3 s,
  *      and no wait runs into the 10 s release: a wait after a write recorded in the list stays
  *      after the list, and a write after a wait is not recorded in the list (it waits for it).
+ *   5. both paths in one list: a write to plain process memory (no unified buffer, so stored by the
+ *      CPU after the list), then a write to unified memory, then copies that keep the GPU busy for
+ *      a while. On the console the second value is never visible before the first; the CPU watches
+ *      the second and, the moment it appears, reads the first. A write after a CPU-stored write
+ *      must therefore be stored after it, not recorded in the list.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 27 CreateCommittedResource, 36 CreateFence, 44 CreatePlacedResourceX, 48 CreateCommandQueueX,
@@ -402,6 +407,51 @@ int main() {
         if (hs_allocators[i]) slot<ReleaseFn>(hs_allocators[i], kRelease)(hs_allocators[i]);
     }
     if (queue1) slot<ReleaseFn>(queue1, kRelease)(queue1);
+
+    // 5. A CPU-stored write, then a write to unified memory, then long GPU work.
+    {
+        auto* plain = static_cast<volatile uint64_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        auto* unified = reinterpret_cast<volatile uint64_t*>(base + 0x9000);
+        D3D12_HEAP_PROPERTIES default_heap{};
+        default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        constexpr UINT64 kBusy = 64ull << 20;
+        const D3D12_RESOURCE_DESC busy_desc = buffer_desc(kBusy);
+        void* busy[2] = {};
+        for (void*& b : busy) {
+            slot<CreateCommittedFn>(g.dev, kDevCreateCommittedResource)(g.dev, &default_heap, D3D12_HEAP_FLAG_NONE, &busy_desc,
+                                                                        D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), &b);
+        }
+        CHECK(plain && busy[0] && busy[1], "case 5: setup");
+        if (plain && busy[0] && busy[1]) {
+            *plain = 0;
+            *unified = 0;
+            const auto va = [](volatile uint64_t* at) { return static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<uintptr_t>(at)); };
+            slot<Write64BopFn>(g.list, kListWrite64Bop)(g.list, va(plain), 1, 0, 0);
+            slot<Write64BopFn>(g.list, kListWrite64Bop)(g.list, va(unified), 1, 0, 0);
+            for (int i = 0; i < 16; ++i) {
+                slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, busy[i & 1], 0, busy[(i + 1) & 1], 0, kBusy);
+                g.global_uav_barrier();
+            }
+            CHECK(slot<CloseFn>(g.list, kListClose)(g.list) == S_OK, "case 5: Close");
+            void* lists[] = {g.list};
+            slot<ExecuteFn>(g.queue, kQueueExecuteCommandLists)(g.queue, 1, lists);
+            const ULONGLONG t0 = GetTickCount64();
+            while (*unified != 1 && GetTickCount64() - t0 < 5000) {
+            }
+            const uint64_t first = *plain;   // read the moment the second value is seen
+            CHECK(*unified == 1, "case 5: the second write never landed");
+            CHECK(first == 1, "case 5: the write recorded second was visible while the first was not (first=%llu)",
+                  static_cast<unsigned long long>(first));
+            slot<QueueSignalFn>(g.queue, kQueueSignal)(g.queue, g.fence, ++g.value);
+            HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (slot<FenceEventFn>(g.fence, kFenceSetEventOnCompletion)(g.fence, g.value, done) == S_OK) WaitForSingleObject(done, 15000);
+            CloseHandle(done);
+            slot<ResetFn>(g.list, kListReset)(g.list, g.allocator, nullptr);
+        }
+        for (void* b : busy) {
+            if (b) slot<ReleaseFn>(b, kRelease)(b);
+        }
+    }
 
     const std::string log = read_log();
     if (!log.empty()) {

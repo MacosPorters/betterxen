@@ -292,8 +292,10 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
 void bx_xbox_bound_memory_reset(IUnknown* host_list);
 /* The host address of [title, title + size) when the host buffer there is the title's memory itself
  * (unified title memory: a placed buffer that is the memory, else a cover over it, made if need be),
- * so that what the host GPU writes there is in title memory. False otherwise, never a copy. */
-bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D3D12_GPU_VIRTUAL_ADDRESS* host);
+ * so that what the host GPU writes there is in title memory. False otherwise, never a copy.
+ * With `held`, the host buffer is also returned with a reference the caller releases. */
+bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D3D12_GPU_VIRTUAL_ADDRESS* host,
+                                 ID3D12Resource** held = nullptr);
 void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT count);
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
 /* Command-allocator memory (pipelines.cpp, #806): which allocator a host list records with, and

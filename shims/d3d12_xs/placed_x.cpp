@@ -1806,17 +1806,33 @@ size_t buffer_holding_locked(uint64_t va, uint64_t size) {
 
 } // namespace
 
-bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D3D12_GPU_VIRTUAL_ADDRESS* host) {
+bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D3D12_GPU_VIRTUAL_ADDRESS* host,
+                                 ID3D12Resource** held) {
+    if (held) *held = nullptr;
     if (!title || !size) return false;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         const size_t i = buffer_holding_locked(title, size);
         if (i != SIZE_MAX && g_shadows[i].unified) {
             *host = g_shadows[i].host->GetGPUVirtualAddress() + g_shadows[i].host_bias + (title - g_shadows[i].title_va);
+            if (held) {
+                *held = g_shadows[i].host;
+                (*held)->AddRef();
+            }
             return true;
         }
     }
-    return bx_unified_gpu_va(title, size, host);
+    ID3D12Resource* buffer = nullptr;
+    uint64_t offset = 0;
+    if (!bx_unified_cover(title, size, 0, true, &buffer, &offset)) return false;
+    *host = buffer->GetGPUVirtualAddress() + offset;
+    if (held) {
+        // A cover is released some submissions after the title remaps its memory; the caller keeps
+        // its own reference for as long as recorded work may name the buffer.
+        *held = buffer;
+        buffer->AddRef();
+    }
+    return true;
 }
 
 bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size,

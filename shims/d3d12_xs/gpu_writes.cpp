@@ -26,8 +26,12 @@
  * (the PC documentation leaves markers to the layer), and a write after the work in front of it
  * is what a reader of a top-of-pipe value accepts too. Not recorded in the list, and stored by
  * the CPU as below: a fence slot (its host fence is signalled with the store), a write recorded
- * after a wait in the same list (it must wait for the wait), an address without such a buffer,
- * and every write when unified memory is off or BX_GPU_WRITES_IN_LIST=0.
+ * after a wait or after a CPU-stored write in the same list (it must not land before either), an
+ * address without such a buffer, and every write when unified memory is off or
+ * BX_GPU_WRITES_IN_LIST=0. The host buffer a recorded write names is referenced from the
+ * recording until the list is reset or released, and again by each submission of the list until
+ * the host queue has finished it, so neither a re-executed list nor work still in flight names a
+ * buffer released after a remap (unified_memory.h releases its covers some submissions later).
  *
  * Accepted difference for CPU-stored writes: a host command list cannot be split once recorded,
  * so inside one list such a write is stored at the list's end, and a wait is placed at the list's start when no write was
@@ -69,6 +73,7 @@ struct Write {
 struct ListWrites {
     ID3D12GraphicsCommandList* list;
     std::vector<Write> writes;
+    std::vector<ID3D12Resource*> held;   // host buffers the list's recorded writes name (referenced)
 };
 
 std::mutex g_lock;
@@ -90,7 +95,7 @@ void record(void* self, const Write& op) {
     std::lock_guard<std::mutex> guard(g_lock);
     ListWrites* entry = find_locked(list);
     if (!entry) {
-        g_lists.push_back({list, {}});
+        g_lists.push_back({list, {}, {}});
         entry = &g_lists.back();
     }
     entry->writes.push_back(op);
@@ -113,18 +118,39 @@ bool write_in_list(ID3D12GraphicsCommandList* list, uint64_t address, uint64_t v
         std::lock_guard<std::mutex> guard(g_lock);
         if (ListWrites* entry = find_locked(list)) {
             for (const Write& w : entry->writes) {
-                if (w.wait) return false;   // a write after a wait in this list waits for it
+                // A write after a wait waits for it; a write after a CPU-stored write would land
+                // before it (that one is stored at the list's end).
+                if (w.wait || !w.in_list) return false;
             }
         }
     }
     const UINT bytes = wide ? 8 : 4;
     D3D12_GPU_VIRTUAL_ADDRESS host = 0;
-    if (!bx_xbox_title_memory_gpu_va(address, bytes, &host)) return false;
+    ID3D12Resource* buffer = nullptr;
+    if (!bx_xbox_title_memory_gpu_va(address, bytes, &host, &buffer)) return false;
     ID3D12GraphicsCommandList2* list2 = nullptr;
-    if (FAILED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&list2))) || !list2) return false;
+    if (FAILED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&list2))) || !list2) {
+        if (buffer) buffer->Release();
+        return false;
+    }
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{host, static_cast<UINT>(value)}, {host + 4, static_cast<UINT>(value >> 32)}};
     list2->WriteBufferImmediate(wide ? 2 : 1, params, nullptr);
     list2->Release();
+    if (buffer) {
+        std::lock_guard<std::mutex> guard(g_lock);
+        ListWrites* entry = find_locked(list);
+        if (!entry) {
+            g_lists.push_back({list, {}, {}});
+            entry = &g_lists.back();
+        }
+        bool have = false;
+        for (ID3D12Resource* r : entry->held) have = have || r == buffer;
+        if (have) {
+            buffer->Release();
+        } else {
+            entry->held.push_back(buffer);
+        }
+    }
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "gpu_value_writes",
@@ -207,6 +233,7 @@ struct QueueState {
         uint64_t value = 0;         // gpu value to wait for (writes) or cpu value to signal (wait)
         std::vector<Write> writes;  // in list order
         Write wait{};
+        std::vector<ID3D12Resource*> release;   // released once the GPU has reached `value`
     };
     std::mutex items_lock;
     std::condition_variable ready;
@@ -244,11 +271,18 @@ struct QueueState {
             if (!done && event && SUCCEEDED(gpu->SetEventOnCompletion(item.value, event))) {
                 done = WaitForSingleObject(event, kLimitMs) == WAIT_OBJECT_0;
             }
-            if (!done) {
+            if (!done && !item.writes.empty()) {
                 bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes",
                             "the host GPU did not finish a list carrying writes within 10 s; values stored anyway");
             }
             for (const Write& w : item.writes) store(w);
+            if (done) {
+                for (ID3D12Resource* r : item.release) r->Release();
+            } else if (!item.release.empty()) {
+                // Work that may still name them is not known to be finished: kept, not released.
+                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes",
+                            "the host GPU did not finish a submission within 10 s; the buffers its recorded writes name are kept");
+            }
         }
     }
 };
@@ -311,12 +345,17 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     bx_unified_note_submission();       // and shared buffers whose memory the title has remapped
     std::vector<std::vector<Write>> ops(count);
     bool any = false;
+    std::vector<ID3D12Resource*> holds;   // referenced for this submission, released when the queue has finished it
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (UINT i = 0; i < count; ++i) {
             if (ListWrites* entry = find_locked(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host.data()[i])))) {
                 ops[i] = entry->writes;
                 for (const Write& w : ops[i]) any = any || w.wait || !w.in_list;   // in-list writes need nothing here
+                for (ID3D12Resource* r : entry->held) {
+                    r->AddRef();
+                    holds.push_back(r);
+                }
             }
         }
     }
@@ -324,14 +363,15 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     bx_xbox_refresh_bound_memory(host.data(), count);
     bx_console_submit(queue, host.data(), count);
     bx_title_copy_note_submission();
-    QueueState* s = any ? state_for(queue) : nullptr;
+    QueueState* s = any || !holds.empty() ? state_for(queue) : nullptr;
     if (!s) {
         if (any) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", "no fences for this queue; writes and waits dropped");
+        // Without a fence the held buffers are never known to be free: their references are kept.
         queue->ExecuteCommandLists(count, host.data());
         return;
     }
     static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
+    if (any && !logged.exchange(true)) {
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "gpu_value_writes",
                     "submissions with Write*/Wait*BitValue*X are split at their lists: waits hold the host queue, "
                     "writes are stored when the host GPU has finished their list");
@@ -387,19 +427,32 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
         }
     }
     if (start < count) queue->ExecuteCommandLists(count - start, host.data() + start);
+    if (!holds.empty()) {
+        const uint64_t done = ++s->gpu_value;
+        queue->Signal(s->gpu, done);
+        QueueState::Item item;
+        item.value = done;
+        item.release = std::move(holds);
+        s->push(std::move(item));
+    }
 }
 
 } // namespace
 
 void bx_xbox_gpu_writes_reset(IUnknown* host_list) {
-    std::lock_guard<std::mutex> guard(g_lock);
-    for (size_t i = 0; i < g_lists.size(); ++i) {
-        if (static_cast<IUnknown*>(g_lists[i].list) == host_list) {
-            g_lists[i] = std::move(g_lists.back());
-            g_lists.pop_back();
-            return;
+    std::vector<ID3D12Resource*> held;   // submissions still in flight hold their own references
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (size_t i = 0; i < g_lists.size(); ++i) {
+            if (static_cast<IUnknown*>(g_lists[i].list) == host_list) {
+                held = std::move(g_lists[i].held);
+                g_lists[i] = std::move(g_lists.back());
+                g_lists.pop_back();
+                break;
+            }
         }
     }
+    for (ID3D12Resource* r : held) r->Release();
 }
 
 extern "C" {
