@@ -1,0 +1,2 @@
+add_executable(test_d3d12_lazy_texture_formats main.cpp)
+target_link_libraries(test_d3d12_lazy_texture_formats PRIVATE d3d12_xs)
