@@ -1,5 +1,5 @@
 //! Prints why each given shader does not translate, with the instruction words involved.
-//! usage: cargo run -p gfx10-translate --example why -- <VS|PS> <shader>...
+//! usage: cargo run -p gfx10-translate --example why -- <VS|PS|CS|MS> <shader>...
 use gfx10_translate::container::code_words;
 use gfx10_translate::decode::{DecodeError, decode};
 use gfx10_translate::translate::{Stage, Translator};
@@ -9,6 +9,7 @@ fn main() {
     let stage = match args.first().map(String::as_str) {
         Some("VS") => Stage::Vertex,
         Some("CS") => Stage::Compute,
+        Some("MS") => Stage::Mesh,
         _ => Stage::Pixel,
     };
     for path in &args[1..] {
@@ -39,7 +40,25 @@ fn main() {
                 println!("{path}: {e}: {}", around.join(" "));
             }
             Ok(insts) => {
-                if let Err(e) = Translator::new(stage).run(&insts) {
+                let mut t = if stage == Stage::Mesh {
+                    match gfx10_translate::mesh_shape(&blob) {
+                        Ok((n, v, p)) => Translator::with_mesh(n, v, p, None),
+                        Err(e) => {
+                            println!("{path}: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    Translator::new(stage)
+                };
+                let result = t.run(&insts).and_then(|()| {
+                    if stage == Stage::Mesh {
+                        gfx10_translate::translate::build_ms(&t).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(e) = result {
                     println!("{path}: {e}");
                 }
             }

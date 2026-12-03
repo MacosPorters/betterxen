@@ -14,10 +14,10 @@ BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3
 ## Use
 
 ```sh
-bx-cli shader coverage <folder>                          # *_VS.* / *_PS.* console shaders, on your machine
+bx-cli shader coverage <folder>                          # *_VS.* / *_PS.* / *_CS.* / *_MS.* console shaders, on your machine
 bx-cli shader translate <vs> <ps> --out <dir>            # <vs key>_<ps key>.vs.hlsl / .ps.hlsl / .il
 cargo run -p gfx10-translate --example listing -- <shader>   # decoded listing
-cargo run -p gfx10-translate --example why -- PS <shader>... # why each shader is refused
+cargo run -p gfx10-translate --example why -- PS <shader>... # why each shader is refused (VS, PS, CS or MS)
 ```
 
 Game shaders stay on your machine: never commit a shader, a listing, or anything else from the target build (AGENTS.md Section 6).

@@ -406,6 +406,10 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indi
                                                            INT base_vertex, UINT first_instance);
 void STDMETHODCALLTYPE bx_xbox_list_dispatch(void* self, UINT x, UINT y, UINT z);
 void STDMETHODCALLTYPE bx_xbox_list_dispatch_x(void* self, UINT x, UINT y, UINT z, UINT flags);
+/* DispatchMesh and DispatchMeshX (slot 100): a translated console mesh pipeline is bound first (#814). */
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh(void* self, UINT x, UINT y, UINT z);
+void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh_x(void* self, UINT groups_x, UINT64 flags, UINT64 indirect_args,
+                                                    UINT64 payload);
 void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* dst, ID3D12Resource* src, UINT flags);
 void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSignature* signature, UINT max_commands,
                                                      ID3D12Resource* arguments, UINT64 arguments_offset,
