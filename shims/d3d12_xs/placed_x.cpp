@@ -1528,10 +1528,11 @@ void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
     // and buffer copies recorded after the remap resolve the pages now there (bx_unified_cover).
     const uint64_t before = total.fetch_add(hit), after = before + hit;
     if (before == 0 || (after ^ before) > before) {
-        char detail[200];
+        char detail[300];
         std::snprintf(detail, sizeof(detail),
                       "the title mapped other pages at 0x%llx..0x%llx under %zu shared placed buffer(s) (first 0x%llx, %llu bytes); "
-                      "their host buffers keep the pages they were made over; total=%llu",
+                      "their host buffers keep the pages they were made over (views, bound memory and buffer copies recorded "
+                      "from now on use the new pages); total=%llu",
                       static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end), hit,
                       static_cast<unsigned long long>(first_va), static_cast<unsigned long long>(first_size),
                       static_cast<unsigned long long>(after));
