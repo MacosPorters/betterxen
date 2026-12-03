@@ -11,6 +11,10 @@
  * work. Those facts are from https://github.com/xodus-gaming/xgameruntime-docs commit
  * 7090008692569aa6081e30dfdd9de58237741e24. Function signatures follow the public Microsoft
  * Learn GDK reference (learn.microsoft.com/gaming/gdk). No text from either source is copied.
+ *
+ * The accessibility, launcher, app capture and game event keys and slot orders (#775) are from
+ * the authorized console runtime library, which shows which key and slot each public function
+ * uses; the function contracts are the public GDK headers.
  */
 #include "com_dispatch.h"
 
@@ -23,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <unordered_set>
 #include <utility>
 
@@ -905,6 +910,402 @@ const std::array<const void*, 42> kPackageVtbl = [] {
 }();
 ComSingleton kPackageObj{kPackageVtbl.data(), &kPackageIid4, "IXPackageImpl"};
 
+// --- Accessibility, launcher, app capture and game events (#775) ---
+// The class and interface ids, and which slot serves which function, are from the authorized
+// console runtime library (each public function there asks QueryApiImpl for one key and calls
+// one slot). The function contracts are the public XAccessibility.h, XSpeechSynthesizer.h,
+// XLauncher.h, XDisplay.h, XAppCapture.h and XGameEvent.h ones. Answers are offline ones.
+
+constexpr GUID kAccessibilityClsid = {0x3E241977, 0x6237, 0x41E9, {0x85, 0x59, 0x10, 0x2C, 0x2D, 0x99, 0x83, 0xF1}};
+constexpr GUID kAccessibilityIid = {0xD722B373, 0x8C4D, 0x4692, {0x9E, 0x51, 0xD6, 0xAD, 0x9B, 0x37, 0xAA, 0x7D}};
+constexpr GUID kLauncherGuid = {0x1B339674, 0x328D, 0x4283, {0xA2, 0x00, 0x31, 0x71, 0xF1, 0x8D, 0x36, 0x39}};
+constexpr GUID kAppCaptureClsid = {0xA4F1AEE2, 0x4BF1, 0x4485, {0xB0, 0x08, 0xA7, 0xC2, 0x6D, 0x52, 0xAC, 0x27}};
+constexpr GUID kAppCaptureIid = {0x22E672D7, 0xB4E3, 0x406C, {0xBD, 0x50, 0x8F, 0x0D, 0x25, 0x23, 0x6F, 0x9E}};
+constexpr GUID kGameEventGuid = {0xBBFBDCC7, 0xBFE7, 0x409B, {0xA5, 0xCA, 0xED, 0xF0, 0x54, 0x96, 0x0B, 0x4D}};
+
+// BetterXen's offline refusal for a feature with no host counterpart (app capture, speech
+// output). The documentation names no specific code for these.
+constexpr HRESULT kOfflineNotSupported = static_cast<HRESULT>(0x80070032L);   // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+// Public XGameErr.h: XLaunchUri found no app to handle the URI.
+constexpr HRESULT kNoPackageIdentifier = static_cast<HRESULT>(0x89245208L);
+
+// Logs the first call of each function only: titles poll some of these every frame.
+#define BX_LOG_ONCE(event, detail) \
+    do { \
+        static std::atomic<bool> logged_once{false}; \
+        if (!logged_once.exchange(true)) bx_log_emit(BX_LOG_INFO, "xgameruntime", event, detail); \
+    } while (false)
+
+// Handles this runtime gives out (speech synthesizers, display timeout deferrals). Each is a
+// distinct heap address, so a handle of one kind is never valid as the other.
+struct OfflineHandle {
+    uint32_t kind;
+};
+constexpr uint32_t kSpeechSynthesizerKind = 0x53504348u;   // "SPCH"
+constexpr uint32_t kTimeoutDeferralKind = 0x44464552u;     // "DFER"
+std::mutex offline_handles_mutex;
+std::unordered_set<OfflineHandle*> offline_handles;
+
+void* open_offline_handle(uint32_t kind) {
+    auto* handle = new (std::nothrow) OfflineHandle{kind};
+    if (!handle) return nullptr;
+    try {
+        std::lock_guard lock(offline_handles_mutex);
+        offline_handles.insert(handle);
+    } catch (const std::bad_alloc&) {
+        delete handle;
+        return nullptr;
+    }
+    return handle;
+}
+bool is_offline_handle(void* handle, uint32_t kind) {
+    std::lock_guard lock(offline_handles_mutex);
+    const auto it = offline_handles.find(static_cast<OfflineHandle*>(handle));
+    return it != offline_handles.end() && (*it)->kind == kind;
+}
+bool close_offline_handle(void* handle, uint32_t kind) {
+    std::lock_guard lock(offline_handles_mutex);
+    const auto it = offline_handles.find(static_cast<OfflineHandle*>(handle));
+    if (it == offline_handles.end() || (*it)->kind != kind) return false;
+    delete *it;
+    offline_handles.erase(it);
+    return true;
+}
+
+// Public XClosedCaptionProperties: three XColor (uint32_t), two uint32_t enums, a float, a bool.
+struct XClosedCaptionPropertiesLayout {
+    uint32_t backgroundColor;
+    uint32_t fontColor;
+    uint32_t windowColor;
+    uint32_t fontEdgeAttribute;
+    uint32_t fontStyle;
+    float fontScale;
+    bool enabled;
+};
+static_assert(sizeof(XClosedCaptionPropertiesLayout) == 28, "XClosedCaptionProperties is 28 bytes");
+
+std::atomic<bool> closed_captions_enabled{false};
+std::atomic<uint32_t> next_hypothesis_id{1};
+
+// XClosedCaptionGetProperties succeeds only while closed captions are enabled, which the
+// title flags with XClosedCaptionSetEnabled. There are no system caption settings here, so
+// the properties are the defaults: Default font style and edges, scale 1, colours zero.
+HRESULT WINAPI acc_cc_get_properties(void*, XClosedCaptionPropertiesLayout* properties) {
+    if (!properties) return E_INVALIDARG;
+    std::memset(properties, 0, sizeof(*properties));
+    if (!closed_captions_enabled.load()) {
+        BX_LOG_ONCE("XClosedCaptionGetProperties", "closed captions not enabled");
+        return E_FAIL;
+    }
+    properties->fontScale = 1.0f;
+    properties->enabled = true;
+    return S_OK;
+}
+HRESULT WINAPI acc_cc_set_enabled(void*, bool enabled) {
+    closed_captions_enabled.store(enabled);
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XClosedCaptionSetEnabled", enabled ? "enabled=1" : "enabled=0");
+    return S_OK;
+}
+HRESULT WINAPI acc_high_contrast_get_mode(void*, uint32_t* mode) {
+    if (!mode) return E_INVALIDARG;
+    *mode = 0;   // XHighContrastMode::Off
+    BX_LOG_ONCE("XHighContrastGetMode", "mode=off");
+    return S_OK;
+}
+// Speech-to-text output goes to a system overlay; there is none here, so the text is
+// accepted and dropped.
+HRESULT WINAPI acc_stt_set_position_hint(void*, uint32_t position) {
+    if (position > 7) return E_INVALIDARG;   // XSpeechToTextPositionHint: 0..7
+    return S_OK;
+}
+HRESULT WINAPI acc_stt_send_string(void*, const char* speaker, const char* content, uint32_t) {
+    if (!speaker || !content) return E_INVALIDARG;
+    BX_LOG_ONCE("XSpeechToTextSendString", "accepted, no overlay");
+    return S_OK;
+}
+HRESULT WINAPI acc_stt_begin(void*, const char* speaker, const char* content, uint32_t, uint32_t* id) {
+    if (!speaker || !content || !id) return E_INVALIDARG;
+    *id = next_hypothesis_id.fetch_add(1);
+    return S_OK;
+}
+HRESULT WINAPI acc_stt_update(void*, uint32_t, const char* content) {
+    return content ? S_OK : E_INVALIDARG;
+}
+HRESULT WINAPI acc_stt_finalize(void*, uint32_t, const char* content) {
+    return content ? S_OK : E_INVALIDARG;
+}
+HRESULT WINAPI acc_stt_cancel(void*, uint32_t) {
+    return S_OK;
+}
+
+// Speech synthesis: a synthesizer can be created, but no voice is installed, so the voice
+// enumeration calls nothing and no stream can be produced.
+using InstalledVoicesCallback = bool (CALLBACK*)(const void*, void*);
+HRESULT WINAPI ss_enumerate_voices(void*, void*, InstalledVoicesCallback callback) {
+    if (!callback) return E_INVALIDARG;
+    BX_LOG_ONCE("XSpeechSynthesizerEnumerateInstalledVoices", "voices=0");
+    return S_OK;
+}
+HRESULT WINAPI ss_create(void*, void** out) {
+    if (!out) return E_INVALIDARG;
+    *out = open_offline_handle(kSpeechSynthesizerKind);
+    if (!*out) return E_OUTOFMEMORY;
+    BX_LOG_ONCE("XSpeechSynthesizerCreate", "offline synthesizer, no voices");
+    return S_OK;
+}
+HRESULT WINAPI ss_close(void*, void* synthesizer) {
+    if (!synthesizer) return S_OK;   // _In_opt_
+    return close_offline_handle(synthesizer, kSpeechSynthesizerKind) ? S_OK : E_INVALIDARG;
+}
+HRESULT WINAPI ss_set_default_voice(void*, void* synthesizer) {
+    return is_offline_handle(synthesizer, kSpeechSynthesizerKind) ? S_OK : E_INVALIDARG;
+}
+HRESULT WINAPI ss_set_custom_voice(void*, void* synthesizer, const char* voice_id) {
+    if (!is_offline_handle(synthesizer, kSpeechSynthesizerKind) || !voice_id) return E_INVALIDARG;
+    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);   // no installed voice has this id
+}
+HRESULT create_stream(void* synthesizer, const char* text, void** stream, const char* event) {
+    if (stream) *stream = nullptr;
+    if (!is_offline_handle(synthesizer, kSpeechSynthesizerKind) || !text || !stream) return E_INVALIDARG;
+    BX_LOG_ONCE(event, "refused: no voice installed");
+    return kOfflineNotSupported;
+}
+HRESULT WINAPI ss_stream_from_text(void*, void* synthesizer, const char* text, void** stream) {
+    return create_stream(synthesizer, text, stream, "XSpeechSynthesizerCreateStreamFromText");
+}
+HRESULT WINAPI ss_stream_from_ssml(void*, void* synthesizer, const char* ssml, void** stream) {
+    return create_stream(synthesizer, ssml, stream, "XSpeechSynthesizerCreateStreamFromSsml");
+}
+// No stream is ever handed out, so every stream handle is invalid.
+HRESULT WINAPI ss_close_stream(void*, void*) {
+    return E_INVALIDARG;
+}
+HRESULT WINAPI ss_stream_size(void*, void*, size_t* size) {
+    if (size) *size = 0;
+    return E_INVALIDARG;
+}
+HRESULT WINAPI ss_stream_data(void*, void*, size_t, void*, size_t* used) {
+    if (used) *used = 0;
+    return E_INVALIDARG;
+}
+
+const std::array<const void*, 24> kAccessibilityVtbl = [] {
+    auto v = make_default_vtbl<24>();
+    v[3] = reinterpret_cast<const void*>(&acc_cc_get_properties);
+    v[4] = reinterpret_cast<const void*>(&acc_cc_set_enabled);
+    v[5] = reinterpret_cast<const void*>(&acc_high_contrast_get_mode);
+    v[6] = reinterpret_cast<const void*>(&acc_stt_set_position_hint);
+    v[7] = reinterpret_cast<const void*>(&acc_stt_send_string);
+    v[8] = reinterpret_cast<const void*>(&ss_enumerate_voices);
+    v[9] = reinterpret_cast<const void*>(&ss_create);
+    v[10] = reinterpret_cast<const void*>(&ss_close);
+    v[11] = reinterpret_cast<const void*>(&ss_set_default_voice);
+    v[12] = reinterpret_cast<const void*>(&ss_set_custom_voice);
+    v[13] = reinterpret_cast<const void*>(&ss_stream_from_text);
+    v[14] = reinterpret_cast<const void*>(&ss_close_stream);
+    v[15] = reinterpret_cast<const void*>(&ss_stream_size);
+    v[16] = reinterpret_cast<const void*>(&ss_stream_data);
+    v[17] = reinterpret_cast<const void*>(&acc_stt_begin);
+    v[18] = reinterpret_cast<const void*>(&acc_stt_update);
+    v[19] = reinterpret_cast<const void*>(&acc_stt_finalize);
+    v[20] = reinterpret_cast<const void*>(&acc_stt_cancel);
+    v[21] = reinterpret_cast<const void*>(&ss_stream_from_ssml);
+    return v;
+}();
+ComSingleton kAccessibilityObj{kAccessibilityVtbl.data(), &kAccessibilityIid, "IXAccessibility"};
+
+// --- XLaunchUri, XDisplayAcquireTimeoutDeferral, XDisplayCloseTimeoutDeferralHandle ---
+
+// There is no shell to hand a URI to, so no app can be found for it.
+HRESULT WINAPI launcher_launch_uri(void*, void*, const char* uri) {
+    if (!uri) return E_INVALIDARG;
+    char detail[192];
+    std::snprintf(detail, sizeof(detail), "refused offline uri=%.160s", uri);
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XLaunchUri", detail);
+    return kNoPackageIdentifier;
+}
+// The host display never times out on the title's behalf, so a deferral is only a handle.
+HRESULT WINAPI launcher_acquire_deferral(void*, void** handle) {
+    if (!handle) return E_INVALIDARG;
+    *handle = open_offline_handle(kTimeoutDeferralKind);
+    return *handle ? S_OK : E_OUTOFMEMORY;
+}
+void WINAPI launcher_close_deferral(void*, void* handle) {
+    if (handle) close_offline_handle(handle, kTimeoutDeferralKind);
+}
+
+const std::array<const void*, 8> kLauncherVtbl = [] {
+    auto v = make_default_vtbl<8>();
+    v[3] = reinterpret_cast<const void*>(&launcher_launch_uri);
+    v[4] = reinterpret_cast<const void*>(&launcher_acquire_deferral);
+    v[5] = reinterpret_cast<const void*>(&launcher_close_deferral);
+    return v;
+}();
+ComSingleton kLauncherObj{kLauncherVtbl.data(), &kLauncherGuid, "IXLauncher"};
+
+// --- XAppCapture ---
+// Nothing records or captures the screen here: every call is refused and its outputs are
+// cleared. Layouts follow the public XAppCapture.h structures.
+
+struct XAppCaptureScreenshotFileLayout {
+    char path[MAX_PATH];
+    size_t fileSize;
+    uint32_t width;
+    uint32_t height;
+};
+struct XAppCaptureDiagnosticScreenshotResultLayout {
+    size_t fileCount;
+    XAppCaptureScreenshotFileLayout files[10];   // APPCAPTURE_MAX_CAPTURE_FILES
+};
+struct XAppCaptureRecordClipResultLayout {
+    char path[MAX_PATH];
+    size_t fileSize;
+    int64_t startTime;
+    uint32_t durationInMs;
+    uint32_t width;
+    uint32_t height;
+    uint8_t encoding;
+    uint32_t startTimePreciseOffsetHns;
+};
+struct XAppCaptureVideoCaptureSettingsLayout {
+    uint32_t width;
+    uint32_t height;
+    uint64_t maxRecordTimespanDurationInMs;
+    uint8_t encoding;
+    uint8_t colorFormat;
+    bool isCaptureByGamesAllowed;
+};
+struct XAppCaptureLocalResultLayout {
+    void* clipHandle;
+    size_t fileSizeInBytes;
+    SYSTEMTIME clipStartTimestamp;
+    uint64_t durationInMilliseconds;
+    uint32_t width;
+    uint32_t height;
+    uint8_t encoding;
+    uint8_t colorFormat;
+};
+struct XAppCaptureUserRecordingResultLayout {
+    size_t fileSizeInBytes;
+    SYSTEMTIME clipStartTimestamp;
+    uint64_t durationInMilliseconds;
+    uint32_t width;
+    uint32_t height;
+    uint8_t encoding;
+    uint8_t colorFormat;
+};
+struct XAppCaptureTakeScreenshotResultLayout {
+    char localId[250];   // APPCAPTURE_MAX_LOCALID_LENGTH
+    uint16_t availableScreenshotFormats;
+};
+
+HRESULT refuse_capture(const char* event) {
+    BX_LOG_ONCE(event, "refused: app capture not available offline");
+    return kOfflineNotSupported;
+}
+template <typename T>
+void clear_out(T* out) {
+    if (out) std::memset(out, 0, sizeof(*out));
+}
+
+HRESULT WINAPI cap_diag_screenshot(void*, bool, uint16_t, const char*,
+                                   XAppCaptureDiagnosticScreenshotResultLayout* result) {
+    clear_out(result);
+    return refuse_capture("XAppCaptureTakeDiagnosticScreenshot");
+}
+HRESULT WINAPI cap_diag_clip(void*, int64_t, uint32_t, const char*, XAppCaptureRecordClipResultLayout* result) {
+    clear_out(result);
+    return refuse_capture("XAppCaptureRecordDiagnosticClip");
+}
+HRESULT WINAPI cap_screenshot(void*, void*, XAppCaptureTakeScreenshotResultLayout* result) {
+    clear_out(result);
+    return refuse_capture("XAppCaptureTakeScreenshot");
+}
+HRESULT WINAPI cap_open_screenshot(void*, const char*, uint16_t, void** handle, uint64_t* total) {
+    if (handle) *handle = nullptr;
+    if (total) *total = 0;
+    return refuse_capture("XAppCaptureOpenScreenshotStream");
+}
+HRESULT WINAPI cap_read_screenshot(void*, void*, uint64_t, uint32_t, uint8_t*, uint32_t* written) {
+    if (written) *written = 0;
+    return refuse_capture("XAppCaptureReadScreenshotStream");
+}
+HRESULT WINAPI cap_close_screenshot(void*, void*) {
+    return refuse_capture("XAppCaptureCloseScreenshotStream");
+}
+HRESULT WINAPI cap_enable_record(void*) {
+    return refuse_capture("XAppCaptureEnableRecord");
+}
+HRESULT WINAPI cap_disable_record(void*) {
+    return refuse_capture("XAppCaptureDisableRecord");
+}
+HRESULT WINAPI cap_video_settings(void*, XAppCaptureVideoCaptureSettingsLayout* settings) {
+    clear_out(settings);
+    return refuse_capture("XAppCaptureGetVideoCaptureSettings");
+}
+HRESULT WINAPI cap_record_timespan(void*, const SYSTEMTIME*, uint64_t, XAppCaptureLocalResultLayout* result) {
+    clear_out(result);
+    return refuse_capture("XAppCaptureRecordTimespan");
+}
+HRESULT WINAPI cap_read_local(void*, void*, size_t, uint32_t, uint8_t*, uint32_t* written) {
+    if (written) *written = 0;
+    return refuse_capture("XAppCaptureReadLocalStream");
+}
+HRESULT WINAPI cap_close_local(void*, void*) {
+    return refuse_capture("XAppCaptureCloseLocalStream");
+}
+HRESULT WINAPI cap_start_user_record(void*, void*, uint32_t length, char* local_id) {
+    if (local_id && length) local_id[0] = '\0';
+    return refuse_capture("XAppCaptureStartUserRecord");
+}
+HRESULT WINAPI cap_stop_user_record(void*, const char*, XAppCaptureUserRecordingResultLayout* result) {
+    clear_out(result);
+    return refuse_capture("XAppCaptureStopUserRecord");
+}
+HRESULT WINAPI cap_cancel_user_record(void*, const char*) {
+    return refuse_capture("XAppCaptureCancelUserRecord");
+}
+
+const std::array<const void*, 24> kAppCaptureVtbl = [] {
+    auto v = make_default_vtbl<24>();
+    v[3] = reinterpret_cast<const void*>(&cap_diag_screenshot);
+    v[4] = reinterpret_cast<const void*>(&cap_diag_clip);
+    v[5] = reinterpret_cast<const void*>(&cap_screenshot);
+    v[6] = reinterpret_cast<const void*>(&cap_open_screenshot);
+    v[7] = reinterpret_cast<const void*>(&cap_read_screenshot);
+    v[8] = reinterpret_cast<const void*>(&cap_close_screenshot);
+    v[9] = reinterpret_cast<const void*>(&cap_enable_record);
+    v[10] = reinterpret_cast<const void*>(&cap_disable_record);
+    v[11] = reinterpret_cast<const void*>(&cap_video_settings);
+    v[12] = reinterpret_cast<const void*>(&cap_record_timespan);
+    v[13] = reinterpret_cast<const void*>(&cap_read_local);
+    v[14] = reinterpret_cast<const void*>(&cap_close_local);
+    v[15] = reinterpret_cast<const void*>(&cap_start_user_record);
+    v[16] = reinterpret_cast<const void*>(&cap_stop_user_record);
+    v[17] = reinterpret_cast<const void*>(&cap_cancel_user_record);
+    return v;
+}();
+ComSingleton kAppCaptureObj{kAppCaptureVtbl.data(), &kAppCaptureIid, "IXAppCapture"};
+
+// --- XGameEventWrite ---
+// Events go to the title's service configuration online; offline they are accepted and
+// dropped, as the service drops events whose names it does not know.
+HRESULT WINAPI game_event_write(void*, void*, const char* scid, const char* session, const char* name,
+                                const char*, const char*) {
+    if (!scid || !session || !name) return E_INVALIDARG;
+    BX_LOG_ONCE("XGameEventWrite", "accepted, dropped offline");
+    return S_OK;
+}
+
+const std::array<const void*, 8> kGameEventVtbl = [] {
+    auto v = make_default_vtbl<8>();
+    v[3] = reinterpret_cast<const void*>(&game_event_write);
+    return v;
+}();
+ComSingleton kGameEventObj{kGameEventVtbl.data(), &kGameEventGuid, "IXGameEvent"};
+
+#undef BX_LOG_ONCE
+
 struct PublicEntry {
     const GUID* clsid;
     const GUID* iid;
@@ -933,6 +1334,10 @@ const PublicEntry kPublicEntries[] = {
     {&kPackageClsid, &kPackageIid2, &kPackageObj},
     {&kPackageClsid, &kPackageIid3, &kPackageObj},
     {&kPackageClsid, &kPackageIid4, &kPackageObj},
+    {&kAccessibilityClsid, &kAccessibilityIid, &kAccessibilityObj},
+    {&kLauncherGuid, &kLauncherGuid, &kLauncherObj},
+    {&kAppCaptureClsid, &kAppCaptureIid, &kAppCaptureObj},
+    {&kGameEventGuid, &kGameEventGuid, &kGameEventObj},
 };
 
 } // namespace
