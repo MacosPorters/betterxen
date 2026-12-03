@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include "stop_request.h"
 #include "vmem.h"
 
 #include <atomic>
@@ -817,6 +818,8 @@ HRESULT STDMETHODCALLTYPE BxChildProxy<Gen>::GetDevice(REFIID riid, void** ppv) 
 
 void STDMETHODCALLTYPE BxCommandQueueProxyImpl::ExecuteCommandLists(UINT count, ID3D12CommandList* const* lists) {
     BX_D3D_TRACE("ID3D12CommandQueue", "ExecuteCommandLists");
+    const BxStopSubmission stop(h_ID3D12CommandQueue);   // #823: nothing reaches the host after a stop request
+    if (!stop.allowed()) return;
     ID3D12CommandList* stack[kStackObjects];
     ID3D12CommandList** hosts = lists ? unwrap_array(count, lists, stack, kStackObjects) : nullptr;
     if (lists && !hosts) {

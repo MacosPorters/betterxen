@@ -23,6 +23,7 @@ bx_add_shim_dll(d3d12_xs d3d12_xs d3d12_xs.def
     page_mappings.cpp
     title_memory.cpp
     unified_memory.cpp
+    stop_request.cpp
     xbox_tables_generated.cpp
 )
 target_link_libraries(d3d12_xs PRIVATE bx_runtime_veh xmem kernel32 user32 dxguid)

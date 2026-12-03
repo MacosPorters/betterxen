@@ -76,6 +76,14 @@ struct Shadow {
  * queue of this layer's own, waited for). The resource and every view of it stay the same. Unmapped
  * tiles read as zero, as a texture never filled did before. BX_LAZY_TEXTURES=0 makes every texture
  * committed, as before.
+ *
+ * GPU-written textures (render target, depth, unordered access) too: on the target build about
+ * 1.5 GB of them are made and never used (host_memory_written_use). Such a texture of at least
+ * 64 KiB is reserved, and its memory is mapped at the first use this layer sees while a list is
+ * recorded: bound as a target, named in a barrier, in a translated draw's view, or copied
+ * (bx_xbox_note_resource_use). The mapping is made on this layer's queue and waited for, so it is
+ * in place before the title's list runs. A title transitions a texture before it clears or writes
+ * it, so the barrier maps it first. BX_LAZY_WRITTEN_TEXTURES=0 keeps them committed.
  */
 constexpr uint64_t kLazyTextureMinBytes = 64 * 1024;
 
@@ -88,6 +96,14 @@ uint64_t lazy_texture_min_bytes() {
         return n > 0 && n < sizeof(v) ? std::strtoull(v, nullptr, 10) : kLazyTextureMinBytes;
     }();
     return min;
+}
+
+bool lazy_written_textures_enabled() {
+    static const bool on = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_LAZY_WRITTEN_TEXTURES", v, sizeof(v)) > 0 && v[0] == '0');
+    }();
+    return on;
 }
 
 bool lazy_textures_enabled() {
@@ -131,7 +147,10 @@ HRESULT map_texture_memory_locked(ID3D12CommandQueue* queue, ID3D12Resource* hos
     D3D12_HEAP_DESC heap_desc{};
     heap_desc.SizeInBytes = static_cast<UINT64>(total) * D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES;
     heap_desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    // A render target or depth texture needs a heap that allows them (heap tier 1 keeps the kinds apart).
+    const bool rt_ds = (static_cast<UINT>(desc.Flags) &
+                        (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    heap_desc.Flags = rt_ds ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
     ID3D12Heap* heap = nullptr;
     HRESULT hr = total ? device->CreateHeap(&heap_desc, __uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap)) : E_FAIL;
     device->Release();
@@ -399,9 +418,11 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     HRESULT hr = E_FAIL;
     bool made_simultaneous = false;
     bool reserved = false;
-    // A read-only 2D texture of at least 64 KiB: reserved, its memory mapped at first use.
-    if (simultaneous && lazy_textures_enabled() && host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        host_desc.SampleDesc.Count <= 1) {
+    // A 2D texture of at least 64 KiB: reserved, its memory mapped at first use. GPU-written ones
+    // only when BX_LAZY_WRITTEN_TEXTURES allows it.
+    const bool written = !buffer && (static_cast<UINT>(host_desc.Flags) & kGpuWrites) != 0;
+    if ((simultaneous || (written && lazy_written_textures_enabled())) && lazy_textures_enabled() &&
+        host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && host_desc.SampleDesc.Count <= 1) {
         const UINT subs = (host_desc.MipLevels ? host_desc.MipLevels : 1) * (host_desc.DepthOrArraySize ? host_desc.DepthOrArraySize : 1);
         UINT64 packed_bytes = 0;
         device->GetCopyableFootprints(&host_desc, 0, subs, 0, nullptr, nullptr, nullptr, &packed_bytes);
@@ -426,7 +447,13 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
                     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_memory", detail);
                 }
             } else if (g_reserved_made.fetch_add(1) == 0) {
-                note_texture_memory("read-only textures of 64 KiB or more are reserved; memory is mapped at first use");
+                note_texture_memory("textures of 64 KiB or more are reserved; memory is mapped at first use");
+            }
+            if (reserved && written) {
+                static std::atomic<bool> noted_written{false};
+                if (!noted_written.exchange(true)) {
+                    note_texture_memory("GPU-written textures of 64 KiB or more are reserved; memory is mapped at their first use");
+                }
             }
         }
     }
@@ -1881,11 +1908,21 @@ void bx_xbox_survey_remap(uint64_t page_va) {
 
 void bx_xbox_note_resource_use(ID3D12Resource* host, unsigned how) {
     if (!host) return;
-    std::lock_guard<std::mutex> guard(g_lock);
-    const size_t i = find_host_locked(host);
-    if (i == SIZE_MAX) return;
-    if (!g_shadows[i].used) g_shadows[i].first_use_ms = GetTickCount64();
-    g_shadows[i].used |= static_cast<unsigned char>(how);
+    bool lazy_written = false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = find_host_locked(host);
+        if (i == SIZE_MAX) return;
+        Shadow& s = g_shadows[i];
+        if (!s.used) s.first_use_ms = GetTickCount64();
+        s.used |= static_cast<unsigned char>(how);
+        constexpr UINT kWrites = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        lazy_written = s.reserved && !s.buffer && (static_cast<UINT>(s.desc.Flags) & kWrites) != 0;
+    }
+    // A reserved GPU-written texture gets its memory at its first use (outside g_lock: the
+    // mapping waits for this layer's queue). Returns at once when it already has memory.
+    if (lazy_written) bx_xbox_texture_memory_for_write(host);
 }
 
 namespace {

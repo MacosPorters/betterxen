@@ -9,13 +9,13 @@
  * The program places five RGBA8 textures in its own memory (VirtualAlloc, 1 MiB apart):
  *   T1, T2, T5: 512x512, no flags (1 MiB each): reserved;
  *   T3: 64x64 (16 KiB): under 64 KiB, committed as before;
- *   T4: 512x512 with ALLOW_RENDER_TARGET: the GPU writes it, committed as before.
+ *   T4: 512x512 with ALLOW_RENDER_TARGET: the GPU writes it; reserved too, and never used here.
  * One command list then copies a pattern from an upload buffer into T1 (CopyTextureRegion), copies
  * T1 into T5 (CopyResource), and copies T1 and T5 into two readback buffers. T2 is never used.
  * Expected, from the program alone:
  *   - both readbacks hold the pattern (the copies' writes were kept);
- *   - the shim logs that read-only textures are reserved, and exactly two first-use mappings, the
- *     second with `reserved=3 mapped=2` (T1, T2 and T5 reserved; T1 and T5 mapped; T2 never).
+ *   - the shim logs that textures are reserved, and exactly two first-use mappings, the second
+ *     with `reserved=4 mapped=2` (T1, T2, T4 and T5 reserved; T1 and T5 mapped; T2 and T4 never).
  * Before #782 every texture was committed: no such log lines (the readbacks pass).
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
@@ -272,11 +272,11 @@ int main() {
     const std::string log = read_log();
     if (!log.empty()) {
         const std::string mine = log.substr(before.size() <= log.size() ? before.size() : 0);
-        CHECK(count_of(mine, "read-only textures of 64 KiB or more are reserved") == 1, "the shim reports reserved textures");
+        CHECK(count_of(mine, "\"detail\":\"textures of 64 KiB or more are reserved") == 1, "the shim reports reserved textures");
         CHECK(count_of(mine, "texture memory mapped at first use") == 2, "exactly two first-use mappings (T1, T5): %zu",
               count_of(mine, "texture memory mapped at first use"));
-        CHECK(mine.find("reserved=3 mapped=2") != std::string::npos,
-              "three textures reserved (T1, T2, T5; not the small one or the render target), two mapped (not T2)");
+        CHECK(mine.find("reserved=4 mapped=2") != std::string::npos,
+              "four textures reserved (T1, T2, T4, T5; not the small one), two mapped (not T2 or T4)");
         CHECK(mine.find("refused a reserved texture") == std::string::npos && mine.find("not mapped") == std::string::npos,
               "no refusal or failed mapping is logged");
     } else {

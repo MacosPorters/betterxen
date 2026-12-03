@@ -1424,6 +1424,22 @@ static bool retry_after_remap(PEXCEPTION_POINTERS ep) {
     if (repeats > 3) return false;
     const uintptr_t address = rec.ExceptionInformation[1];
     const ULONG_PTR access = rec.ExceptionInformation[0];
+    if (address < 0x10000) {
+        // The null page is never title memory, so no remap can explain this. The target build
+        // ends itself this way on purpose (its hang watchdog writes to address 0), so say so
+        // instead of blaming a remap.
+        static std::atomic<uint64_t> nulls{0};
+        if (nulls.fetch_add(1) < 8) {
+            char detail[200];
+            std::snprintf(detail, sizeof(detail),
+                          "title %s of address 0x%llx at rva 0x%llx: a null-page access, not a remap "
+                          "(a title ends itself this way on purpose too, from a watchdog or an assert)",
+                          access == 1 ? "write" : "read", static_cast<unsigned long long>(address),
+                          static_cast<unsigned long long>(rip - exe));
+            bx_log_emit(BX_LOG_WARN, "runtime_veh", "title_null_access", detail);
+        }
+        return false;
+    }
     const DWORD saved_error = GetLastError();
     guard.first();   // waits until no remap is in progress
     guard.second();
