@@ -109,7 +109,17 @@ Recorded 2026-11-30, from pixel shaders of the target build that index the sampl
 - The target build's shaders with this flag have exactly s2's code at their start (the sampler from `s11` at a root constant times 16), so this is the form ACCC containers carry for `SamplerDescriptorHeap[i]`.
 - With a sampler table instead of the flag (s0), the code is the same; only what `s11` points at differs.
 
-**Not probed:** the memory-based form with these flags, vertex shaders, compute (where root data starts at `s4`), and whether a heap pointer can be absent from user data when a stage does not index that heap.
+**Memory-based pixel form (#715).** A new probe combines both heap flags with
+`XBOX_FORCE_MEMORY_BASED_ABI` and two root constants. The compiler loads four
+consecutive dwords from the root-data address in `s0` and the low byte of `s1`.
+The constants occupy bytes 0 and 4, and the resource and sampler heap pointers
+occupy bytes 8 and 12. The shader zero-extends those pointers and uses the same
+32- and 16-byte descriptor strides. In this probe `m0` comes from `s8`.
+The original both-heap and sampler-only register layouts were also reproduced.
+
+**Not probed:** vertex shaders, compute (where root data starts at `s4`), and
+whether a heap pointer can be absent from user data when a stage does not index
+that heap.
 
 ## Open
 
@@ -125,4 +135,4 @@ Recorded 2026-11-30, from pixel shaders of the target build that index the sampl
 
 - **Source:** facts were read from listings that Microsoft's licensed Series X|S shader compiler produced for shaders the project wrote. That compiler is not public, so none of this can be checked against a public source, except the descriptor decode above.
 - **Authorization:** the maintainer (@atesahmet0) has stated that Microsoft's authorization for the project's use of its GDK material covers publishing derived observations like these in this repository. The material itself (the compiler, its listings and binaries, and the GDK documentation) is never committed. The authorization record is held privately (the process is proposed in [#661](https://github.com/MacosPorters/betterxen/pull/661)).
-- **Reproduction:** only a contributor with the same authorization can reproduce these observations. That reproduction has not happened yet, so the claim is recorded as class U: unestablished by public sources, with an authorized observation behind it.
+- **Reproduction:** only a contributor with the same authorization can reproduce these observations. The descriptor heap probes were rechecked as described above. The claims remain class U because the console compiler observations lack public sources.

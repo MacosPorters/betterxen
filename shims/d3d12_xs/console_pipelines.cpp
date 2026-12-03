@@ -51,6 +51,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace {
@@ -201,8 +202,14 @@ std::atomic<uint64_t> g_from_cache{0};
 
 /* HLSL to DXIL (entry `main`), from the disk cache when this source was compiled before. */
 bool compile(const uint8_t* source, size_t size, bool pixel, std::vector<uint8_t>& out, std::string& why) {
+    const std::string_view hlsl(reinterpret_cast<const char*>(source), size);
+    const bool heap_indexed = hlsl.find("ResourceDescriptorHeap[") != std::string_view::npos ||
+                              hlsl.find("SamplerDescriptorHeap[") != std::string_view::npos;
+    const LPCWSTR target = pixel ? (heap_indexed ? L"ps_6_6" : L"ps_6_0")
+                                 : (heap_indexed ? L"vs_6_6" : L"vs_6_0");
     char name[48];
-    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), pixel ? "ps" : "vs");
+    std::snprintf(name, sizeof(name), "\\%016llx.%s%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)),
+                  pixel ? "ps" : "vs", heap_indexed ? "_6_6" : "");
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
     if (!cached.empty() && read_file(cached, out)) {
         ++g_from_cache;
@@ -220,7 +227,7 @@ bool compile(const uint8_t* source, size_t size, bool pixel, std::vector<uint8_t
         return false;
     }
     const DxcBuffer buffer{source, size, DXC_CP_UTF8};
-    LPCWSTR arguments[] = {L"-T", pixel ? L"ps_6_0" : L"vs_6_0", L"-E", L"main"};
+    LPCWSTR arguments[] = {L"-T", target, L"-E", L"main"};
     IDxcResult* result = nullptr;
     hr = compiler->Compile(&buffer, arguments, 4, nullptr, __uuidof(IDxcResult), reinterpret_cast<void**>(&result));
     HRESULT status = hr;

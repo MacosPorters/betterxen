@@ -10,6 +10,7 @@ Guest execution uses original, purpose-built test programs. Commercial Xbox game
 remains unsupported.
 
 ### Added
+- **Directly indexed descriptor heaps in translated console pixel shaders (#715).** The register- and memory-based ACO paths read resource and sampler heap pointers from the root signature flags and preserves each descriptor index until it is used. Texture reads and sampling use the bound host heaps through Shader Model 6.6. The existing root-table bindings still use Shader Model 6.0 when the shader does not access a direct heap.
 - **`d3d12_xs` counts the bytes it copies from title memory into host resources** (`title_copy_bytes`).
   - One running total per path: buffer shadows made (`shadow_create`), bound VB/IB/root ranges refreshed at submit (`bound_refresh`), persistently mapped buffers synced at submit (`mapped_sync`), Map reads and Unmap writes, texture contents, constant copies and rect-list vertices.
   - Logged at submissions 1, 2, 4, ... 1024 and every 1024th after that. Nothing else changes.

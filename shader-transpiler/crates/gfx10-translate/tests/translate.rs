@@ -754,6 +754,7 @@ fn mixed_layout(memory_based: bool) -> RootLayout {
             p(RootKind::Cbv, 0, 2, 1),
         ],
         memory_based,
+        flags: 0,
     }
 }
 
@@ -815,6 +816,7 @@ fn root_layout_decides_what_a_register_holds() {
     let tables = RootLayout {
         parameters: vec![p(RootKind::Table); 7],
         memory_based: false,
+        flags: 0,
     };
     assert!(translate_pair_rooted(&vs, &ps, Some(&tables)).is_err());
     // A shader that reads past the root signature is refused: here s9 and s10 are beyond a
@@ -822,6 +824,7 @@ fn root_layout_decides_what_a_register_holds() {
     let short = RootLayout {
         parameters: vec![p(RootKind::Table)],
         memory_based: false,
+        flags: 0,
     };
     assert!(translate_pair_rooted(&vs, &ps, Some(&short)).is_err());
 }
@@ -886,6 +889,7 @@ fn root_buffer_byte_offsets_and_the_vertex_index() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let t = translate_pair_rooted(&vs, &ps, Some(&layout)).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.vs_hlsl;
@@ -1051,4 +1055,70 @@ fn f16_interpolation_refused() {
         err.to_string().contains("16-bit interpolation"),
         "expected the 16-bit interpolation refusal, got: {err}"
     );
+}
+
+#[test]
+fn directly_indexed_pixel_heaps_use_the_captured_descriptor_indices() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // Two root constants, followed by resource and sampler heap pointers in s10 and s11.
+    // The pointers are copied into temporary pairs with zero high halves. LLVM gfx1030
+    // encodings use s0 for both byte offsets, so the resource index must be captured first.
+    // The resource instruction adds 32 bytes to its register offset.
+    let ps = decode(&words(
+        "be90030a be92030b be910380 be930380 8f008508 f40c0508 00000020 \
+         8f008409 f4080709 00000000 7e0802f0 7e0a02f0 f09c0f08 00e50004 \
+         f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let mut root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Constants,
+            values: 2,
+            register: 0,
+            space: 0,
+        }],
+        flags: 0xc00,
+        ..RootLayout::default()
+    };
+    let result = translate_pair_rooted(&vs, &ps, Some(&root)).unwrap();
+    for line in [
+        "uint s8 = rootc0_0;",
+        "uint s9 = rootc0_1;",
+        "bx_heap_index0 = (s0 + 32u) >> 5u;",
+        "bx_heap_index1 = s0 >> 4u;",
+        "Texture2D<float4> bx_texture = ResourceDescriptorHeap[NonUniformResourceIndex(bx_heap_index0)];",
+        "SamplerState bx_sampler = SamplerDescriptorHeap[NonUniformResourceIndex(bx_heap_index1)];",
+        "bx_texture.SampleLevel(bx_sampler,",
+    ] {
+        assert!(
+            result.ps_hlsl.contains(line),
+            "missing {line}: {}",
+            result.ps_hlsl
+        );
+    }
+    assert_eq!(result.layout, "FETCH 1\nUSE ROOT 0\n");
+
+    root.flags = 0;
+    assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
+    root.flags = 0xc00;
+    root.memory_based = true;
+    assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
+
+    // The memory-based form loads both constants and both heap pointers in one x4.
+    let ps = decode(&words(
+        "8703ff01 000000ff be820300 be8b0380 f4080101 fa000000 be830380 \
+         be8a0307 be820306 8f008504 8f098405 f40c0001 00000000 f4080305 \
+         12000000 7e0802f0 7e0a02f0 f09c0f08 00600004 f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let result = translate_pair_rooted(&vs, &ps, Some(&root)).unwrap();
+    assert!(result.ps_hlsl.contains("s4 = rootc0_0;"));
+    assert!(result.ps_hlsl.contains("s5 = rootc0_1;"));
+    assert!(
+        result
+            .ps_hlsl
+            .contains("bx_texture.SampleLevel(bx_sampler,")
+    );
+    root.flags = 0x400;
+    assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
 }

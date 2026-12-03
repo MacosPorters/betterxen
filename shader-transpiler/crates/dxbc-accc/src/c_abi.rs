@@ -527,6 +527,7 @@ unsafe fn root_layout(layout: &BxShaderRootLayout) -> Option<gfx10_translate::Ro
     let mut out = gfx10_translate::RootLayout {
         parameters: Vec::with_capacity(parameters.len()),
         memory_based: layout.flags & ROOT_FLAG_MEMORY_BASED != 0,
+        flags: layout.flags,
     };
     for p in parameters {
         let kind = match p.r#type {
