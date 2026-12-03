@@ -44,6 +44,7 @@
 #include <dxcapi.h>
 
 #include <atomic>
+#include <bitset>
 #include <memory>
 #include <cstdarg>
 #include <cstdio>
@@ -54,7 +55,12 @@
 
 namespace {
 
-constexpr UINT kWidenedEntries = 8;      // registers 0..7 of each widened space
+/* Registers 0..255 of each widened space (#751). Was 8, the width that worked on D3DMetal. Mullion
+ * binds only the registers a translated shader declares, each at its offset in the table, and
+ * refuses overlap only between ranges of one register type and space (its d3d12_root_signature.cpp
+ * and airconv's dxbc_binding_rootsig.cpp), so a wider range costs nothing per entry. The ranges
+ * are DESCRIPTORS_VOLATILE: entries the shader does not read need not be valid. */
+constexpr UINT kWidenedEntries = 256;
 constexpr UINT kSamplerSpace = 200;      // space of root parameter 0's sampler table
 constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
 
@@ -292,22 +298,24 @@ Fn host_d3d12(const char* name) {
 }
 
 /* What the translator needs to know about a root signature: its parameters and flags. */
-unsigned sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
-    unsigned mask = 0;
+using SamplerMask = std::bitset<kWidenedEntries>;
+
+SamplerMask sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
+    SamplerMask mask;
     UINT64 next = 0;
     for (UINT i = 0; i < table.NumDescriptorRanges; ++i) {
         const auto& range = table.pDescriptorRanges[i];
-        if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return 0;
+        if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return {};
         const auto begin = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
                                ? next : range.OffsetInDescriptorsFromTableStart;
         next = begin + range.NumDescriptors;
-        for (auto entry = begin; entry < next && entry < kWidenedEntries; ++entry) mask |= 1u << entry;
+        for (auto entry = begin; entry < next && entry < kWidenedEntries; ++entry) mask.set(static_cast<size_t>(entry));
     }
     return mask;
 }
 
 struct RootLayout {
-    std::vector<unsigned> sampler_masks;
+    std::vector<SamplerMask> sampler_masks;
     std::vector<bx_shader_root_parameter_t> parameters;
     UINT flags = 0;
 };
@@ -342,7 +350,7 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
             }
             layout->parameters.push_back(out);
             layout->sampler_masks.push_back(p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
-                                                ? sampler_mask(p.DescriptorTable) : 0);
+                                                ? sampler_mask(p.DescriptorTable) : SamplerMask{});
         }
     }
     d->Release();
@@ -371,10 +379,10 @@ ID3DBlob* widen(const void* blob, size_t size) {
             const bool sampler = table.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             ranges[i].assign(table.pDescriptorRanges, table.pDescriptorRanges + table.NumDescriptorRanges);
             if (sampler) {
-                const unsigned mask = sampler_mask(table);
+                const SamplerMask mask = sampler_mask(table);
                 // Alias only entries declared by the title, including holes between ranges.
                 for (UINT entry = 0; entry < kWidenedEntries; ++entry) {
-                    if (!(mask & (1u << entry))) continue;
+                    if (!mask.test(entry)) continue;
                     ranges[i].push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, entry,
                                          kSamplerSpace + static_cast<UINT>(i),
                                          D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, entry});
@@ -732,7 +740,7 @@ void parse_use_line(const std::string& line, const RootLayout* root, std::vector
         std::snprintf(text, sizeof(text), "it reads table entry %u, beyond the %u widened ones", entry, kWidenedEntries);
         why = text;
     } else if (use_kind == BxConsoleUseKind::Sampler &&
-               (!root || a >= root->sampler_masks.size() || !(root->sampler_masks[a] & (1u << entry)))) {
+               (!root || a >= root->sampler_masks.size() || !root->sampler_masks[a].test(entry))) {
         char text[112];
         std::snprintf(text, sizeof(text), "it reads sampler entry %u, outside sampler table %u", entry, a);
         why = text;
