@@ -63,6 +63,9 @@ enum Prov {
     TableDescriptor(u32, u32),
     /// A texture descriptor: entry `.1` of root parameter `.0`'s table.
     Texture(u32, u32),
+    /// A texture descriptor at an index computed by the shader in root parameter `.0`'s table;
+    /// SGPR `.1` holds the entry index (descriptor indexing).
+    TextureAt(u32, u16),
     CbWord(u32, u32, u32),
     /// Root value `.0` (a 32-bit value of the packed root arguments), read from memory.
     Root(u32),
@@ -192,6 +195,14 @@ pub const FORMAT_KIND_10_10_10_2_UNORM: u32 = 4;
 pub const FORMAT_SPACE: u32 = 300;
 /// Typed bindings one pipeline may read: the root constants `d3d12_xs` appends.
 pub const FORMAT_SLOTS: usize = 8;
+
+/// Descriptor indexing: a texture whose table entry the shader computes is read from an unbounded
+/// array over root parameter i's whole table: `Texture2D<float4> texarr{i}_2d[] : register(t0,
+/// space TEXTURE_ARRAY_SPACE_2D + i)`, and `Texture2DArray` in space TEXTURE_ARRAY_SPACE_2D_ARRAY +
+/// i. Named in a `USE TEXARR <root parameter> <dim>` layout line (dim as the MIMG field: 1 2D,
+/// 5 2D array); `d3d12_xs` aliases those spaces to the table.
+pub const TEXTURE_ARRAY_SPACE_2D: u32 = 400;
+pub const TEXTURE_ARRAY_SPACE_2D_ARRAY: u32 = 500;
 
 /// tbuffer formats with a host input format: (buffer format, DXGI name, components, float).
 const TBUF_FORMATS: &[(&str, &str, usize, bool)] = &[
@@ -802,6 +813,8 @@ pub struct Translator {
     samplers: BTreeSet<(u32, u32)>,
     /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
     texture_dims: BTreeMap<(u32, u32), u8>,
+    /// (root parameter, MIMG dim) of every texture array read by a computed index.
+    pub texture_arrays: BTreeSet<(u32, u8)>,
     pub inputs: Vec<InputElement>,
     pub attrs: BTreeSet<u32>,
     exports: BTreeMap<String, Vec<String>>,
@@ -890,6 +903,7 @@ impl Translator {
             textures: BTreeSet::new(),
             samplers: BTreeSet::new(),
             texture_dims: BTreeMap::new(),
+            texture_arrays: BTreeSet::new(),
             inputs: Vec::new(),
             attrs: BTreeSet::new(),
             exports: BTreeMap::new(),
@@ -2355,6 +2369,25 @@ impl Translator {
             _ if ndw == 4 => {
                 for i in 0..ndw {
                     self.sprov.insert(d + i, Prov::Smp(inst.ops[1].to_string()));
+                }
+                return Ok(());
+            }
+            // An 8-dword texture descriptor at a computed entry of a root table: the entry index
+            // (byte offset / 32) is kept in the first destination register.
+            Operand::Sgpr { n, count: 1 } if ndw == 8 => {
+                let TableRef::Root(k) = table else {
+                    return refuse(format!("register offset in '{inst}'"));
+                };
+                self.used_s.insert(n);
+                self.used_s.insert(d);
+                let at = if inst.mods.offset != 0 {
+                    format!("(s{n} + {}u)", inst.mods.offset)
+                } else {
+                    format!("s{n}")
+                };
+                self.emit(format!("s{d} = {at} >> 5;"));
+                for i in 0..ndw {
+                    self.sprov.insert(d + i, Prov::TextureAt(k, d));
                 }
                 return Ok(());
             }
@@ -4313,6 +4346,20 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
         let tex = match self.sprov.get(&rsrc) {
             Some(Prov::Texture(table, t)) => (*table, *t),
+            Some(&Prov::TextureAt(table, index)) => {
+                let tag = match inst.mods.dim {
+                    1 => "2d",
+                    5 => "2darray",
+                    dim => {
+                        return refuse(format!(
+                            "a texture of dimension {dim} at a computed table entry in '{inst}'"
+                        ));
+                    }
+                };
+                self.texture_arrays.insert((table, inst.mods.dim));
+                self.used_s.insert(index);
+                return Ok(format!("arr{table}_{tag}[s{index}]"));
+            }
             other => return refuse(format!("image read through {other:?} in '{inst}'")),
         };
         if *self.texture_dims.entry(tex).or_insert(inst.mods.dim) != inst.mods.dim {
@@ -4663,6 +4710,20 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
                 "{kind}<float4> tex{n} : register(t{entry}, space{space});"
             ));
         }
+        for &(table, dim) in &self.texture_arrays {
+            let (kind, tag, space) = if dim == 5 {
+                (
+                    "Texture2DArray",
+                    "2darray",
+                    TEXTURE_ARRAY_SPACE_2D_ARRAY + table,
+                )
+            } else {
+                ("Texture2D", "2d", TEXTURE_ARRAY_SPACE_2D + table)
+            };
+            out.push(format!(
+                "{kind}<float4> texarr{table}_{tag}[] : register(t0, space{space});"
+            ));
+        }
         for &(table, entry) in &self.uav_buffers {
             let n = res_suffix(table, entry);
             let space = 100 + table;
@@ -4796,7 +4857,7 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
                     .into(),
             );
         }
-        if !self.textures.is_empty() {
+        if !self.textures.is_empty() || !self.texture_arrays.is_empty() {
             // `d3d12_xs` widen() only binds one static sampler at s0, space100. Comparison
             // samplers (`_c`) are refused above until an [ABI] update adds a comparison sampler
             // slot (its comparison function is unmeasured and would otherwise be a guess).
@@ -5039,6 +5100,9 @@ pub fn translate_pair_rooted(
     for &(table, entry) in vt.samplers.union(&pt.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
+    for &(table, dim) in vt.texture_arrays.union(&pt.texture_arrays) {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
+    }
     // Format-code slot k is the k-th `USE FMT` line.
     for &(table, entry) in &slots {
         layout.push_str(&format!("USE FMT {table} {entry}\n"));
@@ -5174,7 +5238,7 @@ pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
     Ok((src.join("\n") + "\n", params))
 }
 
-/// The host layout lines of a translation's stages: `USE CB`, `USE TEX`, `USE SMP`,
+/// The host layout lines of a translation's stages: `USE CB`, `USE TEX`, `USE SMP`, `USE TEXARR`,
 /// `USE UAVBUF`, `USE UAVTEX`, `USE ROOT`.
 fn use_lines(stages: &[&Translator]) -> String {
     let use_line = |kind: &str, (table, entry): (u32, u32)| {
@@ -5196,6 +5260,13 @@ fn use_lines(stages: &[&Translator]) -> String {
     }
     for (table, entry) in union(|t| &t.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
+    }
+    let arrays: BTreeSet<(u32, u8)> = stages
+        .iter()
+        .flat_map(|t| t.texture_arrays.iter().copied())
+        .collect();
+    for (table, dim) in arrays {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
     }
     for ub in union(|t| &t.uav_buffers) {
         layout.push_str(&use_line("UAVBUF", ub));
@@ -5297,6 +5368,9 @@ pub fn translate_compute_rooted(
     }
     for &ut in &ct.uav_textures {
         layout.push_str(&use_line("UAVTEX", ut));
+    }
+    for &(table, dim) in &ct.texture_arrays {
+        layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
     }
     for &(table, entry) in &ct.typed_buffers {
         layout.push_str(&format!("USE FMT {table} {entry}\n"));

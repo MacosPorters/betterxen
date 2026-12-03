@@ -1538,6 +1538,58 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
     }
 }
 
+/// Descriptor indexing: an 8-dword texture descriptor loaded from a root table at a byte offset the
+/// shader computes (`s_load_dwordx8 s[12:19], s[8:9], s10`) is entry `s10 / 32` of that table (a
+/// console CBV/SRV/UAV descriptor is 32 bytes), read from an unbounded texture array over the
+/// table and named in a `USE TEXARR` layout line. Encodings from llvm-mc (gfx1030).
+#[test]
+fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Table,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Constants,
+                values: 1,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Uav,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+        ],
+        memory_based: false,
+    };
+    // s_mov_b32 s8, s4; s_mov_b32 s9, 0; s_lshl_b32 s10, s5, 5; s_load_dwordx8 s[12:19], s[8:9], s10;
+    // v_mov_b32 v1, 0; v_mov_b32 v2, 0; image_load v[4:7], v[1:2], s[12:19] dmask:0xf dim:2D unorm;
+    // s[20:23] = {s6, s7, -1, 0x31014fac}; v_mov_b32 v3, 0; buffer_store_dwordx4 v[4:7], v3, s[20:23], 0 offen
+    let cs = decode(&words(
+        "be880304 be890380 8f0a8505 f40c0304 14000000 7e020280 7e040280 bf8cc07f f0001f08 00030401 \
+         be940306 be950307 be9603c1 be9703ff 31014fac 7e060280 bf8c3f70 e0781000 80050403 bf810000",
+    ))
+    .unwrap();
+    let t = translate_compute_rooted(&cs, [1, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    for expected in [
+        "Texture2D<float4> texarr0_2d[] : register(t0, space400);",
+        "s12 = s10 >> 5;",
+        "texarr0_2d[s12].Load(",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    assert!(t.layout.contains("USE TEXARR 0 1\n"), "{}", t.layout);
+    // The same load into 4 dwords stays a descriptor of unknown origin (a sampler or buffer).
+    let err = refusal(Stage::Pixel, "f4080304 14000000 bf810000");
+    assert_eq!(err, None);
+}
+
 /// Pixel shader outputs (RDNA 2 ISA, "EXP Fields": target 0-7 is MRT 0..7, 8 is Z, 9 the null
 /// export with no data). Each color target exported becomes its SV_Target; a Z export with only
 /// VSRC0 enabled becomes SV_Depth; a shader exporting only to the null target has no outputs.
