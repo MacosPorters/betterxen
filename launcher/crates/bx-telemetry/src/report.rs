@@ -328,7 +328,9 @@ impl RunReport {
 /// reading to check against the log (`fatal_exception`, `process_exit`), not a fact.
 pub fn decode_status(status: i32) -> Option<&'static str> {
     Some(match status {
-        3 => "0x80000003, a breakpoint (a crash handler or an assert)",
+        3 => {
+            "0x80000003, a breakpoint (a crash handler or an assert), or exit(3) from an msvcrt abort()"
+        }
         5 => "0xC0000005, an access violation (a title hang watchdog writes to address 0 so)",
         9 => "0xC0000409, a fast fail (__fastfail or a stack buffer overrun)",
         29 => "0xC000001D, an illegal instruction",
@@ -780,5 +782,19 @@ mod tests {
             super::end_text(&super::RunEnd::Exited(42)),
             "exited by itself, status 42"
         );
+        for (status, code) in [
+            (5, "0xC0000005"),
+            (9, "0xC0000409"),
+            (29, "0xC000001D"),
+            (149, "0xC0000095"),
+            (253, "0xC00000FD"),
+        ] {
+            assert!(
+                super::decode_status(status).unwrap().starts_with(code),
+                "status {status}"
+            );
+        }
+        assert!(super::decode_status(137).unwrap().starts_with("SIGKILL"));
+        assert!(super::decode_status(143).unwrap().starts_with("SIGTERM"));
     }
 }
