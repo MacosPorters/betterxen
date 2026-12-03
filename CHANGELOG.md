@@ -26,6 +26,9 @@ remains unsupported.
 - **D3DMetal leftovers in docs and comments (ADR 0012).** The Wave 1 backlog names Mullion as the layer under `D3D12XboxCreateDevice` and marks the D3DMetal isolation harness item retired. Comments in `d3d12_xs` (descriptor table width, GPU value writes) and two conformance tests no longer describe D3DMetal as the current host; `test_d3d12_console_table_samplers` says its unchecked case was measured on D3DMetal only. No behaviour changes.
 
 ### Added
+- **`test_d3d12_unified_indirect` case 3: indirect arguments written through a second buffer at the same title address.** An aliasing barrier separates the write from the indirect read.
+  - **Strict mode:** with `BX_TEST_ALIAS_VISIBLE=1` it requires the arguments written through the other buffer. That needs a host with dttdrv/mullion#438 and the shim's barriers from #842; without it, the test prints a note.
+  - **Measurement switch:** `BX_INDIRECT_COPY=0` turns off the shim's copy of indirect arguments.
 - **Console mesh-shader pipelines with no pixel shader (depth-only passes) are translated and drawn.**
   - What it fixed: the shim refused them as "a mesh shader without a pixel shader". In a title run that refused at least 2,048 pipelines and skipped at least 131,072 `DispatchMesh` calls.
   - `gfx10-translate`: `translate_mesh_pair_rooted` takes `Option<&[Inst]>` for the pixel shader.
