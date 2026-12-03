@@ -237,6 +237,23 @@ bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESO
    than the title's buffer and starts before it, so the copy is made as a region of the title's
    size. Returns false when neither is one (the caller then copies as before). */
 bool bx_xbox_copy_unified_buffers(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src);
+/* Aliasing barriers for unified title memory (#824). Each placed buffer over title memory is its
+   own host buffer, and views and bindings of that memory use further host buffers over it. A host
+   may keep a write through one of them from a later read of the same memory through another in
+   the same list unless an aliasing barrier lies between them (on Mullion: Metal buffers over the
+   same pages at different GPU addresses). On the console every view of the memory is the memory,
+   so a title never records one. This layer records one aliasing barrier with no resources (which
+   the PC documentation defines as "any placed or reserved resource could cause aliasing"):
+     - after each title ResourceBarrier or Barrier call that names a placed buffer over title
+       memory, or every UAV (a UAV barrier with no resource, a global barrier): the title orders
+       its work there, and such a barrier is where a write to that memory is followed by reads;
+     - before this layer copies indirect arguments out of title memory (pipelines.cpp).
+   Only while unified memory is on; BX_ALIAS_BARRIERS=0 turns them off. bx_xbox_alias_barriers
+   says whether they are on; bx_xbox_record_alias_barrier records one in `list` and logs it
+   (`alias_barrier`, at the 1st, 2nd, 4th, ... of each site). */
+enum class BxAliasSite { AfterResourceBarrier = 0, AfterBarrier = 1, BeforeIndirectCopy = 2 };
+bool bx_xbox_alias_barriers();
+void bx_xbox_record_alias_barrier(ID3D12GraphicsCommandList* list, BxAliasSite site);
 /* The host buffer for a view of placed buffer `host` whose elements are `element` bytes, and the
    view's first element in it (`*first` is moved to it). A view counts whole elements from the
    start of the buffer it is made on. A placed buffer that is the title's memory serves the view

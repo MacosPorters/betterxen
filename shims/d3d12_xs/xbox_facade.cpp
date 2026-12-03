@@ -1,5 +1,8 @@
 #include "xbox_facade.h"
 
+#include "unified_memory.h"
+
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -321,6 +324,33 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_list_x(void* self, const
     return bx_xbox_wrap_result(hr, riid, ppv);
 }
 
+bool bx_xbox_alias_barriers() {
+    static const bool wanted = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_ALIAS_BARRIERS", v, sizeof(v)) == 1 && v[0] == '0');
+    }();
+    return wanted && bx_unified_enabled();
+}
+
+void bx_xbox_record_alias_barrier(ID3D12GraphicsCommandList* list, BxAliasSite site) {
+    D3D12_RESOURCE_BARRIER alias{};
+    alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;   // no resources: any placed resource may alias
+    list->ResourceBarrier(1, &alias);
+    static const char* const kWhere[] = {"after a title ResourceBarrier that names title memory",
+                                         "after a title Barrier that names title memory",
+                                         "before indirect arguments in title memory are copied"};
+    static std::atomic<uint64_t> counts[3];
+    const int i = static_cast<int>(site);
+    const uint64_t k = ++counts[i];
+    if ((k & (k - 1)) != 0) return;
+    char detail[200];
+    std::snprintf(detail, sizeof(detail),
+                  "an aliasing barrier with no resources is recorded %s, so a write through one host buffer over title "
+                  "memory is seen through another; total=%llu",
+                  kWhere[i], static_cast<unsigned long long>(k));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "alias_barrier", detail);
+}
+
 UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "ResourceBarrier");
     if (!barriers || count == 0) return 0;
@@ -347,7 +377,22 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
             break;
         }
     }
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResourceBarrier(count, copy);
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    list->ResourceBarrier(count, copy);
+    // After barriers that name a buffer over title memory, or every UAV: one aliasing barrier
+    // with no resources (xbox_facade.h), in a call of its own so the host handles the title's
+    // barriers as before.
+    if (bx_xbox_alias_barriers()) {
+        bool names = false;
+        for (UINT i = 0; i < count && !names; ++i) {
+            if (copy[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                names = bx_xbox_unified_buffer(copy[i].Transition.pResource, nullptr, nullptr, nullptr);
+            } else if (copy[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                names = !copy[i].UAV.pResource || bx_xbox_unified_buffer(copy[i].UAV.pResource, nullptr, nullptr, nullptr);
+            }
+        }
+        if (names) bx_xbox_record_alias_barrier(list, BxAliasSite::AfterResourceBarrier);
+    }
     if (copy != inline_copy) delete[] copy;
     return 0;
 }
@@ -449,6 +494,23 @@ void STDMETHODCALLTYPE bx_xbox_list_barrier(void* self, UINT32 count, const D3D1
         }
     }
     bx_xbox_host<ID3D12GraphicsCommandList7>(self)->Barrier(count, copy);
+    // As after ResourceBarrier: after a global barrier or one that names a buffer over title
+    // memory. A list may hold both kinds of barrier; this one names no resource.
+    if (bx_xbox_alias_barriers()) {
+        bool names = false;
+        for (UINT32 i = 0; i < count && !names; ++i) {
+            if (!copy[i].NumBarriers) continue;
+            if (copy[i].Type == D3D12_BARRIER_TYPE_GLOBAL) names = true;
+            if (copy[i].Type == D3D12_BARRIER_TYPE_BUFFER && copy[i].pBufferBarriers) {
+                for (UINT32 j = 0; j < copy[i].NumBarriers && !names; ++j) {
+                    names = bx_xbox_unified_buffer(copy[i].pBufferBarriers[j].pResource, nullptr, nullptr, nullptr);
+                }
+            }
+        }
+        if (names) {
+            bx_xbox_record_alias_barrier(bx_xbox_host<ID3D12GraphicsCommandList>(self), BxAliasSite::AfterBarrier);
+        }
+    }
     delete[] copy;
     delete[] tex;
     delete[] buf;
