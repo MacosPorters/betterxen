@@ -19,6 +19,7 @@ remains unsupported.
   - **Docs:** AGENTS.md, README, CONTRIBUTING, the roadmap, the licence notes and the run instructions name Mullion. ADRs 0005, 0008 and 0009 carry a "superseded in part" note; dated reports and earlier changelog entries are kept as written.
 
 ### Added
+- **`bx-cli report` decodes a run's exit status:** "status 148 (likely 0xC0000094, an integer division by zero)". The `wine` launcher's status is the low byte of the Windows exit code. Decoded statuses: 3 breakpoint, 5 access violation, 9 fast fail, 29 illegal instruction, 148 division by zero, 149 integer overflow, 253 stack overflow, 137/143 SIGKILL/SIGTERM. It is labelled "likely", since a guest's own exit code can collide. Signatures are unchanged.
 - **AGENTS.md Section 10, "Runs, Review and Parallel Work", and `scripts/gpu-lock.sh`.**
   - Game runs are planned experiments: one question each, full diagnostics, the exit status decoded first, instrumentation instead of runs to explain an outcome, offline reproduction, and one change under test.
   - Admin merges still get an independent review first, and pull requests merge one at a time.

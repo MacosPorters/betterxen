@@ -321,10 +321,35 @@ impl RunReport {
     }
 }
 
+/// What an exit status of the `wine` launcher most likely means. Wine ends a process an unhandled
+/// exception ended with the exception code, and the launcher's status is that code's low byte; a
+/// signal is 128 plus its number. Measured on CrossOver 26.3: an unhandled integer division by zero
+/// is 148, a SIGKILL 137, a SIGTERM 143. A guest's own exit code can collide with these, so this is a
+/// reading to check against the log (`fatal_exception`, `process_exit`), not a fact.
+pub fn decode_status(status: i32) -> Option<&'static str> {
+    Some(match status {
+        3 => {
+            "0x80000003, a breakpoint (a crash handler or an assert), or exit(3) from an msvcrt abort()"
+        }
+        5 => "0xC0000005, an access violation (a title hang watchdog writes to address 0 so)",
+        9 => "0xC0000409, a fast fail (__fastfail or a stack buffer overrun)",
+        29 => "0xC000001D, an illegal instruction",
+        148 => "0xC0000094, an integer division by zero",
+        149 => "0xC0000095, an integer overflow",
+        253 => "0xC00000FD, a stack overflow",
+        137 => "SIGKILL",
+        143 => "SIGTERM (a stop request ends a drained run with 143 too)",
+        _ => return None,
+    })
+}
+
 fn end_text(end: &RunEnd) -> String {
     match end {
         RunEnd::Unknown => "unknown (no run_end record)".to_owned(),
-        RunEnd::Exited(status) => format!("exited by itself, status {status}"),
+        RunEnd::Exited(status) => match decode_status(*status) {
+            Some(meaning) => format!("exited by itself, status {status} (likely {meaning})"),
+            None => format!("exited by itself, status {status}"),
+        },
         RunEnd::TimedOut => "ran until the timeout".to_owned(),
         RunEnd::Signalled(signal) => format!("stopped by signal {signal}"),
         RunEnd::LaunchFailed => "launch failed".to_owned(),
@@ -739,5 +764,37 @@ mod tests {
             "a line starting with a brace is counted even when malformed"
         );
         assert!(report.signatures().is_empty());
+    }
+    #[test]
+    fn exit_statuses_are_decoded() {
+        assert_eq!(
+            super::decode_status(148),
+            Some("0xC0000094, an integer division by zero")
+        );
+        assert!(super::decode_status(3).unwrap().starts_with("0x80000003"));
+        assert_eq!(super::decode_status(0), None);
+        assert_eq!(super::decode_status(42), None);
+        assert_eq!(
+            super::end_text(&super::RunEnd::Exited(148)),
+            "exited by itself, status 148 (likely 0xC0000094, an integer division by zero)"
+        );
+        assert_eq!(
+            super::end_text(&super::RunEnd::Exited(42)),
+            "exited by itself, status 42"
+        );
+        for (status, code) in [
+            (5, "0xC0000005"),
+            (9, "0xC0000409"),
+            (29, "0xC000001D"),
+            (149, "0xC0000095"),
+            (253, "0xC00000FD"),
+        ] {
+            assert!(
+                super::decode_status(status).unwrap().starts_with(code),
+                "status {status}"
+            );
+        }
+        assert!(super::decode_status(137).unwrap().starts_with("SIGKILL"));
+        assert!(super::decode_status(143).unwrap().starts_with("SIGTERM"));
     }
 }
