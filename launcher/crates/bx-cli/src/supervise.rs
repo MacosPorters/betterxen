@@ -3,6 +3,11 @@
 //!
 //! The `wineserver` is stopped only after a timeout or signal, never after a normal exit,
 //! because it ends every program in that bottle or prefix, not only this run's.
+//!
+//! A stop sends SIGTERM and waits out a grace period before SIGKILL (#823). A guest that exits
+//! on SIGTERM is not killed: SIGKILL of a GPU-stalled guest can leave Wine stuck exiting
+//! (`ps` state containing `E`) and holding wired GPU memory until reboot. `bx-cli run` refuses
+//! to start while such a process is already there.
 
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
@@ -12,7 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
-/// How long the launcher group has to exit after SIGTERM before SIGKILL.
+/// How long the guest group has to exit after SIGTERM before SIGKILL (#823).
+/// A guest that exits in this window is left alone. Unit tests pass a shorter grace.
 const GRACE: Duration = Duration::from_secs(5);
 const SERVER_WAIT: Duration = Duration::from_secs(15);
 
@@ -139,7 +145,9 @@ fn wait_until(child: &mut Child, deadline: Instant) -> std::io::Result<Option<Ex
 }
 
 /// Runs `command` in a new process group until it exits, `timeout` passes, or `signal`
-/// returns non-zero. On a stop the whole group is terminated before this returns.
+/// returns non-zero. On a stop the group gets SIGTERM, then SIGKILL only if it is still
+/// live after the grace period. The result is still [`Outcome::Stopped`]: a guest that
+/// exits on SIGTERM does not become a normal exit.
 ///
 /// The guest is not in the terminal's foreground group, so Ctrl-Z reaches only `bx-cli`. It is
 /// passed on: the guest group gets SIGTSTP, `bx-cli` stops itself, and when `bx-cli` is continued
@@ -156,11 +164,33 @@ pub fn supervise(
 /// job-control path without stopping the test process. `suspend` is called with the guest
 /// group's id after that group was sent SIGTSTP and returns when the launcher may continue.
 fn supervise_with(
+    command: Command,
+    timeout: Option<Duration>,
+    signal: impl Fn() -> i32,
+    suspend_requested: impl Fn() -> bool,
+    suspend: impl FnMut(libc::pid_t),
+) -> std::io::Result<Outcome> {
+    supervise_stopping(
+        command,
+        timeout,
+        signal,
+        suspend_requested,
+        suspend,
+        GRACE,
+        |_| {},
+    )
+}
+
+/// [`supervise_with`] with the grace period and a hook around each signal sent to the guest
+/// group, so tests can tell SIGTERM from a later SIGKILL without signalling anyone else.
+fn supervise_stopping(
     mut command: Command,
     timeout: Option<Duration>,
     signal: impl Fn() -> i32,
     suspend_requested: impl Fn() -> bool,
     mut suspend: impl FnMut(libc::pid_t),
+    grace: Duration,
+    mut observe: impl FnMut(libc::c_int),
 ) -> std::io::Result<Outcome> {
     // A background process group is stopped by SIGTTIN if it reads the terminal, so a terminal
     // is replaced by end-of-file. Piped and redirected input is passed through.
@@ -196,16 +226,38 @@ fn supervise_with(
         }
         std::thread::sleep(POLL);
     };
+    // SIGTERM first. Reap only after the escalate-or-not decision, so a member that outlives
+    // the leader is still in this process group if we have to SIGKILL it.
+    observe(libc::SIGTERM);
     signal_group(&child, libc::SIGTERM);
-    // Wait without reaping first, so SIGKILL still reaches members that outlive the leader.
-    std::thread::sleep(POLL);
-    let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline && group_leader_running(&child) {
-        std::thread::sleep(POLL);
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline && group_still_live(&child) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(POLL.min(remaining));
     }
-    signal_group(&child, libc::SIGKILL);
+    if group_still_live(&child) {
+        observe(libc::SIGKILL);
+        signal_group(&child, libc::SIGKILL);
+    }
     wait_until(&mut child, Instant::now() + GRACE)?;
     Ok(Outcome::Stopped(stop))
+}
+
+/// True while the leader has not exited, or another non-zombie member of its group is live.
+/// Does not reap the leader, so the group id cannot be reused before a possible SIGKILL.
+fn group_still_live(child: &Child) -> bool {
+    if group_leader_running(child) {
+        return true;
+    }
+    match ps_snapshot() {
+        Ok(text) => other_live_group_members(&text, child.id()),
+        // The leader is gone and `ps` could not be read. Assume a member may remain so the
+        // group is escalated instead of leaked.
+        Err(_) => true,
+    }
 }
 
 /// True while the leader has not exited; does not reap it.
@@ -259,6 +311,158 @@ pub fn stop_server(
         }
     }
     Ok(())
+}
+
+/// One `ps -axo pid=,pgid=,state=,command=` row.
+struct PsRow {
+    pid: u32,
+    pgid: u32,
+    state: String,
+    command: String,
+}
+
+/// A Wine or guest process stuck in the macOS exiting state (`E` somewhere in the state column).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StuckWine {
+    pub pid: u32,
+    pub state: String,
+    pub command: String,
+}
+
+/// `ps` text for the preflight and the post-escalation warning. `None` is not an error:
+/// there is nothing stuck. The text is the whole table so tests never need a live process.
+pub fn stuck_exiting_wine(ps_text: &str) -> Vec<StuckWine> {
+    parse_ps_table(ps_text)
+        .into_iter()
+        .filter(|row| is_exiting_state(&row.state) && is_wine_or_guest(&row.command))
+        .map(|row| StuckWine {
+            pid: row.pid,
+            state: row.state,
+            command: row.command,
+        })
+        .collect()
+}
+
+/// Diagnostic for refusing `bx-cli run`, or `None` when nothing is stuck.
+pub fn preflight_message(stuck: &[StuckWine]) -> Option<String> {
+    if stuck.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}: a stuck exiting Wine process holds wired GPU memory until reboot; not starting the guest",
+        describe_stuck(stuck)
+    ))
+}
+
+/// Warning after timeout escalation, or `None` when no target is stuck exiting.
+pub fn escalation_warning(stuck: &[StuckWine]) -> Option<String> {
+    if stuck.is_empty() {
+        return None;
+    }
+    let verb = if stuck.len() == 1 { "is" } else { "are" };
+    Some(format!(
+        "{} {verb} in uninterruptible exiting state; a stuck exiting Wine process holds wired GPU memory until reboot",
+        describe_stuck(stuck)
+    ))
+}
+
+/// Live `ps` table, filtered to stuck exiting Wine and guest processes.
+pub fn inspect_stuck_exiting_wine() -> Result<Vec<StuckWine>, String> {
+    Ok(stuck_exiting_wine(&ps_snapshot()?))
+}
+
+fn describe_stuck(stuck: &[StuckWine]) -> String {
+    stuck
+        .iter()
+        .map(|process| {
+            format!(
+                "pid {} state {} {}",
+                process.pid, process.state, process.command
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// True when `state` is a macOS `ps` state that includes `E` ("trying to exit"): `E`, `UE`,
+/// `SE`, `Es`, `UE+`, and the other state letters that include `E`. A healthy `S`, `Ss`, `R+`,
+/// or uninterruptible `U` does not.
+fn is_exiting_state(state: &str) -> bool {
+    state.chars().any(|c| c == 'E')
+}
+
+fn is_wine_or_guest(command: &str) -> bool {
+    let Some(program) = command.split_whitespace().next() else {
+        return false;
+    };
+    if wine_process_name(program) {
+        return true;
+    }
+    // `ps` prints an image whose arguments are gone as `(wine)`, which is the whole command
+    // for that process. A later token of that form is the same marker. Other later tokens
+    // (such as an unrelated program's `.exe` argument) are not matched.
+    command
+        .split_whitespace()
+        .skip(1)
+        .any(|token| token.starts_with('(') && wine_process_name(token))
+}
+
+fn wine_process_name(token: &str) -> bool {
+    let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let name = base.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "(wine)"
+            | "(wine64)"
+            | "(wineserver)"
+            | "(wineloader)"
+            | "wine"
+            | "wineserver"
+            | "wineboot"
+            | "wineloader"
+    ) || name.starts_with("wine64")
+        || name.ends_with(".exe")
+}
+
+fn other_live_group_members(ps_text: &str, leader: u32) -> bool {
+    parse_ps_table(ps_text)
+        .into_iter()
+        .any(|row| row.pgid == leader && row.pid != leader && !row.state.starts_with('Z'))
+}
+
+fn parse_ps_table(text: &str) -> Vec<PsRow> {
+    text.lines().filter_map(parse_ps_row).collect()
+}
+
+/// `pid`, `pgid`, `state`, then the command. Header and blank lines are skipped.
+fn parse_ps_row(line: &str) -> Option<PsRow> {
+    let mut parts = line.split_whitespace();
+    let pid = parts.next()?.parse().ok()?;
+    let pgid = parts.next()?.parse().ok()?;
+    let state = parts.next()?.to_owned();
+    let command = parts.collect::<Vec<_>>().join(" ");
+    if command.is_empty() {
+        return None;
+    }
+    Some(PsRow {
+        pid,
+        pgid,
+        state,
+        command,
+    })
+}
+
+fn ps_snapshot() -> Result<String, String> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,state=,command="])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run ps: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("ps exited with {}: {detail}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -488,5 +692,111 @@ mod tests {
             assert_eq!(stop_server(&server, &dir, &[]).is_ok(), ok, "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `ps -axo pid=,pgid=,state=,command=` rows. No live process: the parser only sees this text.
+    #[test]
+    fn ps_parsing_flags_exiting_wine_states_and_not_a_healthy_running_one() {
+        let text = "\
+PID PGID STAT COMMAND
+  101   101 E    (wine)
+  102   102 UE   (wine)
+  103   103 SE   (wine)
+  104   104 S    (wine)
+  105   105 R+   wine64
+  106   106 Ss   /opt/wine/bin/wine64-preloader
+  107   107 UE   wine64-preloader
+  108   108 SE   game.exe
+  109   109 U    (wine)
+  110   110 UE+  (wine)
+  111   111 Es   (wine)
+  112   112 S+   (wine)
+  201   201 UE   /usr/libexec/UserEventAgent (System)
+  202   202 E    /bin/zsh
+  203   203 E    /usr/bin/unzip installer.exe
+";
+        let stuck = stuck_exiting_wine(text);
+        let flagged: Vec<(u32, &str)> = stuck
+            .iter()
+            .map(|process| (process.pid, process.state.as_str()))
+            .collect();
+        assert_eq!(
+            flagged,
+            vec![
+                (101, "E"),
+                (102, "UE"),
+                (103, "SE"),
+                (107, "UE"),
+                (108, "SE"),
+                (110, "UE+"),
+                (111, "Es"),
+            ]
+        );
+        let message = preflight_message(&stuck).unwrap();
+        assert!(message.contains("pid 101"));
+        assert!(message.contains("pid 102"));
+        assert!(message.contains("pid 103"));
+        assert!(message.contains("wired GPU memory until reboot"));
+        assert!(message.contains("not starting the guest"));
+        assert!(!message.contains("pid 104"), "{message}");
+        let warning = escalation_warning(&stuck).unwrap();
+        assert!(warning.contains("uninterruptible exiting state"));
+        assert!(warning.contains("pid 101"));
+        assert!(warning.contains("wired GPU memory until reboot"));
+        assert!(stuck_exiting_wine("  9 9 S (wine)\n  8 8 R+ wine64\n").is_empty());
+        assert!(preflight_message(&[]).is_none());
+        assert!(escalation_warning(&[]).is_none());
+        assert!(stuck_exiting_wine("PID PGID STAT COMMAND\n\n").is_empty());
+    }
+
+    #[test]
+    fn a_child_that_exits_on_sigterm_is_not_followed_by_sigkill() {
+        let grace = Duration::from_millis(800);
+        let (outcome, signals) = noted_stop("exec sleep 60", Duration::from_millis(150), grace);
+        assert!(matches!(outcome, Outcome::Stopped(Stop::TimedOut)));
+        assert_eq!(outcome.exit_code(), 124);
+        let sent: Vec<i32> = signals.iter().map(|(signal, _)| *signal).collect();
+        assert_eq!(sent, vec![libc::SIGTERM]);
+    }
+
+    #[test]
+    fn a_child_that_ignores_sigterm_is_escalated_after_the_grace_window() {
+        let grace = Duration::from_millis(300);
+        let (outcome, signals) = noted_stop(
+            "trap '' TERM; exec sleep 60",
+            Duration::from_millis(150),
+            grace,
+        );
+        assert!(matches!(outcome, Outcome::Stopped(Stop::TimedOut)));
+        assert_eq!(outcome.exit_code(), 124);
+        assert_eq!(signals.len(), 2, "{signals:?}");
+        assert_eq!(signals[0].0, libc::SIGTERM);
+        assert_eq!(signals[1].0, libc::SIGKILL);
+        let elapsed = signals[1].1.saturating_duration_since(signals[0].1);
+        assert!(
+            elapsed >= grace,
+            "SIGKILL followed SIGTERM after {elapsed:?}, grace is {grace:?}"
+        );
+    }
+
+    /// Signals recorded from a timeout stop of `script`. The child is this test's own process;
+    /// nothing else is signalled.
+    fn noted_stop(
+        script: &str,
+        timeout: Duration,
+        grace: Duration,
+    ) -> (Outcome, Vec<(i32, Instant)>) {
+        let mut signals = Vec::new();
+        let outcome = supervise_stopping(
+            shell(script),
+            Some(timeout),
+            || 0,
+            || false,
+            |_| {},
+            grace,
+            |signal| signals.push((signal, Instant::now())),
+        )
+        .unwrap();
+        (outcome, signals)
     }
 }

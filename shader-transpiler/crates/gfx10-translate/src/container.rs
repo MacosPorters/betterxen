@@ -114,8 +114,97 @@ fn extract_fssm_code(fssm: &[u8]) -> Result<Vec<u8>, ContainerError> {
     Ok(code.to_vec())
 }
 
+/// Locate the payload of the first chunk with the given FourCC inside a `DXBC` container.
+fn dxbc_chunk<'a>(blob: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    if blob.len() < 32 || blob.get(..4) != Some(b"DXBC") {
+        return None;
+    }
+    let count = u32_at(blob, 28)? as usize;
+    if count > 64 || 32usize.checked_add(count.checked_mul(4)?)? > blob.len() {
+        return None;
+    }
+    for i in 0..count {
+        let at = u32_at(blob, 32 + 4 * i)? as usize;
+        let hdr_end = at.checked_add(8)?;
+        if hdr_end > blob.len() {
+            continue;
+        }
+        if &blob[at..at + 4] != fourcc {
+            continue;
+        }
+        let size = u32_at(blob, at + 4)? as usize;
+        let end = hdr_end.checked_add(size)?;
+        if end <= blob.len() {
+            return Some(&blob[hdr_end..end]);
+        }
+    }
+    None
+}
+
+/// `[numthreads(x, y, z)]` from a `DXBC` container's `PSV0` chunk (`PSVRuntimeInfo2`, three u32s
+/// at byte 36 of the runtime info struct).
+pub fn psv0_numthreads(blob: &[u8]) -> Option<[u32; 3]> {
+    let payload = dxbc_chunk(blob, b"PSV0")?;
+    let info_size = u32_at(payload, 0)? as usize;
+    if info_size < 48 || payload.len() < 4 + 48 {
+        return None;
+    }
+    let base = 4;
+    let x = u32_at(payload, base + 36)?;
+    let y = u32_at(payload, base + 40)?;
+    let z = u32_at(payload, base + 44)?;
+    if x == 0 || y == 0 || z == 0 {
+        return None;
+    }
+    Some([x, y, z])
+}
+
+/// Extract section 6 (RDNA 2 machine code) from an `ACCC` chunk carrying an `FSPX` v1 section
+/// table (either 16-byte `{id, offset, size, 0}` entries or 12-byte `{id, offset, size}` entries).
+fn extract_accc_fspx_code(blob: &[u8]) -> Option<Result<Vec<u8>, ContainerError>> {
+    let payload = dxbc_chunk(blob, b"ACCC")?;
+    if payload.len() < 16 || payload.get(..4) != Some(b"FSPX") {
+        return None;
+    }
+    let version = u32_at(payload, 4)?;
+    if version != 1 {
+        return Some(Err(ContainerError::BadCode("unsupported FSPX version")));
+    }
+    let count = u32_at(payload, 8)? as usize;
+    if count == 0 || count > 64 {
+        return Some(Err(ContainerError::BadCode("invalid FSPX section count")));
+    }
+    let table16_end = 16usize.checked_add(count.checked_mul(16)?)?;
+    let is_16byte = table16_end <= payload.len()
+        && u32_at(payload, 16 + 4) == Some(table16_end as u32)
+        && (0..count).all(|i| u32_at(payload, 16 + i * 16 + 12) == Some(0));
+    let stride = if is_16byte { 16 } else { 12 };
+    let table_end = 16usize.checked_add(count.checked_mul(stride)?)?;
+    if table_end > payload.len() {
+        return Some(Err(ContainerError::BadCode("truncated FSPX section table")));
+    }
+    for i in 0..count {
+        let base = 16 + i * stride;
+        let id = u32_at(payload, base)?;
+        let offset = u32_at(payload, base + 4)? as usize;
+        let size = u32_at(payload, base + 8)? as usize;
+        if id != 6 {
+            continue;
+        }
+        let end = match offset.checked_add(size) {
+            Some(e) if offset >= table_end && e <= payload.len() => e,
+            _ => return Some(Err(ContainerError::BadCode("FSPX section 6 out of bounds"))),
+        };
+        return Some(Ok(payload[offset..end].to_vec()));
+    }
+    None
+}
+
 /// The stage code inside a console container, header records included.
 pub fn container_code(blob: &[u8]) -> Result<Vec<u8>, ContainerError> {
+    if let Some(res) = extract_accc_fspx_code(blob) {
+        return res;
+    }
     let mut last_err = None;
     for (at, w) in blob.windows(4).enumerate() {
         if w != b"XBCH" {
@@ -265,5 +354,64 @@ mod tests {
             code_words(&v4),
             Err(ContainerError::BadXbch("unsupported version"))
         );
+    }
+
+    fn build_dxbc(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let count = chunks.len();
+        let mut out = vec![0u8; 32 + 4 * count];
+        out[..4].copy_from_slice(b"DXBC");
+        out[20..24].copy_from_slice(&1u32.to_le_bytes());
+        out[28..32].copy_from_slice(&(count as u32).to_le_bytes());
+        for (i, (tag, payload)) in chunks.iter().enumerate() {
+            let off = out.len() as u32;
+            out[32 + 4 * i..36 + 4 * i].copy_from_slice(&off.to_le_bytes());
+            out.extend_from_slice(*tag);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+        }
+        let total = out.len() as u32;
+        out[24..28].copy_from_slice(&total.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn extracts_sixteen_byte_fspx_code_and_psv0_numthreads() {
+        let mut sec6 = Vec::new();
+        sec6.extend_from_slice(&0xD580_0000u32.to_le_bytes());
+        sec6.extend_from_slice(&[0u8; 8]);
+        sec6.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+
+        // FSPX v1 with two 16-byte section descriptors: section 0 (4 bytes) and section 6 (sec6).
+        let table_end = 16 + 2 * 16;
+        let sec6_off = table_end + 4;
+        let total_fspx = sec6_off + sec6.len();
+        let mut fspx = Vec::new();
+        fspx.extend_from_slice(b"FSPX");
+        fspx.extend_from_slice(&1u32.to_le_bytes());
+        fspx.extend_from_slice(&2u32.to_le_bytes());
+        fspx.extend_from_slice(&(total_fspx as u32).to_le_bytes());
+        // section 0
+        fspx.extend_from_slice(&0u32.to_le_bytes());
+        fspx.extend_from_slice(&(table_end as u32).to_le_bytes());
+        fspx.extend_from_slice(&4u32.to_le_bytes());
+        fspx.extend_from_slice(&0u32.to_le_bytes());
+        // section 6
+        fspx.extend_from_slice(&6u32.to_le_bytes());
+        fspx.extend_from_slice(&(sec6_off as u32).to_le_bytes());
+        fspx.extend_from_slice(&(sec6.len() as u32).to_le_bytes());
+        fspx.extend_from_slice(&0u32.to_le_bytes());
+        fspx.extend_from_slice(&[0u8; 4]);
+        fspx.extend_from_slice(&sec6);
+
+        // PSV0 with PSVRuntimeInfo2 (48 bytes) carrying [numthreads(8, 8, 1)] at +36.
+        let mut psv0 = vec![0u8; 4 + 48];
+        psv0[0..4].copy_from_slice(&48u32.to_le_bytes());
+        psv0[4 + 36..4 + 40].copy_from_slice(&8u32.to_le_bytes());
+        psv0[4 + 40..4 + 44].copy_from_slice(&8u32.to_le_bytes());
+        psv0[4 + 44..4 + 48].copy_from_slice(&1u32.to_le_bytes());
+
+        let blob = build_dxbc(&[(b"PSV0", &psv0), (b"ACCC", &fspx)]);
+        assert_eq!(psv0_numthreads(&blob), Some([8, 8, 1]));
+        assert_eq!(code_words(&blob).unwrap(), vec![0xBF81_0000]);
     }
 }

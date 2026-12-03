@@ -73,7 +73,7 @@ fn usage_text() -> &'static str {
        bx-cli probe <pe32+_path>             Classify PE32+ imports by BetterXen track (A-E)\n\
        bx-cli shader <dxbc_blob_path>        Classify a DXBC shader container (DXIL vs ACCC/FSPX)\n\
        bx-cli shader translate <vs> <ps> --out <dir> [--root <layout>]   Translate a console VS/PS pair to HLSL (gfx10-translate); <layout> is the root signature's parameters, e.g. T,S:0:0,C2:1:0,B:2:0[,mem]\n\
-       bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* shaders\n\
+       bx-cli shader coverage <dir>          Rank what blocks translation across a folder of *_VS.* / *_PS.* / *_CS.* shaders\n\
        bx-cli setup [--find] [--target-exe <path>] [--gdk-root <dir>] [--ghidra-results <dir>] [--dxc-dir <dir>]   Remember where the target build, the GDK, the target build's Ghidra results and open-source DXC are on this machine (saved outside the repository); --find searches the home folder for them\n\
        bx-cli preflight                      Check everything work needs: host, CrossOver, the target build, the GDK, the Ghidra results, disk space. Fails if anything is missing\n\
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
@@ -1678,7 +1678,16 @@ fn stop_environment(
         }
         failures
     };
-    report_stop(stop, cleanup, &mut std::io::stderr())
+    let failed = report_stop(stop, cleanup, &mut std::io::stderr());
+    // After SIGTERM's grace period, `wineserver -k` / SIGKILL may leave a target stuck
+    // exiting. That holds wired GPU memory until reboot (#823).
+    if matches!(stop, Stop::TimedOut)
+        && let Ok(stuck) = supervise::inspect_stuck_exiting_wine()
+        && let Some(message) = supervise::escalation_warning(&stuck)
+    {
+        diag(format_args!("warning: {message}"));
+    }
+    failed
 }
 
 /// How many trailing bytes of a log are remembered to recognize it again after the run.
@@ -1768,6 +1777,19 @@ fn cmd_run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // #823: a stuck exiting Wine process holds wired GPU memory until reboot. Refuse before
+    // any guest, prefix init, or wineserver work.
+    match supervise::inspect_stuck_exiting_wine() {
+        Ok(stuck) => {
+            if let Some(message) = supervise::preflight_message(&stuck) {
+                diag(format_args!("error: {message}"));
+                return ExitCode::FAILURE;
+            }
+        }
+        Err(error) => diag(format_args!(
+            "warning: cannot check for a stuck exiting Wine process: {error}"
+        )),
+    }
     let RunArgs {
         exe,
         shims_dir,
@@ -2273,7 +2295,7 @@ fn cmd_shader_translate(args: &[String]) -> ExitCode {
 /// `*_PS.*`) translate, and what blocks the rest, most frequent first.
 fn cmd_shader_coverage(args: &[String]) -> ExitCode {
     let [dir] = args else {
-        eprintln!("usage: bx-cli shader coverage <folder of *_VS.* / *_PS.* shaders>");
+        eprintln!("usage: bx-cli shader coverage <folder of *_VS.* / *_PS.* / *_CS.* shaders>");
         return ExitCode::FAILURE;
     };
     let cov = match gfx10_translate::coverage::scan(Path::new(dir)) {

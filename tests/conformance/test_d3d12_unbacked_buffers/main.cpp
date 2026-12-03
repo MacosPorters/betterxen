@@ -95,9 +95,12 @@ std::string read_log() {
     return text;
 }
 
-size_t count_of(const std::string& text, const char* needle) {
+// bx_log_emit writes one object per line, with the event immediately before the detail:
+// "event":"unimpl_api","detail":"<dll>!<symbol>". A stub_caller line repeats the symbol and must not count.
+size_t count_of(const std::string& text, const char* stub) {
+    const std::string needle = std::string("\"event\":\"unimpl_api\",\"detail\":\"d3d12_xs.dll!") + stub + "\"";
     size_t n = 0;
-    for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + 1)) ++n;
+    for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) ++n;
     return n;
 }
 

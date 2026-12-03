@@ -384,6 +384,16 @@ fn data_count(name: &str) -> u8 {
         ("xyzw", 4),
         ("xyz", 3),
         ("_xy", 2),
+        ("read2_b64", 4),
+        ("read2st64_b64", 4),
+        ("read2_b32", 2),
+        ("read2st64_b32", 2),
+        ("_b128", 4),
+        ("_b96", 3),
+        ("_b64", 2),
+        ("_u64", 2),
+        ("_i64", 2),
+        ("_x2", 2),
     ] {
         if name.contains(suffix) {
             return n;
@@ -526,6 +536,20 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
         let op = bits(w, 8, 8);
         name = named(opcodes::SOP1, Format::Sop1, op)?;
         let c = count_of(name);
+        let (cd, cs) = if matches!(
+            name,
+            "s_flbit_i32_b64"
+                | "s_bcnt1_i32_b64"
+                | "s_bcnt0_i32_b64"
+                | "s_ff0_i32_b64"
+                | "s_ff1_i32_b64"
+        ) {
+            (1, 2)
+        } else if name == "s_bitreplicate_b64_b32" {
+            (2, 1)
+        } else {
+            (c, c)
+        };
         (format, opcode, len, literal_fields) = (Format::Sop1, op, 1, vec![bits(w, 0, 8)]);
         let no_dst = matches!(
             name,
@@ -533,10 +557,10 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
         );
         let no_src = matches!(name, "s_getpc_b64");
         if !no_dst {
-            ops.push(sgpr(bits(w, 16, 7), c));
+            ops.push(sgpr(bits(w, 16, 7), cd));
         }
         if !no_src {
-            ops.push(source(bits(w, 0, 8), c, None));
+            ops.push(source(bits(w, 0, 8), cs, None));
         }
     } else if w >> 28 == 0xB {
         let op = bits(w, 23, 5);
@@ -709,7 +733,12 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                     }
                     first_src = ops.len();
                     for (i, &s) in srcs[..nsrc].iter().enumerate() {
-                        let cs = if name.starts_with("v_cndmask") && i == 2 {
+                        let cs = if (name.starts_with("v_cndmask") && i == 2)
+                            || (i == 0
+                                && matches!(
+                                    name,
+                                    "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64"
+                                )) {
                             1
                         } else {
                             c
@@ -918,7 +947,11 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                     ops.push(vgpr(bits(w1, 24, 8), data_count(name)));
                 }
                 ops.push(vgpr(bits(w1, 0, 8), 1));
-                if name.contains("write")
+                if name.contains("write2") {
+                    let elem = if name.contains("_b64") { 2 } else { 1 };
+                    ops.push(vgpr(bits(w1, 8, 8), elem));
+                    ops.push(vgpr(bits(w1, 16, 8), elem));
+                } else if name.contains("write")
                     || name.contains("store")
                     || (name.starts_with("ds_") && !name.contains("read") && !name.contains("load"))
                 {

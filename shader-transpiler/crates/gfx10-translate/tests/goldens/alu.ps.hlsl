@@ -1,3 +1,5 @@
+uint bx_bfe_u(uint v, uint s) { uint o = s & 31u; uint w = (s >> 16) & 127u; if (w == 0u) return 0u; uint r = v >> o; return (w >= 32u - o) ? r : (r & ((1u << w) - 1u)); }
+uint bx_bfe_i(uint v, uint s) { uint o = s & 31u; uint w = (s >> 16) & 127u; if (w == 0u) return 0u; if (w >= 32u - o) return (uint)((int)v >> o); uint k = 32u - w; return (uint)((int)((v >> o) << k) >> k); }
 float4 main(float4 pos : SV_Position, float4 attr0 : PARAM0) : SV_Target0 {
     uint v2 = 0;
     uint v3 = 0;
@@ -15,6 +17,7 @@ float4 main(float4 pos : SV_Position, float4 attr0 : PARAM0) : SV_Target0 {
     uint s23 = 0;
     uint s24 = 0;
     uint s25 = 0;
+    uint s26 = 0;
     v2 = asuint(attr0.x);
     v3 = asuint(attr0.y);
     s20 = 4660u;
@@ -30,6 +33,7 @@ float4 main(float4 pos : SV_Position, float4 attr0 : PARAM0) : SV_Target0 {
     s24 = min(s23, s22);
     s24 = max(s24, s20);
     s25 = reversebits(s24);
+    s26 = bx_bfe_u(s25, 0x100000u);
     v4 = (v2 << (2u & 31u));
     v4 = (v4 >> (16u & 31u));
     v4 = (uint)((int)v4 >> (1u & 31u));

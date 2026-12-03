@@ -24,9 +24,24 @@ pub mod translate;
 
 pub use decode::{Format, Inst, Operand, decode};
 pub use translate::{
-    RootKind, RootLayout, RootParameter, Stage, Translation, Unsupported, translate_pair,
-    translate_pair_rooted,
+    ComputeTranslation, RootKind, RootLayout, RootParameter, Stage, Translation, Unsupported,
+    translate_compute_rooted, translate_pair, translate_pair_rooted,
 };
+
+/// Decodes and translates a compute shader blob (console `DXBC` container with `PSV0` and
+/// `ACCC`/`XBCH`, or raw code with explicit `numthreads`).
+pub fn translate_compute_blob_rooted(
+    cs: &[u8],
+    numthreads_override: Option<[u32; 3]>,
+    root: Option<&RootLayout>,
+) -> Result<ComputeTranslation, Unsupported> {
+    let words = container::code_words(cs).map_err(|e| Unsupported(format!("CS: {e}")))?;
+    let numthreads = numthreads_override
+        .or_else(|| container::psv0_numthreads(cs))
+        .ok_or_else(|| Unsupported("CS: missing [numthreads] in PSV0".to_string()))?;
+    let insts = decode(&words).map_err(|e| Unsupported(format!("CS decode: {e}")))?;
+    translate_compute_rooted(&insts, numthreads, root)
+}
 
 /// Decodes and translates a VS/PS pair given as console containers or raw code blobs.
 pub fn translate_blobs(vs: &[u8], ps: &[u8]) -> Result<Translation, Unsupported> {

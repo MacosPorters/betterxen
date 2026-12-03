@@ -264,6 +264,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     bx_xbox_sync_mapped_buffers();
     bx_xbox_refresh_bound_memory(host.data(), count);
     bx_console_submit(queue, host.data(), count);
+    bx_title_copy_note_submission();
     QueueState* s = any ? state_for(queue) : nullptr;
     if (!s) {
         if (any) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", "no fences for this queue; writes and waits dropped");

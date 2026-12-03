@@ -158,32 +158,60 @@ void set_list_null(ID3D12GraphicsCommandList* list, bool null_bound, std::shared
     }
 }
 
-/* True when the work must be skipped. A draw (`draw`) with a console pipeline bound binds its
-   translated host pipeline instead, when there is one. */
-bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = false) {
+/* Forward declaration for g_threads_lock / g_pipeline_threads / g_list_pipeline used in list_skips. */
+std::mutex g_threads_lock;
+std::unordered_map<const void*, std::array<UINT, 3>> g_pipeline_threads;   // host compute pipeline -> numthreads
+std::unordered_map<const void*, const void*> g_list_pipeline;               // host list -> bound host pipeline
+
+/* True when the work must be skipped. A draw (`draw`) or dispatch (`dispatch`) with a console
+   pipeline bound translates, binds its host pipeline, and runs instead, when translatable. */
+bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = false, bool dispatch = false) {
     std::shared_ptr<BxConsolePipeline> console;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         if (!contains(g_lists, g_list_count, list)) return false;
-        if (draw) {
+        if (draw || dispatch) {
             auto it = g_list_console.find(list);
             if (it != g_list_console.end()) console = it->second;
         }
     }
     if (console) {
-        if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
-            bx_console_record_draw(list, console);
-            list->SetPipelineState(host);
-            bx_xbox_rect_note_pipeline(list, host);
-            static std::atomic<uint64_t> drawn{0};
-            const uint64_t k = ++drawn;
-            if ((k & (k - 1)) == 0) {
-                char detail[96];
-                std::snprintf(detail, sizeof(detail), "%s with a translated console pipeline; total=%llu", what,
-                              static_cast<unsigned long long>(k));
-                bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_draw", detail);
+        if (dispatch && bx_console_pipeline_is_compute(console.get())) {
+            std::array<UINT, 3> threads{};
+            ID3D12PipelineState* host = bx_console_pipeline_for_dispatch(console.get(), &threads);
+            if (host && bx_console_dispatch_bound(list, console)) {
+                bx_console_record_dispatch(list, console);
+                list->SetPipelineState(host);
+                {
+                    std::lock_guard<std::mutex> guard(g_threads_lock);
+                    g_list_pipeline[list] = host;
+                    if (threads[0] && threads[1] && threads[2]) g_pipeline_threads[host] = threads;
+                }
+                static std::atomic<uint64_t> dispatched{0};
+                const uint64_t k = ++dispatched;
+                if ((k & (k - 1)) == 0) {
+                    char detail[96];
+                    std::snprintf(detail, sizeof(detail), "%s with a translated console compute pipeline; total=%llu", what,
+                                  static_cast<unsigned long long>(k));
+                    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_dispatch", detail);
+                }
+                return false;
             }
-            return false;
+        } else if (draw && !bx_console_pipeline_is_compute(console.get())) {
+            if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
+                bx_console_record_draw(list, console);
+                list->SetPipelineState(host);
+                bx_xbox_rect_note_pipeline(list, host);
+                static std::atomic<uint64_t> drawn{0};
+                const uint64_t k = ++drawn;
+                if ((k & (k - 1)) == 0) {
+                    char detail[96];
+                    std::snprintf(detail, sizeof(detail), "%s with a translated console pipeline; total=%llu", what,
+                                  static_cast<unsigned long long>(k));
+                    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "console_draw", detail);
+                }
+                return false;
+            }
         }
     }
     static std::atomic<uint64_t> skipped{0};
@@ -250,10 +278,6 @@ void log_extended(const char* kind, UINT count) {
  * version 2 adds NumThreadsX/Y/Z at byte 36 (after the 36 bytes of PSVRuntimeInfo1; public DXC
  * DxilPipelineStateValidation.h, MIT; noted for console containers on #755).
  */
-std::mutex g_threads_lock;
-std::unordered_map<const void*, std::array<UINT, 3>> g_pipeline_threads;   // host compute pipeline -> numthreads
-std::unordered_map<const void*, const void*> g_list_pipeline;               // host list -> bound host pipeline
-
 bool psv0_numthreads(const void* bytes, size_t len, std::array<UINT, 3>* out) {
     const auto* b = static_cast<const uint8_t*>(bytes);
     auto u32 = [&](size_t at) {
@@ -289,7 +313,10 @@ HRESULT create_compute(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc
     admitted.pRootSignature = bx_xbox_unwrap_as(desc->pRootSignature);
     HRESULT hr = gate.admit("compute", "CS", desc->CS, admitted.CS);
     if (SUCCEEDED(hr)) hr = device->CreateComputePipelineState(&admitted, riid, ppv);
-    if (FAILED(hr)) return refused(device, hr, "compute", riid, ppv, nullptr, true);
+    if (FAILED(hr)) {
+        return refused(device, hr, "compute", riid, ppv,
+                       bx_console_compute_pipeline_create(device, admitted.pRootSignature, desc->CS), true);
+    }
     std::array<UINT, 3> threads{};
     if (*ppv && psv0_numthreads(desc->CS.pShaderBytecode, desc->CS.BytecodeLength, &threads)) {
         std::lock_guard<std::mutex> guard(g_threads_lock);
@@ -361,8 +388,8 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
         type = host_topology_type(type);
         std::memcpy(&stream[topology_at], &type, sizeof(type));
     }
-    D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
-    admitted.pPipelineStateSubobjectStream = stream.data();
+    // copy_stream renumbered the stream for the host and may have dropped Xbox-only records.
+    const D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     // The shader gate refused a stage: console code. The pair is kept for its first draw.
     if (FAILED(hr)) return refused(device, hr, "stream", riid, ppv, bx_console_pipeline_create(device, stream, offsets, names, root_offset));
     hr = device->CreatePipelineState(&admitted, riid, ppv);
@@ -425,6 +452,13 @@ void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* sel
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     bx_console_note_table(list, param, base.ptr);
     list->SetGraphicsRootDescriptorTable(param, bx_xbox_host_gpu_handle(base));
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootDescriptorTable");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    bx_console_note_compute_table(list, param, base.ptr);
+    list->SetComputeRootDescriptorTable(param, bx_xbox_host_gpu_handle(base));
 }
 
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_compute_pipeline_state(void* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
@@ -510,7 +544,7 @@ void STDMETHODCALLTYPE bx_xbox_list_draw_indexed_instanced(void* self, UINT indi
 void STDMETHODCALLTYPE bx_xbox_list_dispatch(void* self, UINT x, UINT y, UINT z) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "Dispatch");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (!list_skips(list, "Dispatch")) list->Dispatch(x, y, z);
+    if (!list_skips(list, "Dispatch", false, true)) list->Dispatch(x, y, z);
 }
 
 /* DispatchX (GDK d3d12_xs.h): Dispatch plus D3D12XBOX_DISPATCH_FLAGS. Most flags steer the
@@ -521,7 +555,7 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch(void* self, UINT x, UINT y, UINT z)
 void STDMETHODCALLTYPE bx_xbox_list_dispatch_x(void* self, UINT x, UINT y, UINT z, UINT flags) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchX");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (list_skips(list, "DispatchX")) return;
+    if (list_skips(list, "DispatchX", false, true)) return;
     constexpr UINT kUseThreadDimensions = 0x20;
     if (flags & kUseThreadDimensions) {
         // Thread counts: groups = ceil(threads / [numthreads]) of the bound pipeline.
@@ -590,7 +624,7 @@ void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSi
                                                      ID3D12Resource* count, UINT64 count_offset) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "ExecuteIndirect");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (list_skips(list, "ExecuteIndirect")) return;
+    if (list_skips(list, "ExecuteIndirect", true, true)) return;
     ID3D12Resource* host_arguments = bx_xbox_unwrap_as(arguments);
     ID3D12Resource* host_count = bx_xbox_unwrap_as(count);
     list->ExecuteIndirect(bx_xbox_unwrap_as(signature), max_commands, host_arguments,

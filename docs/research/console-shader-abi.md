@@ -111,6 +111,27 @@ Recorded 2026-11-30, from pixel shaders of the target build that index the sampl
 
 **Not probed:** the memory-based form with these flags, vertex shaders, compute (where root data starts at `s4`), and whether a heap pointer can be absent from user data when a stage does not index that heap.
 
+## Compute stage: entry registers (ACO path)
+
+Recorded 2026-11-30, for compute translation (#746). Compiled with `xdxc -T cs_6_6` (its ACO back end, the code ACCC containers carry) and read with `cargo run -p gfx10-translate --example listing`. Same host and GDK as the graphics probes. Shaders of the project's own:
+
+| Probe | Root signature | `[numthreads]` | What the code reads |
+| --- | --- | --- | --- |
+| corpus `groupid` | `RootConstants(4, b0), SRV(t0), UAV(u0)` | 8, 8, 1 | constant 0 `s4`; UAV address `s10`, `s11`; group ID x `s12`, y `s13`; thread ID x `v0`, y `v1` |
+| c0 | `UAV(u0)` | 4, 4, 4 | UAV address `s4`, `s5`; group ID z `s8` (x, y unused); thread ID x `v0`, y `v1`, z `v2` |
+| c1 | `UAV(u0)` | 64, 1, 1 | UAV address `s4`, `s5`; group ID x `s6`, y `s7`, z `s8` |
+| c2 | `DescriptorTable(CBV(b0)), UAV(u0), DescriptorTable(UAV(u1))` | 8, 8, 1 | table pointers `s4`, `s7`; UAV address `s5`, `s6`; group ID x `s8`, y `s9`; a `RWTexture2D` written with `image_store ... dim:2D` |
+| c3 | `RootFlags(XBOX_FORCE_MEMORY_BASED_ABI), RootConstants(2, b0), UAV(u0)` | 8, 8, 1 | root data at `s0` + (`s1` & 0xff): constants at bytes 0 and 4, UAV address at 8; group ID x `s4`, y `s5`, z `s6` |
+
+**Measured:**
+- **Root data starts at `s4`** in a compute shader (at `s8` in a vertex or pixel shader), with the same packing: one register per table pointer or constant, two per root CBV, SRV or UAV, in parameter order.
+- **Group IDs follow the root data**: x, y and z in the next three registers, all three present even when the shader reads only one (c0 reads z at `s4 + 2 + 2`). With the memory-based form, no root data is in registers and the group IDs are in `s4`, `s5`, `s6`.
+- **Thread IDs within the group** are in `v0`, `v1`, `v2`.
+- `SV_DispatchThreadID` and `SV_GroupIndex` are computed by the code from these (`v_lshl_add_u32 v2, s12, 3, v0` for x with 8 threads).
+- **`[numthreads]`** is not in the console code. It is in the container's `PSV0` part (`PSVRuntimeInfo2`, three `uint32` at byte 36 of the runtime info), which the target build's compute containers also carry; the corpus kernel's values read back as 8, 8, 1.
+
+**Not probed:** what `s0`–`s3` hold in the register form, scratch and LDS setup, wave32 code (`[WaveSize(32)]`), and compute shaders that use more root data than fits in registers without the flag.
+
 ## Open
 
 - **Graphics stages:** root data is probed above; vertex and pixel inputs and exports are not.

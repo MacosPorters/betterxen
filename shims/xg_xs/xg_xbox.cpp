@@ -4,12 +4,13 @@
  * XGSuggestSwizzleMode(const XG_RESOURCE_DESC*, flags, XG_TEXTURE_LAYOUT*). Only the structure
  * layouts, enum values and the method order are taken from there; no header text is reproduced.
  *
- * The layout this computer reports is BetterXen's, not the console's: every texture is laid out
- * linearly (swizzle mode LINEAR), mip-major (each mip holds all of its array or depth slices),
- * rows aligned to 256 bytes, mips to 512 bytes, the resource to 64 KB. Depth-stencil formats
- * get a separate depth plane and stencil plane. Every method uses the same layout, so sizes,
- * offsets, texel addresses and copies agree with each other. Data a title stores pre-tiled for
- * the console's swizzle modes is not detiled by this layer.
+ * Linear layouts (explicit LINEAR, row-major, and an undefined swizzle) are mip-major, with
+ * rows aligned to 256 bytes and mips to 512. The resource size is that linear size: it is not
+ * rounded up to 64 KiB. A default layout (UNKNOWN, 0) is the suggested swizzle instead
+ * (SW_4KB_S for a colour texture, SW_64KB_Z when the format has a stencil plane). Depth-stencil
+ * formats get a separate depth plane and stencil plane. Every method uses the same layout, so
+ * sizes, offsets, texel addresses and copies agree with each other. Data a title stores
+ * pre-tiled for the console's swizzle modes is not detiled by this layer.
  *
  * An explicit request for XG_TEXTURE_LAYOUT_SWIZZLE_MODE_64KB_S on a 2D texture that fits in
  * one 64 KiB tile (one mip, one slice, 4-, 8- or 16-byte elements) uses the public RDNA 2
@@ -43,9 +44,10 @@ enum : uint32_t {
     kDimTexture2D = 3,
     kDimTexture3D = 4,
 };
-// XG_TEXTURE_LAYOUT: 0 default (XG chooses), 1 row major, 2 64 KB with an undefined swizzle, or
-// 0x100 | XG_SWIZZLE_MODE to request one swizzle mode.
+// XG_TEXTURE_LAYOUT: 0 default (the suggested swizzle; see suggested_layout), 1 row major,
+// 2 64 KB with an undefined swizzle, or 0x100 | XG_SWIZZLE_MODE to request one swizzle mode.
 constexpr uint32_t kLayoutSwizzleFlag = 0x100;
+constexpr uint32_t kLayout64KbUndefined = 2;       // XG_TEXTURE_LAYOUT_64KB: 64 KB, undefined swizzle
 constexpr uint32_t kLayoutSwizzleLinear = 0x100;   // XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR
 constexpr uint32_t kSwizzleModeLinear = 0;
 constexpr uint32_t kSwizzleMode64KbS = 9;          // XG_SWIZZLE_MODE_64KB_S
@@ -220,7 +222,22 @@ bool format_info(uint32_t f, FormatInfo* out) {
     if (f >= DXGI_FORMAT_B5G6R5_UNORM && f <= DXGI_FORMAT_B5G5R5A1_UNORM) return set(1, 2);
     if (f >= DXGI_FORMAT_B8G8R8A8_UNORM && f <= DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) return set(1, 4);
     if (f == DXGI_FORMAT_B4G4R4A4_UNORM) return set(1, 2);
+    // Console formats past the PC DXGI set. Element sizes are the format's bit width: 32, 16 or 8.
+    // 118 is a depth-stencil texture, so it has a stencil plane, as D24_UNORM_S8_UINT does.
+    // 119 and 120 are that texture's depth and stencil views; each element is the 16-bit plane.
+    if (f == 116 || f == 117 || f == 189) return set(1, 4);   // R10G10B10_7E3_A2_FLOAT, _6E4_A2_FLOAT, _SNORM_A2_UNORM
+    if (f == 118) return set(1, 2, 1);                        // D16_UNORM_S8_UINT
+    if (f == 119 || f == 120) return set(1, 2);               // R16_UNORM_X8_TYPELESS, X16_TYPELESS_G8_UINT
+    if (f == 190) return set(1, 1);                           // R4G4_UNORM
     return false;
+}
+
+// Layout value XGSuggestSwizzleMode writes. UNKNOWN on a texture means this layout.
+uint32_t suggested_layout(const XgResourceDesc& desc) {
+    if (desc.Dimension < kDimTexture1D || desc.Dimension > kDimTexture3D) return kLayoutSwizzleLinear;
+    FormatInfo fi{1, 1, 0};
+    const uint32_t mode = format_info(desc.Format, &fi) && fi.stencil ? 8u : 5u;   // 64KB_Z, or 4KB_S
+    return kLayoutSwizzleFlag | mode;
 }
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -592,21 +609,24 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
     const uint32_t samples = d.SampleDesc.Count ? d.SampleDesc.Count : 1;
     c->block_ = fi.block;
     c->slices_ = d.Dimension == kDimTexture3D ? 1 : depth_or_array;
-    // Default, row-major and undefined-swizzle requests leave the choice to XG: BetterXen picks
-    // linear and reports it. A request for SW_64KB_S on one 2D tile gets that layout. Any other
-    // requested swizzle mode is laid out linearly and reported as LINEAR (titles do not expect
-    // XGCreateTextureComputer to fail for a mode they ask for); each such mode is logged once.
+    // UNKNOWN (0) is the suggested swizzle, not linear. Row-major and undefined-swizzle stay
+    // linear. A request for SW_64KB_S on one 2D tile gets that layout. Any other requested
+    // swizzle mode is computed by addrlib; if addrlib refuses it, the texture is laid out
+    // linearly and reported as LINEAR (titles do not expect XGCreateTextureComputer to fail
+    // for a mode they ask for). Each such mode is logged once.
+    XgResourceDesc chosen = d;
+    if (chosen.Layout == 0) chosen.Layout = suggested_layout(chosen);
     const uint32_t width_el = static_cast<uint32_t>((d.Width + fi.block - 1) / fi.block);
     const uint32_t height_el = (height + fi.block - 1) / fi.block;
     Sw64kbS sw{};
-    const bool requested = (d.Layout & kLayoutSwizzleFlag) && d.Layout != kLayoutSwizzleLinear;
+    const bool requested = (chosen.Layout & kLayoutSwizzleFlag) && chosen.Layout != kLayoutSwizzleLinear;
     // XG refuses SW_4KB_R_X (0x17) for colour textures (E_INVALIDARG; compared against the GDK's
     // PC xg_xs.dll on 2D colour formats), so a title takes its own fallback.
-    if (d.Layout == (kLayoutSwizzleFlag | 0x17u) && !fi.stencil) {
+    if (chosen.Layout == (kLayoutSwizzleFlag | 0x17u) && !fi.stencil) {
         c->Release();
         return E_INVALIDARG;
     }
-    const bool single_tile_s = d.Layout == (kLayoutSwizzleFlag | kSwizzleMode64KbS) && d.Dimension == kDimTexture2D &&
+    const bool single_tile_s = chosen.Layout == (kLayoutSwizzleFlag | kSwizzleMode64KbS) && d.Dimension == kDimTexture2D &&
                                mips == 1 && depth_or_array == 1 && samples == 1 && !fi.stencil &&
                                sw64kb_s_params(fi.bytes, &sw) && width_el <= sw.tile_x && height_el <= sw.tile_y;
     if (requested && !single_tile_s) {
@@ -620,7 +640,7 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
         req.depth_or_array = depth_or_array;
         req.mips = mips;
         req.samples = samples;
-        req.swizzle = d.Layout & 0xffu;
+        req.swizzle = chosen.Layout & 0xffu;
         req.alignment = d.Alignment;
         if (xg_addr_compute(req, &c->addr_lay_)) {
             const XgAddrLayout& a = c->addr_lay_;
@@ -664,7 +684,7 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
             *out = c;
             return S_OK;
         }
-        log_linear_instead(&d);
+        log_linear_instead(&chosen);
     }
     if (single_tile_s) {
         c->swizzled_ = true;
@@ -732,7 +752,10 @@ HRESULT LayoutComputer::create(const XgResourceDesc& d, XGTextureAddressComputer
         p.SizeBytes = cursor - p.BaseOffsetBytes;
         p.SliceSizeBytes = p.MipLayout[0].Slice2DSizeBytes;
     }
-    L.SizeBytes = align_up(cursor, kResourceAlign);
+    // The linear size itself: 64 KiB rounding is not part of a linear layout. A request for the
+    // 64 KB layout with an undefined swizzle keeps a whole number of 64 KiB tiles, since that is
+    // what the title asked to allocate.
+    L.SizeBytes = d.Layout == kLayout64KbUndefined ? align_up(cursor, kResourceAlign) : cursor;
     *out = c;
     return S_OK;
 }
@@ -763,16 +786,9 @@ __declspec(dllexport) HRESULT WINAPI XGCreateTextureComputer(const XgResourceDes
 
 __declspec(dllexport) HRESULT WINAPI XGSuggestSwizzleMode(const XgResourceDesc* desc, uint32_t, uint32_t* layout) {
     if (!desc || !layout) return E_INVALIDARG;
-    if (desc->Dimension == kDimBuffer || desc->Dimension < kDimBuffer || desc->Dimension > kDimTexture3D) {
-        *layout = kLayoutSwizzleLinear;
-        return S_OK;
-    }
-    // Colour textures: SW_4KB_S (0x105), the mode the GDK's PC xg_xs.dll suggests for 2D colour
-    // textures from 4x4 up to 1920x1080, one mip or a full chain, 4 KB or default alignment
-    // (measured against that library; #790). Depth/stencil keeps the stencil-capable mode.
-    FormatInfo fi{1, 1, 0};
-    const uint32_t mode = format_info(desc->Format, &fi) && fi.stencil ? 8u : 5u;
-    *layout = kLayoutSwizzleFlag | mode;
+    // Colour textures: SW_4KB_S (0x105). A format with a stencil plane: SW_64KB_Z (0x108).
+    // Buffers and any other dimension: LINEAR. UNKNOWN on a texture selects this same layout.
+    *layout = suggested_layout(*desc);
     return S_OK;
 }
 

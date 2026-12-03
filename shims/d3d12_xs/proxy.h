@@ -119,10 +119,12 @@ using BxCommandListProxy = BxChildProxy<BxCommandListProxyGen>;
 
 #endif /* BETTERXEN_D3D12_XS_PROXY_H */
 
-/* Validates and copies a pipeline-state stream (proxy.cpp, #576): shader payload offsets and
- * stage names, and the root-signature payload offset when `root_offset` is given. */
+/* Validates and copies a title's pipeline-state stream (proxy.cpp, #576), read with the GDK's
+ * subobject numbers and written with the host's; Xbox-only subobjects are left out, so pass
+ * copy.size() on, not SizeInBytes. Reports shader payload offsets and stage names, and the
+ * root-signature payload offset when `root_offset` is given. */
 HRESULT copy_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<uint8_t>& copy,
                     std::vector<size_t>& stage_offsets, std::vector<const char*>& stage_names,
                     size_t* root_offset);
-/* The payload offset of the subobject of `type` in a stream copy_stream accepted, or SIZE_MAX. */
+/* The payload offset of the subobject of host `type` in a stream copy_stream produced, or SIZE_MAX. */
 size_t bx_stream_payload(const std::vector<uint8_t>& stream, uint32_t type);

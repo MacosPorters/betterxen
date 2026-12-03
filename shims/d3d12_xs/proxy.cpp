@@ -1,6 +1,7 @@
 #include "proxy.h"
 #include "vmem.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -454,15 +455,49 @@ constexpr size_t record_size() {
     return (offsetof(StreamRecord<Payload>, payload) + sizeof(Payload) + 7) & ~static_cast<size_t>(7);
 }
 
+/* The title's stream uses the GDK's subobject numbering (d3d12_xs.h). It matches the PC SDK's
+ * up to VIEW_INSTANCING (22) and then differs: the GDK has AS = 23 and MS = 24, then five
+ * Xbox-only subobjects at 25..29, where the PC SDK has AS = 24 and MS = 25. A stream is read
+ * with the GDK's numbers and handed to D3DMetal with the host's. */
+enum : uint32_t {
+    kXboxSubobjectAS = 23,
+    kXboxSubobjectMS = 24,
+    kXboxSubobjectPixelShaderOptions = 25,
+    kXboxSubobjectDepthStencilOptions = 26,
+    kXboxSubobjectGraphicsShaderLimits = 27,
+    kXboxSubobjectTessellationParameters = 28,
+    kXboxSubobjectComputeShaderLimits = 29,
+    kXboxSubobjectLimit = 30,
+    /* A host type for an Xbox-only subobject: it has no D3D12 counterpart and is left out of
+     * the host stream. */
+    kNoHostSubobject = UINT32_MAX,
+};
+
+/* Payload layouts of the Xbox-only subobjects, as d3d12_xs.h declares them. Only their size and
+ * alignment matter here: the walker steps over them. */
+struct XboxPixelShaderOptionsDesc { UINT options[8]; };
+struct XboxDepthStencilOptionsDesc { BOOL flags[4]; UINT8 masks_and_refs[6]; };
+struct XboxGraphicsShaderLimitsDesc { UINT values[15]; };
+struct XboxTessellationParametersDesc { UINT patches; FLOAT factor_threshold; UINT ds_wave_threshold; };
+struct XboxComputeShaderLimitsDesc { UINT values[6]; };
+static_assert(sizeof(XboxPixelShaderOptionsDesc) == 32, "8 four-byte options");
+static_assert(sizeof(XboxDepthStencilOptionsDesc) == 24, "4 BOOLs and 6 bytes, padded to 4");
+static_assert(sizeof(XboxGraphicsShaderLimitsDesc) == 60, "15 four-byte values");
+static_assert(sizeof(XboxTessellationParametersDesc) == 12, "3 four-byte values");
+static_assert(sizeof(XboxComputeShaderLimitsDesc) == 24, "6 four-byte values");
+
 struct StreamSubobject {
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
+    uint32_t type;      /* the GDK's number, as the title writes it */
+    uint32_t host_type; /* the host SDK's number, or kNoHostSubobject */
     size_t payload_offset;
     size_t record_size;
     const char* stage; /* non-null only for a shader subobject */
 };
 
 #define BX_SUBOBJECT(tag, type, stage) \
-    {tag, payload_at<type>(), record_size<type>(), stage}
+    {static_cast<uint32_t>(tag), static_cast<uint32_t>(tag), payload_at<type>(), record_size<type>(), stage}
+#define BX_XBOX_SUBOBJECT(xbox, host, type, stage) \
+    {xbox, static_cast<uint32_t>(host), payload_at<type>(), record_size<type>(), stage}
 constexpr StreamSubobject kStreamSubobjects[] = {
     BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, void*, nullptr),
     BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE, "VS"),
@@ -487,9 +522,15 @@ constexpr StreamSubobject kStreamSubobjects[] = {
     BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, UINT, nullptr),
     BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1, nullptr),
     BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, D3D12_VIEW_INSTANCING_DESC, nullptr),
-    BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE, "AS"),
-    BX_SUBOBJECT(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE, "MS"),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectAS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE, "AS"),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectMS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE, "MS"),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectPixelShaderOptions, kNoHostSubobject, XboxPixelShaderOptionsDesc, nullptr),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectDepthStencilOptions, kNoHostSubobject, XboxDepthStencilOptionsDesc, nullptr),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectGraphicsShaderLimits, kNoHostSubobject, XboxGraphicsShaderLimitsDesc, nullptr),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectTessellationParameters, kNoHostSubobject, XboxTessellationParametersDesc, nullptr),
+    BX_XBOX_SUBOBJECT(kXboxSubobjectComputeShaderLimits, kNoHostSubobject, XboxComputeShaderLimitsDesc, nullptr),
 };
+#undef BX_XBOX_SUBOBJECT
 #undef BX_SUBOBJECT
 
 /* Pin the layout facts the walker depends on, measured with this toolchain. A header change
@@ -504,48 +545,81 @@ static_assert(payload_at<D3D12_RT_FORMAT_ARRAY>() == 4, "RT_FORMAT_ARRAY payload
 static_assert(payload_at<D3D12_DEPTH_STENCIL_DESC1>() == 4, "DEPTH_STENCIL1 payload sits at offset 4");
 static_assert(payload_at<void*>() == 8 && record_size<void*>() == 16, "root signature record");
 static_assert(payload_at<D3D12_INPUT_LAYOUT_DESC>() == 8, "INPUT_LAYOUT payload sits at offset 8");
+static_assert(record_size<XboxPixelShaderOptionsDesc>() == 40, "PIXEL_SHADER_OPTIONS record");
+static_assert(record_size<XboxDepthStencilOptionsDesc>() == 32, "DEPTH_STENCIL_OPTIONS record");
+static_assert(record_size<XboxGraphicsShaderLimitsDesc>() == 64, "GRAPHICS_SHADER_LIMITS record");
+static_assert(record_size<XboxTessellationParametersDesc>() == 16, "TESSELLATION_PARAMETERS record");
+static_assert(record_size<XboxComputeShaderLimitsDesc>() == 32, "COMPUTE_SHADER_LIMITS record");
+static_assert(static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING) == 22,
+              "the GDK and the host SDK agree on 0..22");
 
+/* `type` in the GDK's numbering (a title's stream). */
 const StreamSubobject* find_subobject(uint32_t type) {
     for (const StreamSubobject& entry : kStreamSubobjects) {
-        if (static_cast<uint32_t>(entry.type) == type) return &entry;
+        if (entry.type == type) return &entry;
     }
     return nullptr;
 }
 
-/* Copies the caller's stream into `copy` so the gate can substitute prepared bytecode without
- * touching memory it does not own, and records where each shader payload sits (and, when
- * `root_offset` is given, the root-signature payload, or SIZE_MAX without one). An unknown tag,
- * or a payload that overruns SizeInBytes, is rejected. */
+/* `type` in the host SDK's numbering (a stream copy_stream produced). */
+static const StreamSubobject* find_host_subobject(uint32_t type) {
+    for (const StreamSubobject& entry : kStreamSubobjects) {
+        if (entry.host_type == type) return &entry;
+    }
+    return nullptr;
+}
+
+static void note_xbox_only_subobject(uint32_t type) {
+    static std::atomic<uint32_t> seen{0};
+    const uint32_t bit = 1u << type;
+    if (seen.fetch_or(bit) & bit) return;
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "Xbox-only pipeline subobject %u not applied: D3D12 has no counterpart",
+                  type);
+    bx_log_emit(BX_LOG_WARN, "d3d12_xs", "pso_stream_xbox_subobject", detail);
+}
+
+/* Reads the title's stream (GDK numbering) and writes `copy` in the host's numbering, so the gate
+ * can substitute prepared bytecode without touching memory it does not own. Xbox-only subobjects
+ * are left out of `copy`, which can therefore be shorter than SizeInBytes: pass copy.size() on.
+ * Records where each shader payload sits in `copy` (and, when `root_offset` is given, the
+ * root-signature payload, or SIZE_MAX without one). An unknown tag, a duplicated one, or a payload
+ * that overruns SizeInBytes, is rejected. */
 HRESULT copy_stream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, std::vector<uint8_t>& copy,
                     std::vector<size_t>& stage_offsets, std::vector<const char*>& stage_names,
                     size_t* root_offset) {
     if (root_offset) *root_offset = SIZE_MAX;
+    copy.clear();
     if (desc.SizeInBytes == 0 || !desc.pPipelineStateSubobjectStream) return E_INVALIDARG;
     const auto* source = static_cast<const uint8_t*>(desc.pPipelineStateSubobjectStream);
-    copy.assign(source, source + desc.SizeInBytes);
+    const size_t size = desc.SizeInBytes;
+    copy.reserve(size);
+    uint32_t seen = 0;
     size_t offset = 0;
-    while (offset < copy.size()) {
-        if (copy.size() - offset < sizeof(SIZE_T)) return E_INVALIDARG;
+    while (offset < size) {
+        if (size - offset < sizeof(SIZE_T)) return E_INVALIDARG;
         /* The tag is a 4-byte enum at the start of an 8-byte-aligned record; the rest of
          * those 8 bytes is padding a caller may leave uninitialized, so read only the enum
          * and step to the payload at offset sizeof(SIZE_T). */
         uint32_t raw = 0;
-        std::memcpy(&raw, &copy[offset], sizeof(raw));
-        if (raw >= static_cast<uint32_t>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MAX_VALID)) return E_INVALIDARG;
+        std::memcpy(&raw, source + offset, sizeof(raw));
+        if (raw >= kXboxSubobjectLimit) return E_INVALIDARG;
         const StreamSubobject* entry = find_subobject(raw);
         if (!entry) return E_INVALIDARG;
         /* Microsoft's ID3D12Device2 rules reject a duplicated subobject type. */
-        for (size_t seen = 0; seen < offset; ) {
-            uint32_t prior = 0;
-            std::memcpy(&prior, &copy[seen], sizeof(prior));
-            if (prior == raw) return E_INVALIDARG;
-            const StreamSubobject* prior_entry = find_subobject(prior);
-            if (!prior_entry) return E_INVALIDARG;
-            seen += prior_entry->record_size;
-        }
-        const size_t payload = offset + entry->payload_offset;
+        if (seen & (1u << raw)) return E_INVALIDARG;
+        seen |= 1u << raw;
         const size_t record = entry->record_size;
-        if (copy.size() - offset < record) return E_INVALIDARG;
+        if (size - offset < record) return E_INVALIDARG;
+        if (entry->host_type == kNoHostSubobject) {
+            note_xbox_only_subobject(raw);
+            offset += record;
+            continue;
+        }
+        const size_t at = copy.size();
+        copy.insert(copy.end(), source + offset, source + offset + record);
+        std::memcpy(&copy[at], &entry->host_type, sizeof(entry->host_type));
+        const size_t payload = at + entry->payload_offset;
         if (root_offset && entry->type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) *root_offset = payload;
         if (entry->stage) {
             D3D12_SHADER_BYTECODE code{};
@@ -564,7 +638,7 @@ size_t bx_stream_payload(const std::vector<uint8_t>& stream, uint32_t type) {
     while (offset + sizeof(SIZE_T) <= stream.size()) {
         uint32_t raw = 0;
         std::memcpy(&raw, &stream[offset], sizeof(raw));
-        const StreamSubobject* entry = find_subobject(raw);
+        const StreamSubobject* entry = find_host_subobject(raw);
         if (!entry) return SIZE_MAX;
         if (raw == type) return offset + entry->payload_offset;
         offset += entry->record_size;
@@ -599,8 +673,10 @@ HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreatePipelineState(const D3D12_PIPELIN
                       static_cast<unsigned long long>(desc->SizeInBytes), offsets.empty() ? 1 : 0);
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "pso_stream", detail);
     }
+    /* The host gets the renumbered copy, never the title's stream (GDK numbering). */
+    D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     if (FAILED(copied) || offsets.empty()) {
-        const HRESULT hr = FAILED(copied) ? copied : h_ID3D12Device2->CreatePipelineState(desc, riid, ppv);
+        const HRESULT hr = FAILED(copied) ? copied : h_ID3D12Device2->CreatePipelineState(&admitted, riid, ppv);
         log_created("stream pipeline state", hr);
         return hr;
     }
@@ -620,8 +696,6 @@ HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreatePipelineState(const D3D12_PIPELIN
         log_created("stream pipeline state", gated);
         return gated;
     }
-    D3D12_PIPELINE_STATE_STREAM_DESC admitted = *desc;
-    admitted.pPipelineStateSubobjectStream = stream.data();
     const HRESULT hr = h_ID3D12Device2->CreatePipelineState(&admitted, riid, ppv);
     log_created("stream pipeline state", hr);
     return hr;

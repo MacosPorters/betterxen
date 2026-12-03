@@ -80,10 +80,11 @@ void log_untranslated(const char* what, uint64_t value) {
 
 } // namespace
 
-bool bx_xbox_title_descriptors(uint64_t address, UINT count) {
+bool bx_xbox_title_descriptors(uint64_t address, UINT count, UINT stride) {
     std::lock_guard<std::mutex> guard(g_lock);
     const Heap* h = find_locked(static_cast<uintptr_t>(address));
-    return h && h->xbox_size == 32 && address + 32ull * count <= h->base + static_cast<uint64_t>(h->count) * h->xbox_size;
+    return h && h->xbox_size == stride && (address - h->base) % stride == 0 &&
+           count <= h->count - (address - h->base) / stride;
 }
 
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type) {
@@ -127,6 +128,9 @@ void bx_xbox_descriptor_heap_forget(IUnknown* host) {
                 break;
             }
         }
+    }
+    if (gone.base && gone.xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+        bx_console_forget_sampler_slots(gone.base, UINT64{gone.count} * gone.xbox_size);
     }
     if (gone.base) XMemFree(reinterpret_cast<void*>(gone.base), gone.attributes);
 }
@@ -212,11 +216,13 @@ void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ran
     for (UINT i = 0; i < src_ranges; ++i) src[i] = bx_xbox_host_cpu_handle(src_starts[i]);
     bx_xbox_host<ID3D12Device>(self)->CopyDescriptors(dest_ranges, dst, dest_sizes, src_ranges, src, src_sizes, type);
     delete[] dst;
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dest_starts && src_starts) {
+    if ((type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
+        dest_starts && src_starts) {
+        const UINT stride = bx_xbox_descriptor_size(type);
         // Descriptor by descriptor across the two range lists; a missing size array means 1 each.
         UINT di = 0, dn = 0, si = 0, sn = 0;
         while (di < dest_ranges && si < src_ranges) {
-            bx_console_copy_title(dest_starts[di].ptr + 32ull * dn, src_starts[si].ptr + 32ull * sn, 1);
+            bx_console_copy_title(dest_starts[di].ptr + UINT64{stride} * dn, src_starts[si].ptr + UINT64{stride} * sn, 1, stride);
             if (++dn >= (dest_sizes ? dest_sizes[di] : 1u)) {
                 ++di;
                 dn = 0;
@@ -233,7 +239,9 @@ void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors_simple(void* self, UINT c
                                                              D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
     BX_D3D_TRACE("XboxDevice", "CopyDescriptorsSimple");
     bx_xbox_host<ID3D12Device>(self)->CopyDescriptorsSimple(count, bx_xbox_host_cpu_handle(dest), bx_xbox_host_cpu_handle(src), type);
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) bx_console_copy_title(dest.ptr, src.ptr, count);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        bx_console_copy_title(dest.ptr, src.ptr, count, bx_xbox_descriptor_size(type));
+    }
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_om_set_render_targets(void* self, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
@@ -339,6 +347,28 @@ void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void*
     }
 }
 
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param,
+                                                                          D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootShaderResourceView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootSrvBytes, "compute root SRV",
+                            "SetComputeRootShaderResourceView(title memory without a host buffer)", &host)) {
+        list->SetComputeRootShaderResourceView(param, host);
+    }
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param,
+                                                                          D3D12_GPU_VIRTUAL_ADDRESS address) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootConstantBufferView");
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (root_buffer_address(list, address, kRootCbvBytes, "compute root CBV",
+                            "SetComputeRootConstantBufferView(title memory without a host buffer)", &host)) {
+        list->SetComputeRootConstantBufferView(param, host);
+    }
+}
+
 void STDMETHODCALLTYPE bx_xbox_list_ia_set_vertex_buffers(void* self, UINT start, UINT count,
                                                           const D3D12_VERTEX_BUFFER_VIEW* views) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "IASetVertexBuffers");
@@ -400,12 +430,27 @@ D3D12_FILTER_TYPE xy_type(UINT filter) { return (filter & 1) ? D3D12_FILTER_TYPE
 
 } // namespace
 
+extern "C" void STDMETHODCALLTYPE bx_xbox_device_create_sampler(void* self, const D3D12_SAMPLER_DESC* desc,
+                                                    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    BX_D3D_TRACE("XboxDevice", "CreateSampler");
+    bx_xbox_host<ID3D12Device>(self)->CreateSampler(desc, bx_xbox_host_cpu_handle(dest));
+    if (desc) bx_console_mark_sampler(dest.ptr, *desc);
+}
+
 extern "C" void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, const void* xbox_desc,
                                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateSamplerX");
     if (!xbox_desc) return;
     XboxSamplerPrefix x{};
     std::memcpy(&x, xbox_desc, sizeof(x));
+    if (x.flags && bx_console_shaders_enabled()) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "CreateSamplerX ignores Xbox-only sampler flags 0x%x", x.flags);
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
+        }
+    }
     // A comparison function other than NEVER selects comparison filtering (inference: the console
     // description has no separate comparison filter, so the function is the only signal).
     const bool compare = x.comparison > D3D12_COMPARISON_FUNC_NEVER;
@@ -429,4 +474,5 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, co
     pc.MinLOD = x.min_lod;
     pc.MaxLOD = x.filter_mip == 0 ? x.min_lod : x.max_lod;   // no mip filter: the base level only
     bx_xbox_host<ID3D12Device>(self)->CreateSampler(&pc, bx_xbox_host_cpu_handle(dest));
+    bx_console_mark_sampler(dest.ptr, pc);
 }

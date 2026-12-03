@@ -7,6 +7,8 @@
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <mutex>
+#include <unordered_map>
 
 #include "bx_log.h"
 #include "bx_shader_bridge.h"
@@ -218,6 +220,82 @@ void log_gate(const char* pso_kind, const char* stage, size_t len, const bx_shad
     bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "shader_gate", detail);
 }
 
+/*
+ * Decisions remembered per shader (#818). A title recreates the same pipelines many times (the
+ * target build tens of thousands of times in two minutes), and the decision depends only on the
+ * bytecode, so it is made and logged once per shader, PSO kind and stage. Later calls with the
+ * same bytes take the remembered result without calling the bridge, and are only counted
+ * (`shader_gate_reused`). A shader passed as prepared DXIL keeps that copy for the process, so
+ * the host gets the same bytes it got the first time. Failures that are not a decision
+ * (prepare_failed, copy_limit) are not remembered.
+ *
+ * The key is the length plus two independent 64-bit hashes of the bytes (FNV-1a, and a
+ * multiply-rotate over 8-byte words), and a hash of the PSO kind and stage names.
+ */
+struct GateKey {
+    uint64_t fnv;
+    uint64_t mix;
+    uint64_t where;
+    size_t len;
+    bool operator==(const GateKey& o) const {
+        return fnv == o.fnv && mix == o.mix && where == o.where && len == o.len;
+    }
+};
+
+struct GateKeyHash {
+    size_t operator()(const GateKey& k) const { return static_cast<size_t>(k.fnv ^ (k.where * 0x9e3779b97f4a7c15ull)); }
+};
+
+struct Remembered {
+    HRESULT hr;
+    const uint8_t* copy;   // the prepared DXIL handed to the host, or null when it got the input
+    size_t copy_len;
+};
+
+std::mutex g_remembered_lock;
+std::unordered_map<GateKey, Remembered, GateKeyHash> g_remembered;
+std::atomic<uint64_t> g_reused{0};
+
+uint64_t fnv1a(const void* data, size_t size, uint64_t h = 14695981039346656037ull) {
+    for (size_t i = 0; i < size; ++i) h = (h ^ static_cast<const uint8_t*>(data)[i]) * 1099511628211ull;
+    return h;
+}
+
+uint64_t word_mix(const uint8_t* bytes, size_t len) {
+    uint64_t h = 0x243f6a8885a308d3ull ^ len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t word;
+        std::memcpy(&word, bytes + i, sizeof(word));
+        h = (h ^ word) * 0xff51afd7ed558ccdull;
+        h = (h << 29) | (h >> 35);
+    }
+    uint64_t tail = 0;
+    std::memcpy(&tail, bytes + i, len - i);
+    h = (h ^ tail) * 0xc4ceb9fe1a85ec53ull;
+    return h ^ (h >> 33);
+}
+
+GateKey gate_key(const char* pso_kind, const char* stage, const uint8_t* bytes, size_t len) {
+    const uint64_t where = fnv1a(stage, std::strlen(stage), fnv1a(pso_kind, std::strlen(pso_kind) + 1));
+    return {fnv1a(bytes, len), word_mix(bytes, len), where, len};
+}
+
+void note_reused() {
+    const uint64_t total = ++g_reused;
+    if (total & (total - 1)) return;   // the 1st, 2nd, 4th, ... reuse
+    size_t remembered = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_remembered_lock);
+        remembered = g_remembered.size();
+    }
+    char detail[200];
+    std::snprintf(detail, sizeof(detail),
+                  "gate decisions reused=%llu remembered=%llu: a shader seen before is not inspected or logged again",
+                  static_cast<unsigned long long>(total), static_cast<unsigned long long>(remembered));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "shader_gate_reused", detail);
+}
+
 } // namespace
 
 BxShaderGate::~BxShaderGate() {
@@ -231,6 +309,42 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
                             D3D12_SHADER_BYTECODE& out) {
     out = in;
     if (!in.pShaderBytecode || in.BytecodeLength == 0) return S_OK;
+    const GateKey key = gate_key(pso_kind, stage, static_cast<const uint8_t*>(in.pShaderBytecode), in.BytecodeLength);
+    bool seen = false;
+    Remembered r{};
+    {
+        std::lock_guard<std::mutex> guard(g_remembered_lock);
+        const auto found = g_remembered.find(key);
+        if (found != g_remembered.end()) {
+            seen = true;
+            r = found->second;
+        }
+    }
+    if (seen) {
+        if (SUCCEEDED(r.hr) && r.copy) {
+            out.pShaderBytecode = r.copy;
+            out.BytecodeLength = r.copy_len;
+        }
+        note_reused();
+        return r.hr;
+    }
+
+    const size_t copies_before = copy_count_;
+    const HRESULT hr = decide(pso_kind, stage, in, out);
+    if (hr != S_OK && hr != E_NOTIMPL) return hr;   // not a decision: try again next time
+    // A passed copy moves from this object to the table, which keeps it for the process.
+    const bool passed_copy = hr == S_OK && copy_count_ > copies_before && out.pShaderBytecode == copies_[copy_count_ - 1];
+    r = {hr, passed_copy ? copies_[copy_count_ - 1] : nullptr, passed_copy ? copy_sizes_[copy_count_ - 1] : 0};
+    {
+        std::lock_guard<std::mutex> guard(g_remembered_lock);
+        // Another thread may have decided the same shader meanwhile; then this copy stays ours.
+        if (g_remembered.emplace(key, r).second && passed_copy) --copy_count_;
+    }
+    return hr;
+}
+
+HRESULT BxShaderGate::decide(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& in,
+                             D3D12_SHADER_BYTECODE& out) {
     const auto* bytes = static_cast<const uint8_t*>(in.pShaderBytecode);
     const size_t len = in.BytecodeLength;
 

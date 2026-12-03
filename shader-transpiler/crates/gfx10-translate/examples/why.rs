@@ -6,10 +6,10 @@ use gfx10_translate::translate::{Stage, Translator};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let stage = if args.first().map(String::as_str) == Some("VS") {
-        Stage::Vertex
-    } else {
-        Stage::Pixel
+    let stage = match args.first().map(String::as_str) {
+        Some("VS") => Stage::Vertex,
+        Some("CS") => Stage::Compute,
+        _ => Stage::Pixel,
     };
     for path in &args[1..] {
         let Ok(blob) = std::fs::read(path) else {

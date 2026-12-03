@@ -693,12 +693,13 @@ Fn xg_slot(void* computer, int slot) {
 }
 
 /*
- * 100x50 R8G8B8A8 with two mips under BetterXen's linear rule (shims/xg_xs/xg_xbox.cpp: rows aligned
- * to 256 bytes, mips to 512, the resource to 64 KiB). By hand:
+ * 100x50 R8G8B8A8 with two mips, explicitly linear (layout 0x100; the default layout 0 is the
+ * suggested swizzle, #807). BetterXen's linear rule (shims/xg_xs/xg_xbox.cpp): rows aligned to
+ * 256 bytes, mips to 512, base alignment 64 KiB, size not padded. By hand:
  *   mip 0: 100 * 4 = 400 bytes per row, pitch 512; 50 rows = 25600 bytes at offset 0.
  *   mip 1: offset 25600 (already 512-aligned); 50 * 4 = 200 bytes per row, pitch 256;
  *          25 rows = 6400 bytes, ending at 32000.
- *   resource: 32000 rounded up to 64 KiB = 65536, base alignment 65536.
+ *   resource: 32000 bytes, base alignment 65536.
  */
 void* stage_xg_texture_computer() {
     begin_stage("xg_xs_texture_computer");
@@ -710,6 +711,7 @@ void* stage_xg_texture_computer() {
     desc.MipLevels = 2;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleCount = 1;
+    desc.Layout = 0x100;   // XG_TEXTURE_LAYOUT_SWIZZLE_MODE_LINEAR
 
     void* object = reinterpret_cast<void*>(static_cast<uintptr_t>(0xDEAD));
     HRESULT hr = XGCreateTextureComputer(&desc, &object);
@@ -724,7 +726,7 @@ void* stage_xg_texture_computer() {
     const UINT64 alignment = xg_slot<U64Fn>(object, kXgBaseAlignment)(object);
     const UINT64 mip0 = xg_slot<MipFn>(object, kXgMipOffset)(object, 0, 0);
     const UINT64 mip1 = xg_slot<MipFn>(object, kXgMipOffset)(object, 0, 1);
-    if (size == 65536 && alignment == 65536 && mip0 == 0 && mip1 == 25600) {
+    if (size == 32000 && alignment == 65536 && mip0 == 0 && mip1 == 25600) {
         checkpoint("xg_xs_texture_computer", Status::Pass,
                    "100x50 RGBA8 two-mip linear layout matches hand-computed size, alignment and mip offsets");
     } else {

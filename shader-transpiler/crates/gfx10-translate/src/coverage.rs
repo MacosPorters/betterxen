@@ -1,6 +1,6 @@
 //! Translator coverage over a local folder of console shaders.
 //!
-//! Each file is one stage: a console container or a raw code blob, named `*_VS.*` or `*_PS.*`
+//! Each file is one stage: a console container or a raw code blob, named `*_VS.*`, `*_PS.*` or `*_CS.*`
 //! (other files are skipped). Every shader is decoded and translated on its own; the first
 //! reason it is refused counts as its blocker. The ranked list says which instruction or feature
 //! to add next. Shaders come from a collaborator's own runs and stay on their machine.
@@ -86,6 +86,8 @@ pub fn scan(dir: &Path) -> io::Result<Coverage> {
             Stage::Vertex
         } else if name.contains("_PS.") {
             Stage::Pixel
+        } else if name.contains("_CS.") {
+            Stage::Compute
         } else {
             continue;
         };

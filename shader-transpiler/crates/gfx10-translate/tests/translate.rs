@@ -5,7 +5,7 @@
 //! the translator has. Refusals are checked separately.
 
 use gfx10_translate::decode::decode;
-use gfx10_translate::translate::{Stage, Translator, translate_pair};
+use gfx10_translate::translate::{Stage, Translator, translate_compute_rooted, translate_pair};
 
 fn words(hex: &str) -> Vec<u32> {
     hex.split_whitespace()
@@ -1051,4 +1051,304 @@ fn f16_interpolation_refused() {
         err.to_string().contains("16-bit interpolation"),
         "expected the 16-bit interpolation refusal, got: {err}"
     );
+}
+
+#[test]
+fn sampler_table_offsets_use_sixteen_byte_descriptors() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Table,
+                values: 0,
+                register: 0,
+                space: 0,
+            };
+            2
+        ],
+        memory_based: false,
+    };
+    for (entry, byte_offset) in [(0, 0xfa00_0000u32), (1, 0xfa00_0010)] {
+        // GFX10.3: copy the sampler table pointer, load the texture and then the sampler.
+        let ps = decode(&words(&format!(
+            "be8c0309 be890380 be8d0380 f40c0004 fa000000 f4080606 {byte_offset:08x} \
+             7e0802ff 3fa00000 7e0a02f0 f09c0f08 00c00004 f800080f 03020100 bf810000"
+        )))
+        .unwrap();
+        let translated = translate_pair_rooted(&vs, &ps, Some(&root)).unwrap();
+        assert!(translated.ps_hlsl.contains(&format!(
+            "SamplerState smp_table1_{entry} : register(s{entry}, space201);"
+        )));
+        assert!(
+            translated
+                .ps_hlsl
+                .contains(&format!("tex0.SampleLevel(smp_table1_{entry},"))
+        );
+        assert_eq!(
+            translated.layout,
+            format!("FETCH 1\nUSE TEX 0\nUSE SMP 1 {entry}\n")
+        );
+    }
+}
+
+/// Compute stage: root UAV buffer_store_dword, s4 root base, group ID after root data, v0 thread ID.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_root_uav_store_and_system_ids() {
+    let cs = decode(&words(
+        "d7460000 04010c06 be880404 be8a03c1 be8b03ff 31016fac 34000082 e0701000 80020000 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t =
+        translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("RWByteAddressBuffer rootbuf0 : register(u0, space0);"),
+        "{h}"
+    );
+    assert!(h.contains("[numthreads(64, 1, 1)]"), "{h}");
+    assert!(h.contains("uint3 bx_gid : SV_GroupID"), "{h}");
+    assert!(h.contains("uint3 bx_gtid : SV_GroupThreadID"), "{h}");
+    assert!(h.contains("uint s6 = bx_gid.x;"), "{h}");
+    assert!(h.contains("uint v0 = bx_gtid.x;"), "{h}");
+    assert!(h.contains("rootbuf0.Store((v0 + 0u) + 0u, v0);"), "{h}");
+    assert_eq!(t.layout, "USE ROOT 0\n");
+    assert_eq!(t.numthreads, [64, 1, 1]);
+}
+
+/// Compute stage: table UAV buffer (`USE UAVBUF`) and 2D RWTexture (`USE UAVTEX`, `image_store`).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_table_image_store_and_uav_buffer_store() {
+    let cs = decode(&words(
+        "be850380 f40c0202 fa000020 f4080402 fa000000 f0201f08 00020200 e0701000 80040200 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("RWByteAddressBuffer uavbuf0 : register(u0, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("RWTexture2D<float4> uavtex1 : register(u1, space100);"),
+        "{h}"
+    );
+    assert!(
+        h.contains(
+            "uavtex1[uint2(v0, v1)] = float4(asfloat(v2), asfloat(v3), asfloat(v4), asfloat(v5));"
+        ),
+        "{h}"
+    );
+    assert!(h.contains("uavbuf0.Store((v0 + 0u) + 0u, v2);"), "{h}");
+    assert_eq!(t.layout, "USE UAVBUF 0\nUSE UAVTEX 1\n");
+    assert_eq!(Stage::Compute, Stage::Compute);
+}
+
+/// Compute stage: LDS (`ds_write_b32`, `s_barrier`, `ds_read2_b32`), wave64 (`v_mbcnt`,
+/// `v_cmp_class_f16`, `s_bcnt1` on `vcc_lo`/`vcc_hi`, `v_permlanex16`, `v_readlane`), and
+/// buffer atomics (`buffer_atomic_add ... glc` and `buffer_atomic_umax`).
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_lds_atomics_and_wave64_ops() {
+    let cs = decode(&words(
+        "d8340000 00000100 bf8a0000 d8dc2000 02000000 d7650004 020100c1 d7660004 020208c1 \
+         7d1e02ff 00007c01 be880f6b be890f6a d7780005 02010101 d760000a 02017f05 \
+         be8c0404 be8e03c1 be8f03ff 31016fac e0c84000 80030200 e0e00004 80030300 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t =
+        translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(h.contains("groupshared uint bx_lds[7168];"), "{h}");
+    assert!(h.contains("groupshared uint bx_w64_data[64];"), "{h}");
+    assert!(h.contains("GroupMemoryBarrierWithGroupSync();"), "{h}");
+    assert!(h.contains("bx_lds[((v0) >> 2) + 32u]"), "{h}");
+    assert!(h.contains("bx_class_f16(0x7c01u, v1)"), "{h}");
+    assert!(h.contains("bx_ballot64(vcc, bx_gi)"), "{h}");
+    assert!(h.contains("bx_readlane64(v5, 63u, bx_gi)"), "{h}");
+    assert!(
+        h.contains("rootbuf0.InterlockedAdd(0u, v2, bx_orig); v2 = bx_orig;"),
+        "{h}"
+    );
+    assert!(h.contains("rootbuf0.InterlockedMax(4u, v3);"), "{h}");
+}
+
+/// 16-bit packed unsigned integer image coordinates (`a16`) on `image_load` and `image_store`.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn compute_a16_image_load_and_store() {
+    let cs = decode(&words(
+        "be880304 be890380 f40c0304 fa000000 f40c0504 fa000020 bf8cc07f \
+         f0000308 40030200 bf8c3f70 f0200308 40050200 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("tex0.Load(int3(int(v0 & 0xffffu), int(v0 >> 16), 0))"),
+        "{h}"
+    );
+    assert!(
+        h.contains("uavtex1[uint2((v0 & 0xffffu), (v0 >> 16))] = float4(asfloat(v2), asfloat(v3), 0.0f, 0.0f);"),
+        "{h}"
+    );
+    assert!(t.layout.contains("USE TEX 0\n"), "{}", t.layout);
+    assert!(t.layout.contains("USE UAVTEX 1\n"), "{}", t.layout);
+}
+
+/// SOPK compares and add (`s_cmpk_*`, `s_addk_i32`: SIMM16 sign-extended for the i32 forms,
+/// zero-extended for the u32 compares), `v_cvt_f32_f16`, and an indexed table-buffer load with a
+/// byte offset. Encodings from llvm-mc (gfx1030); the expected HLSL follows the ISA's definitions.
+#[test]
+fn sopk_compares_half_conversion_and_indexed_offset_loads() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // s_load_dwordx4 s[16:19], s[8:9], 0x20 (as typed_buffer_loads_refused_off_loads_translated)
+    // buffer_load_dword v7, v5, s[16:19], 0 idxen offset:12
+    // v_cvt_f32_f16_e32 v18, s0 ; v_cvt_f32_f16_e64 v18, v3
+    // s_addk_i32 s1, 0x108 ; s_addk_i32 s1, 0xfff0 ; s_mov_b32 null, 0 (discarded)
+    // s_cmpk_eq_i32 s2, 0x400 ; s_cselect_b32 s3, s1, s2
+    // s_cmpk_lt_i32 s2, 0xffff ; s_cselect_b32 s3, s1, s2
+    // s_cmpk_eq_u32 s2, 0xffff ; s_cselect_b32 s3, s1, s2
+    // s_cmpk_gt_u32 s2, 0x8000 ; s_cselect_b32 s3, s1, s2
+    let ps = decode(&words(
+        "f4080404 fa000020 e030200c 80040705 7e241600 d58b0012 02010103 b7810108 b781fff0 befd0380 \
+         b1820400 85030201 b382ffff 85030201 b482ffff 85030201 b5828000 85030201 \
+         f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    for expected in [
+        "cb1_word((v5 << 2) + 3u)",
+        "v18 = asuint(f16tof32(s0 & 0xffffu));",
+        "v18 = asuint(f16tof32(v3 & 0xffffu));",
+        "s1 = s1 + 264u;",
+        "s1 = s1 + 4294967280u;",
+        "scc = asint(s2) == 1024;",
+        "scc = asint(s2) < -1;",
+        "scc = s2 == 65535u;",
+        "scc = s2 > 32768u;",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// Scalar operations write SCC, which a later `s_cselect`/`s_cbranch_scc` reads: result != 0 for
+/// the logic ops and shifts, signed overflow for `s_add_i32`, borrow for `s_sub_u32`, "the first
+/// source was chosen" for min/max. `s_bfe_u32`/`s_bfe_i32` extract `width` bits (S1[22:16]) from
+/// bit `offset` (S1[4:0]); `s_ff1`/`v_ffbl` give the lowest set bit or -1. Encodings from llvm-mc
+/// (gfx1030); the expected HLSL follows the ISA's definitions.
+#[test]
+fn scalar_condition_code_and_bit_fields() {
+    // s_and_b32 s3, s1, s2 ; s_cselect_b32 s4, s1, s2 ; s_add_i32 s3, s3, s1 ; s_sub_u32 s3, s1, s2
+    // s_max_u32 s3, s1, s2 ; s_lshl_b32 s3, s1, s2 ; s_bfe_u32 s5, s1, 0x4000c ; s_bfe_i32 s5, s1, s2
+    // s_ff1_i32_b32 s6, s1 ; v_ffbl_b32_e32 v1, v0 ; v_not_b32_e32 v1, v0 ; v_bfrev_b32_e32 v1, v0
+    // v_max_i32_e32 v1, v0, v1 ; exp mrt0 ; s_endpgm
+    let h = pixel_hlsl(
+        "87030201 85040201 81030103 80830201 84830201 8f030201 9385ff01 0004000c 94050201 \
+         be861301 7e027500 7e026f00 7e027100 24020300 f800080f 03020100 bf810000",
+    );
+    for expected in [
+        "s3 = (s1 & s2);\n            scc = s3 != 0u;",
+        "s4 = scc ? s1 : s2;",
+        "scc = ((((s3 ^ (s3 + s1)) & (s1 ^ (s3 + s1))) >> 31) != 0u);\n            s3 = (s3 + s1);",
+        "scc = (s2 > s1);\n            s3 = (s1 - s2);",
+        "scc = (s1 > s2);\n            s3 = max(s1, s2);",
+        "s3 = s1 << (s2 & 31u);\n            scc = s3 != 0u;",
+        "s5 = bx_bfe_u(s1, 0x4000cu);\n            scc = s5 != 0u;",
+        "s5 = bx_bfe_i(s1, s2);",
+        "s6 = firstbitlow(s1);",
+        "v1 = firstbitlow(v0);",
+        "v1 = ~v0;",
+        "v1 = reversebits(v0);",
+        "v1 = (uint)max((int)v0, (int)v1);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// Multi-wave compute structured control flow (`[numthreads(128,1,1)]` with `s_barrier` guards
+/// non-sync statements under `if (bx_run)` and bounds the block loop), plus `ds_swizzle_b32`,
+/// `s_wqm_b64` in compute, ternary `v_min3_u32` / `v_max3_i32` / `v_med3_u32`, `v_fma_legacy_f32`,
+/// and `v_cndmask_b32` with float source modifiers. Encodings from llvm-mc (gfx1030, +wavefrontsize64).
+#[test]
+fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
+    let cs = decode(&words(
+        "bf068004 bf85000d d8d4801f 02000000 be8a0a7e d5530003 040a0300 d5550004 040a0300 \
+         d5590005 040a0300 d5400006 040a0300 d5010207 202a0300 bf8a0000 be800305 be810306 \
+         be8203c1 be8303ff 31014fac e0701000 80000700 bf810000",
+    ))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Constants,
+                values: 1,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Uav,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+        ],
+        memory_based: false,
+    };
+    let t =
+        translate_compute_rooted(&cs, [128, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    for expected in [
+        "while (++bx_iter < 65536u)",
+        "uint bx_cur = bx_group_min(blk, bx_gi);",
+        "{ uint bx_sw = bx_readlane64(v0, ((bx_gi & 32u) | ((((bx_gi & 31u) & 31u) | 0u) ^ 0u)), bx_gi); if (exec) { v0 = bx_sw; } }",
+        "uint2 bx_qb = bx_ballot64(exec, bx_gi);",
+        "if (bx_run) { m10 = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }",
+        "if (!bx_run) { exec = false; }",
+        "if (exec) {\n                v3 = min(min(v0, v1), v2);",
+        "if (exec) {\n                v4 = (uint)max(max((int)v0, (int)v1), (int)v2);",
+        "if (exec) {\n                v5 = max(min(v0, v1), min(max(v0, v1), v2));",
+        "((asfloat(v0)) == 0.0f || (asfloat(v1)) == 0.0f) ? (asfloat(v2)) : mad(asfloat(v0), asfloat(v1), asfloat(v2))",
+        "asuint(m10 ? (asfloat((asuint(abs(asfloat(v1)))))) : (asfloat((asuint(-asfloat(v0))))))",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
 }

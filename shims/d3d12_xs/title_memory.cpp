@@ -2,6 +2,11 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <cstdio>
+
+#include "bx_log.h"
+
 #include "bx_xmem_internal.h"
 
 namespace {
@@ -49,4 +54,32 @@ uint64_t bx_title_memory_readable_extent(uint64_t address, uint64_t limit) {
     const uint64_t end = address ? present_end(address, false) : 0;
     if (end <= address) return 0;
     return end - address < limit ? end - address : limit;
+}
+
+namespace {
+
+std::atomic<uint64_t> g_copy_bytes[static_cast<unsigned>(BxTitleCopy::Count)];
+std::atomic<uint64_t> g_copy_submissions{0};
+
+} // namespace
+
+void bx_title_copy_count(BxTitleCopy path, uint64_t bytes) {
+    if (bytes) g_copy_bytes[static_cast<unsigned>(path)].fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void bx_title_copy_note_submission() {
+    const uint64_t n = g_copy_submissions.fetch_add(1, std::memory_order_relaxed) + 1;
+    const bool power_of_two = (n & (n - 1)) == 0;
+    if (!(power_of_two && n <= 1024) && n % 1024 != 0) return;
+    auto at = [](BxTitleCopy path) {
+        return static_cast<unsigned long long>(g_copy_bytes[static_cast<unsigned>(path)].load(std::memory_order_relaxed));
+    };
+    char detail[384];
+    std::snprintf(detail, sizeof(detail),
+                  "submissions=%llu shadow_create=%llu bound_refresh=%llu mapped_sync=%llu map_read=%llu "
+                  "unmap_write=%llu texture_upload=%llu constant_copy=%llu rect_list=%llu",
+                  static_cast<unsigned long long>(n), at(BxTitleCopy::ShadowCreate), at(BxTitleCopy::BoundRefresh),
+                  at(BxTitleCopy::MappedSync), at(BxTitleCopy::MapRead), at(BxTitleCopy::UnmapWrite),
+                  at(BxTitleCopy::TextureUpload), at(BxTitleCopy::ConstantCopy), at(BxTitleCopy::RectList));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "title_copy_bytes", detail);
 }

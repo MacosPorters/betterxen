@@ -3,8 +3,8 @@
 // and the method order are derived facts recorded in shims/xg_xs/xg_xbox.cpp; no header text.
 //
 // Expected values are computed here, not by xg_xs.dll:
-//  - Linear layouts follow BetterXen's documented rule (rows aligned to 256 bytes, mips to 512, the
-//    resource and each plane to 64 KiB), worked out by hand below.
+//  - Linear layouts follow BetterXen's documented rule (rows aligned to 256 bytes, mips to 512,
+//    each plane to 64 KiB). The resource size is the linear size itself, not rounded up to 64 KiB.
 //  - SW_64KB_S at 4 bytes per element is checked against Microsoft's public D3D12 standard-swizzle
 //    definition, offset = pdep(x * 4, 0xAA8F) | pdep(y, 0x5570), an independent source from the
 //    AddrLib tables the shim uses. The 8-byte row has only the AddrLib source, so it is checked for
@@ -178,7 +178,8 @@ void test_linear_mips() {
     check(m[1].PitchBytes == 512 && m[1].OffsetBytes == 131072 && m[1].SizeBytes == 32768, "mip1");
     check(m[2].PitchBytes == 256 && m[2].OffsetBytes == 163840 && m[2].SizeBytes == 8192, "mip2");
     check(m[0].SwizzleMode == 0 && m[2].SwizzleMode == 0, "linear swizzle mode");
-    check(c->GetResourceSizeBytes() == 196608 && L.SizeBytes == 196608, "linear size rounded to 64 KiB");
+    // 131072 + 32768 + 8192. The tail is not rounded up to 64 KiB.
+    check(c->GetResourceSizeBytes() == 172032 && L.SizeBytes == 172032, "linear size is the sum of the mips");
     check(c->GetMipLevelOffsetBytes(0, 2) == 163840, "mip offset");
     check(c->GetTexelElementOffsetBytes(0, 1, 5, 3, 0, 0, nullptr) == 131072 + 3 * 512 + 5 * 4, "linear texel offset");
     UINT32 plane = 9, mip = 9, y = 0, z = 9, sample = 9;
@@ -203,11 +204,13 @@ void test_depth_stencil_bc_buffer() {
     if (c) {
         XgResourceLayout L{};
         c->GetResourceLayout(&L);
-        // Depth: 4-byte elements, 256-byte rows, 16 KiB. Stencil: 1-byte elements in its own 64 KiB-aligned plane.
+        // Depth: 256-byte rows x 64 = 16384. The stencil plane starts on the next 64 KiB and is
+        // another 16384. The resource is that end (81920), not rounded up to 131072.
         check(L.Planes == 2 && L.Plane[0].BytesPerElement == 4 && L.Plane[1].BytesPerElement == 1, "depth/stencil planes");
         check(L.Plane[0].Usage == 7 && L.Plane[1].Usage == 8, "plane usages depth=7 stencil=8");
         check(L.Plane[1].BaseOffsetBytes == 65536 && L.Plane[1].MipLayout[0].OffsetBytes == 65536, "stencil plane offset");
-        check(L.SizeBytes == 131072, "depth/stencil size");
+        check(L.Plane[0].SizeBytes == 16384 && L.Plane[1].SizeBytes == 16384 && L.SizeBytes == 81920,
+              "depth/stencil size is the linear planes, not rounded to 64 KiB");
         c->Release();
     }
     d = tex2d(DXGI_FORMAT_BC1_UNORM, 64, 64, 1, kLayoutLinear);

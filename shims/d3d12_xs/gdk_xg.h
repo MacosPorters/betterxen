@@ -36,6 +36,9 @@ bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint
 HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, uint8_t* base,
                          const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* footprints, const UINT* rows, UINT count, UINT* subresources);
 
+/* XG texture computers created so far (each layout query or untiling creates one). */
+uint64_t bx_gdk_xg_computers_created();
+
 /* Bytes per element (a texel, or a 4x4 block of a BC format) of the formats textures are copied
    for, or 0. *block is set for BC formats. */
 UINT bx_texture_element_bytes(DXGI_FORMAT format, bool* block);

@@ -141,6 +141,7 @@ D3D12_RESOURCE_DESC view_desc(int i) {
 } // namespace
 
 int main() {
+    SetEnvironmentVariableA("BX_PLACED_LOG_EVERY", "1");   // every host resource made is logged, not a sample
     const std::string before = read_log();
 
     alignas(8) unsigned char title_params[80] = {};

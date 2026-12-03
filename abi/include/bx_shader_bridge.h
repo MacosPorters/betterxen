@@ -190,6 +190,49 @@ bx_shader_status_t bx_shader_translate_pair_rooted(
     bx_shader_pair_translation_t* out
 );
 
+/*
+ * Result of translating a single console compute shader to HLSL (#746).
+ *
+ * Buffers are allocated by the bridge and freed together by `bx_shader_free_compute_translation`.
+ * `cs_key` is FNV-1a 64 of the input compute shader bytes. `numthreads` holds `[numthreads(x,y,z)]`
+ * read from the container's `PSV0` chunk (`PSVRuntimeInfo2`).
+ */
+typedef struct bx_shader_compute_translation {
+    uint64_t cs_key;
+    uint32_t numthreads[3];
+    uint32_t reserved;
+    uint8_t* cs_hlsl;
+    size_t   cs_hlsl_len;
+    /*
+     * Layout lines, one per line:
+     *   USE CB [root parameter] <entry>     constant buffer in space 100 + <root parameter>
+     *   USE TEX [root parameter] <entry>    texture SRV in space 100 + <root parameter>
+     *   USE UAVBUF [root parameter] <entry> RWByteAddressBuffer UAV in space 100 + <root parameter>
+     *   USE UAVTEX [root parameter] <entry> RWTexture* UAV in space 100 + <root parameter>
+     *   USE ROOT <root parameter>           root CBV/SRV/UAV or constants at the title's register
+     * Unknown lines must be ignored by the caller.
+     */
+    uint8_t* layout;
+    size_t   layout_len;
+    /* On BX_SHADER_ERR_UNSUPPORTED: one line saying what the translator does not model yet. */
+    uint8_t* reason;
+    size_t   reason_len;
+} bx_shader_compute_translation_t;
+
+/*
+ * Translate a console compute shader (DXBC container carrying PSV0 and ACCC/FSPX or XBCH/FSSM
+ * RDNA 2 code) to HLSL, given the layout of the pipeline's root signature (`layout` may be NULL).
+ * Return statuses and ownership match `bx_shader_translate_pair_rooted`.
+ */
+bx_shader_status_t bx_shader_translate_compute_rooted(
+    const uint8_t* cs_bytes,
+    size_t cs_len,
+    const bx_shader_root_layout_t* layout,
+    bx_shader_compute_translation_t* out
+);
+
+void bx_shader_free_compute_translation(bx_shader_compute_translation_t* translation);
+
 #ifdef __cplusplus
 }
 #endif

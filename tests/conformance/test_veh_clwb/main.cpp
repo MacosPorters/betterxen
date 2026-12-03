@@ -15,7 +15,7 @@ extern "C" {
 uint64_t bx_veh_get_clwb_trap_count(void);
 PVOID WINAPI XMemAlloc(SIZE_T size, uint64_t attributes);
 VOID WINAPI XMemFree(PVOID address, uint64_t attributes);
-BOOL WINAPI XMemTransferMemory(PVOID dst, LPCVOID src, SIZE_T bytes, uint64_t flags);
+BOOL WINAPI XMemTransferMemory(DWORD transfer_type, SIZE_T transfer_size); // GDK xmem.h (#768)
 }
 
 // ---------------------------------------------------------------------------
@@ -280,9 +280,10 @@ int main() {
         std::fprintf(stderr, "FAIL: XMemAlloc returned null\n");
         return 2;
     }
-    std::memset(src, 0x5A, 4096);
-    if (!XMemTransferMemory(dst, src, 4096, 0) || std::memcmp(src, dst, 4096) != 0) {
-        std::fprintf(stderr, "FAIL: XMemTransferMemory mismatch\n");
+    /* XMemTransferMemory(XMemTransferTitleToSystem, 0) transfers nothing and succeeds (GDK xmem.h).
+     * It moves budget between title and system, not bytes between buffers. */
+    if (!XMemTransferMemory(0, 0)) {
+        std::fprintf(stderr, "FAIL: XMemTransferMemory(TitleToSystem, 0) failed: %lu\n", GetLastError());
         return 3;
     }
     bx_xmem_stats_t stats = {};

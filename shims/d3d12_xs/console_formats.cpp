@@ -49,7 +49,7 @@ void bx_note_console_format(DXGI_FORMAT format, const char* where) {
  * unimplemented, so the gap is visible in every run report instead of ending the process. */
 void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12Resource* counter,
                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE host_dest,
-                             const char* method) {
+                             const char* method, uint64_t mark_handle) {
     BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> translated;
     desc = translated.of(desc, method);
     // A buffer that is the title's own memory starts some bytes into its host buffer
@@ -70,9 +70,13 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
         BX_STUB_LOG("d3d12_xs.dll", "CreateUnorderedAccessView(depth-stencil resource)");
         // A null view needs a description; without one the descriptor is left as it was.
         if (desc) device->CreateUnorderedAccessView(nullptr, nullptr, desc, host_dest);
+        if (mark_handle) bx_console_mark_uav(mark_handle, host, counter, desc);
         return;
     }
     device->CreateUnorderedAccessView(host, counter, desc, host_dest);
+    // Translated shaders find the view through its marker (console_descriptors.cpp), with the host
+    // resource and description the view was made with.
+    if (mark_handle) bx_console_mark_uav(mark_handle, host, counter, desc);
 }
 
 namespace {
@@ -269,7 +273,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, I
     }
     bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as<ID3D12Resource>(resource),
                             bx_xbox_unwrap_as<ID3D12Resource>(counter), desc, bx_xbox_host_cpu_handle(dest),
-                            "CreateUnorderedAccessView");
+                            "CreateUnorderedAccessView", dest.ptr);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D12Resource* resource,

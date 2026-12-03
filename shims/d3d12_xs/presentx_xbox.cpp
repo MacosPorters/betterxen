@@ -352,7 +352,7 @@ void compose(ID3D12Device* device, const PlaneParameters* planes, UINT count, UI
 
 
 // Diagnostics (off unless BX_PRESENT_DUMP=<folder>): every BX_PRESENT_DUMP_EVERY-th present (default
-// 64, at most 32 files) the presented buffer is copied to a readback buffer and written as a BMP,
+// 64, at most 32 files, from present BX_PRESENT_DUMP_FROM on) the presented buffer is copied to a readback buffer and written as a BMP,
 // downscaled 4x, for looking at frames without screen-recording access.
 const wchar_t* dump_folder() {
     static wchar_t folder[MAX_PATH] = L"";
@@ -367,6 +367,16 @@ UINT64 dump_every() {
         return static_cast<UINT64>(k ? k : 64);
     }();
     return every;
+}
+
+/* BX_PRESENT_DUMP_FROM=<frame>: no dump before that present, so the 32 files cover a later phase. */
+UINT64 dump_from() {
+    static const UINT64 from = [] {
+        char v[16];
+        const DWORD n = GetEnvironmentVariableA("BX_PRESENT_DUMP_FROM", v, sizeof(v));
+        return static_cast<UINT64>((n > 0 && n < sizeof(v)) ? std::strtoul(v, nullptr, 10) : 0);
+    }();
+    return from;
 }
 
 void dump_frame(ID3D12CommandQueue* queue, ID3D12Resource* source, const D3D12_RESOURCE_DESC& desc, UINT64 frame) {
@@ -577,7 +587,7 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
     g.fence_values[index] = g.next_value++;
     g.queue->Signal(g.fence, g.fence_values[index]);
     const UINT64 n = ++g.presents;
-    if (dump_folder() && n % dump_every() == 0) {
+    if (dump_folder() && n >= dump_from() && n % dump_every() == 0) {
         if (composed) {
             dump_frame(g.queue, c.target, c.target->GetDesc(), n);   // the composed frame
         } else if (copyable) {

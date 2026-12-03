@@ -189,7 +189,7 @@ void release_texture_memory(const void* host) {
 }
 
 // Copies between a buffer's title memory and its host resource, when the host is CPU-mappable.
-bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end) {
+bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end, BxTitleCopy path) {
     if (!s.buffer || end <= begin || end > s.size) return false;
     if (s.unified) return true;   // the host buffer is the title's memory: there is nothing to copy
     // The host buffer holds desc.Width bytes. The title memory of a committed resource is as large
@@ -205,6 +205,7 @@ bool copy_buffer(const Shadow& s, bool to_host, uint64_t begin, uint64_t end) {
     auto* title = reinterpret_cast<uint8_t*>(s.title_va) + begin;
     if (to_host) std::memcpy(host, title, static_cast<size_t>(end - begin));
     else std::memcpy(title, host, static_cast<size_t>(end - begin));
+    bx_title_copy_count(path, end - begin);
     const D3D12_RANGE written{static_cast<SIZE_T>(begin), static_cast<SIZE_T>(end)};
     s.host->Unmap(0, to_host ? &written : &none);
     return true;
@@ -227,7 +228,8 @@ size_t g_capacity = 0;
 constexpr uint64_t kSmallExtent = 1ull << 20;
 std::unordered_map<const void*, size_t> g_by_host;
 std::multimap<uint64_t, const void*> g_by_va_small;   // title_va -> host
-std::vector<const void*> g_large;                      // hosts of shadows of 1 MiB or more
+std::multimap<uint64_t, const void*> g_by_va_large;   // title_va -> host, shadows of 1 MiB or more
+uint64_t g_large_extent = 0;                           // the largest extent ever in g_by_va_large
 std::unordered_set<const void*> g_mapped_hosts;        // shadows with outstanding Map calls
 
 uint64_t extent_of(const Shadow& s) { return s.size > s.span ? s.size : s.span; }
@@ -235,23 +237,23 @@ uint64_t extent_of(const Shadow& s) { return s.size > s.span ? s.size : s.span; 
 void index_add_locked(size_t i) {
     const Shadow& s = g_shadows[i];
     g_by_host[s.host] = i;
-    if (extent_of(s) >= kSmallExtent) g_large.push_back(s.host);
-    else g_by_va_small.emplace(s.title_va, s.host);
+    const uint64_t extent = extent_of(s);
+    if (extent >= kSmallExtent) {
+        g_by_va_large.emplace(s.title_va, s.host);
+        if (extent > g_large_extent) g_large_extent = extent;
+    } else {
+        g_by_va_small.emplace(s.title_va, s.host);
+    }
 }
 
 void index_drop_locked(const Shadow& s) {
-    auto range = g_by_va_small.equal_range(s.title_va);
-    for (auto it = range.first; it != range.second; ++it) {
-        if (it->second == s.host) {
-            g_by_va_small.erase(it);
-            break;
-        }
-    }
-    for (size_t k = 0; k < g_large.size(); ++k) {
-        if (g_large[k] == s.host) {
-            g_large[k] = g_large.back();
-            g_large.pop_back();
-            break;
+    for (auto* index : {&g_by_va_small, &g_by_va_large}) {
+        auto range = index->equal_range(s.title_va);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (it->second == s.host) {
+                index->erase(it);
+                return;
+            }
         }
     }
 }
@@ -274,28 +276,23 @@ size_t find_host_locked(const void* host) {
     return it == g_by_host.end() ? SIZE_MAX : it->second;
 }
 
-// Calls f(index) for every shadow that may overlap [lo, hi) (f checks exactly); stops when f returns true.
+// Calls f(index) for every shadow that may overlap [lo, hi) (f checks exactly); stops when f returns
+// true. f must not change g_shadows or the indexes.
 template <typename F>
 void for_candidates_locked(uint64_t lo, uint64_t hi, F f) {
     const uint64_t from = lo > kSmallExtent ? lo - kSmallExtent : 0;
-    std::vector<size_t> hits;
     for (auto it = g_by_va_small.lower_bound(from); it != g_by_va_small.end() && it->first < hi; ++it) {
         const size_t i = find_host_locked(it->second);
-        if (i != SIZE_MAX) hits.push_back(i);
+        if (i != SIZE_MAX && f(i)) return;
     }
-    for (const void* h : g_large) {
-        const size_t i = find_host_locked(h);
-        if (i != SIZE_MAX) hits.push_back(i);
-    }
-    for (size_t i : hits) {
-        if (f(i)) return;
+    const uint64_t large_from = lo > g_large_extent ? lo - g_large_extent : 0;
+    for (auto it = g_by_va_large.lower_bound(large_from); it != g_by_va_large.end() && it->first < hi; ++it) {
+        const size_t i = find_host_locked(it->second);
+        if (i != SIZE_MAX && f(i)) return;
     }
 }
 
-bool remember(const Shadow& new_shadow) {
-    Shadow shadow = new_shadow;
-    shadow.made_ms = GetTickCount64();
-    std::lock_guard<std::mutex> guard(g_lock);
+bool remember_locked(const Shadow& shadow) {
     if (g_count == g_capacity) {
         const size_t capacity = g_capacity ? g_capacity * 2 : 64;
         auto* grown = new (std::nothrow) Shadow[capacity];
@@ -305,18 +302,42 @@ bool remember(const Shadow& new_shadow) {
         g_shadows = grown;
         g_capacity = capacity;
     }
-    g_shadows[g_count++] = shadow;
+    g_shadows[g_count] = shadow;
+    g_shadows[g_count++].made_ms = GetTickCount64();   // diagnostic (unified-memory survey)
     index_add_locked(g_count - 1);
     return true;
+}
+
+bool remember(const Shadow& shadow) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    return remember_locked(shadow);
+}
+
+/* BX_PLACED_LOG_EVERY=1 logs every shadow made and every counted event instead of a sample (tests). */
+bool log_every() {
+    static const bool on = [] {
+        char v[4] = {};
+        return GetEnvironmentVariableA("BX_PLACED_LOG_EVERY", v, sizeof(v)) > 0 && v[0] == '1';
+    }();
+    return on;
+}
+
+/* Counts one occurrence; true at the 1st, 2nd, 4th, ... up to 65,536, then every 65,536th (or always,
+   with BX_PLACED_LOG_EVERY=1). */
+bool sampled(std::atomic<uint64_t>& counter, uint64_t* total) {
+    const uint64_t n = *total = ++counter;
+    return log_every() || (n <= 65536 ? (n & (n - 1)) == 0 : (n % 65536) == 0);
 }
 
 bool readable(const void* p, uint64_t size) {
     return bx_title_memory_present(reinterpret_cast<uintptr_t>(p), size);
 }
 
+/* A shadow of `desc` at `title_va`. `made` counts the shadows of the caller's kind: a creation is
+   logged (placed_x_shadow) when sampled from it, a failure always. */
 // `allow_unified`: a buffer may be the title's memory itself (unified_memory.h) instead of a copy.
 HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc, const char* method,
-                    ID3D12Resource** out, bool allow_unified = true) {
+                    std::atomic<uint64_t>& made, ID3D12Resource** out, bool allow_unified = true) {
     *out = nullptr;
     const bool buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
     D3D12_HEAP_PROPERTIES heap{};
@@ -422,12 +443,15 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &host_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                              __uuidof(ID3D12Resource), reinterpret_cast<void**>(&resource));
     }
-    char detail[224];
-    std::snprintf(detail, sizeof(detail), "%s title_va=0x%llx dim=%d width=%llu height=%u format=%d hr=0x%08lx",
-                  method, static_cast<unsigned long long>(title_va), static_cast<int>(desc.Dimension),
-                  static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<int>(desc.Format),
-                  static_cast<unsigned long>(hr));
-    bx_log_emit(SUCCEEDED(hr) ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "placed_x_shadow", detail);
+    uint64_t total = 0;
+    if (FAILED(hr) || sampled(made, &total)) {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail), "%s title_va=0x%llx dim=%d width=%llu height=%u format=%d hr=0x%08lx made=%llu",
+                      method, static_cast<unsigned long long>(title_va), static_cast<int>(desc.Dimension),
+                      static_cast<unsigned long long>(desc.Width), desc.Height, static_cast<int>(desc.Format),
+                      static_cast<unsigned long>(hr), static_cast<unsigned long long>(total));
+        bx_log_emit(SUCCEEDED(hr) ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "placed_x_shadow", detail);
+    }
     if (FAILED(hr) || !resource) return FAILED(hr) ? hr : E_FAIL;
 
     const auto* title = reinterpret_cast<const void*>(title_va);
@@ -436,6 +460,7 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         if (SUCCEEDED(resource->Map(0, nullptr, &mapped)) && mapped) {
             if (readable(title, desc.Width)) {
                 std::memcpy(mapped, title, static_cast<size_t>(desc.Width));
+                bx_title_copy_count(BxTitleCopy::ShadowCreate, desc.Width);
             } else {
                 bx_log_emit(BX_LOG_WARN, "d3d12_xs", "placed_x_shadow", "title memory not readable; shadow left zeroed");
             }
@@ -470,8 +495,9 @@ HRESULT create_shadow(void* self, uint64_t title_va, const D3D12_RESOURCE_DESC& 
                       const char* method) {
     if (!ppv) return E_POINTER;
     *ppv = nullptr;
+    static std::atomic<uint64_t> made{0};
     ID3D12Resource* resource = nullptr;
-    const HRESULT hr = make_shadow(bx_xbox_host<ID3D12Device>(self), title_va, desc, method, &resource);
+    const HRESULT hr = make_shadow(bx_xbox_host<ID3D12Device>(self), title_va, desc, method, made, &resource);
     if (FAILED(hr)) return hr;
     *ppv = resource;
     return bx_xbox_wrap_result(S_OK, riid, ppv);
@@ -499,7 +525,46 @@ uint64_t title_span(const D3D12_RESOURCE_DESC& desc) {
 }
 
 // Implicit shadows the title has replaced, released once enough submissions have passed.
-void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
+void retire_implicit(const std::vector<Shadow>& gone);
+// Takes the retired implicit shadow of `title_va` with the shape of `desc` back, if one is held.
+// g_lock held (g_implicit_lock is taken inside it).
+bool take_retired_locked(uint64_t title_va, const D3D12_RESOURCE_DESC& desc, Shadow* out);
+// A revived texture is checked against title memory at its next translated draw.
+void recheck_texture(const void* host);
+
+/*
+ * Counters of the work done for placed memory, logged together as one "placed_shadow_stats" event
+ * when sampled() picks the count of events (every counted occurrence below is one event).
+ *  created: implicit shadows made (a host resource and, for a buffer, a full copy of title memory);
+ *    created_same_va: of those, made at the address of a shadow they replaced (another shape there);
+ *  reused: views that found a live shadow of the same address and shape;
+ *  revived: views that took a retired shadow of the same address and shape back instead of making one;
+ *  retired / released: implicit shadows replaced, and released kReleaseAfter submissions later;
+ *  uploads_made / uploads_reused: texture-contents copies written into a new upload buffer / into the
+ *    texture's buffer of an earlier copy; xg_computers: XG texture computers created.
+ */
+std::atomic<uint64_t> g_stat_events{0}, g_stat_created{0}, g_stat_created_same_va{0}, g_stat_reused{0}, g_stat_revived{0},
+    g_stat_uploads_made{0}, g_stat_uploads_reused{0};
+std::atomic<uint64_t> g_implicit_retired_total{0};
+std::atomic<uint64_t> g_implicit_released_total{0};
+
+void note_shadow_stats() {
+    uint64_t n = 0;
+    if (!sampled(g_stat_events, &n)) return;
+    char detail[384];
+    std::snprintf(detail, sizeof(detail),
+                  "events=%llu created=%llu created_same_va=%llu reused=%llu revived=%llu retired=%llu released=%llu "
+                  "uploads_made=%llu uploads_reused=%llu xg_computers=%llu",
+                  static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_stat_created.load()),
+                  static_cast<unsigned long long>(g_stat_created_same_va.load()),
+                  static_cast<unsigned long long>(g_stat_reused.load()), static_cast<unsigned long long>(g_stat_revived.load()),
+                  static_cast<unsigned long long>(g_implicit_retired_total.load()),
+                  static_cast<unsigned long long>(g_implicit_released_total.load()),
+                  static_cast<unsigned long long>(g_stat_uploads_made.load()),
+                  static_cast<unsigned long long>(g_stat_uploads_reused.load()),
+                  static_cast<unsigned long long>(bx_gdk_xg_computers_created()));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "placed_shadow_stats", detail);
+}
 
 /*
  * A view of placed memory with no resource object, made on a copy: reuse the shadow made for the
@@ -512,10 +577,18 @@ void retire_implicit(const std::vector<ID3D12Resource*>& hosts);
  * That rule is a guess a copy needs, and for buffers it is wrong: views of other shapes over the
  * same buffer memory are all valid at once (the target build makes them all the time). Buffer views
  * therefore go to view_buffer below first, which needs no such rule where the memory can be shared.
+ * A title also views the same memory with descriptions that alternate (the target build, with
+ * console shaders, made about 91,000 implicit shadows in 120 s). A view whose address and shape match
+ * a retired shadow not yet released takes that shadow back instead of making a new host resource: a
+ * buffer's contents are copied from title memory again, as when it was made; a texture's are checked
+ * against title memory at its next translated draw (bx_xbox_texture_contents), as for any texture.
  */
 ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURCE_DESC& desc) {
     const uint64_t span = title_span(desc);
-    std::vector<ID3D12Resource*> replaced;
+    std::vector<Shadow> replaced;
+    bool same_va = false;
+    ID3D12Resource* revived = nullptr;
+    bool revived_buffer = false;
     {
         std::lock_guard<std::mutex> guard(g_lock);
         ID3D12Resource* same = nullptr;
@@ -531,17 +604,44 @@ ID3D12Resource* implicit_shadow(ID3D12Device* device, uint64_t title_va, const D
             if (s.implicit && title_va < s.title_va + s.span && s.title_va < title_va + span) overlapping.push_back(s.host);
             return false;
         });
-        if (same) return same;
+        if (same) {
+            ++g_stat_reused;
+            note_shadow_stats();
+            return same;
+        }
         for (const void* h : overlapping) {
             const size_t i = find_host_locked(h);
             if (i == SIZE_MAX) continue;
-            replaced.push_back(g_shadows[i].host);
+            same_va = same_va || g_shadows[i].title_va == title_va;
+            replaced.push_back(g_shadows[i]);
             remove_at_locked(i);
+        }
+        Shadow back{};
+        if (take_retired_locked(title_va, desc, &back)) {
+            if (remember_locked(back)) {
+                revived = back.host;
+                revived_buffer = back.buffer;
+                if (back.buffer && readable(reinterpret_cast<const void*>(title_va), back.size)) {
+                    copy_buffer(back, true, 0, back.size, BxTitleCopy::ShadowCreate);
+                }
+            } else {
+                replaced.push_back(back);   // no room to keep it: retired again, and a new one is made below
+            }
         }
     }
     if (!replaced.empty()) retire_implicit(replaced);
+    if (revived) {
+        if (!revived_buffer) recheck_texture(revived);
+        ++g_stat_revived;
+        note_shadow_stats();
+        return revived;
+    }
+    static std::atomic<uint64_t> made{0};
     ID3D12Resource* resource = nullptr;
-    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", &resource, false))) return nullptr;
+    if (FAILED(make_shadow(device, title_va, desc, "implicit shadow for a placed view", made, &resource, false))) return nullptr;
+    ++g_stat_created;
+    if (same_va) ++g_stat_created_same_va;
+    note_shadow_stats();
     std::lock_guard<std::mutex> guard(g_lock);
     const size_t i = find_host_locked(resource);
     if (i != SIZE_MAX) {
@@ -637,8 +737,9 @@ uint64_t view_location(const void* xbox_desc) {
  *
  * The upload is made the first time a translated draw reads the texture (until then, and after a
  * failure, the shadow is empty and the next draw tries again). An upload buffer is not written
- * again until the GPU is past its last copy, and is released then (#782): made again only when a
- * check finds the title memory changed. Until then a check is put off. Because a title may still be filling a texture (streaming) when it is first drawn, a
+ * again until the GPU is past its last copy (until then a check is put off). A check that finds the
+ * title memory changed writes the copy into the same buffer; one that finds it unchanged releases
+ * the buffer (#782), and a later change makes one again. Because a title may still be filling a texture (streaming) when it is first drawn, a
  * later draw checks whether the title memory changed: a hash over a sample of it (64 bytes every
  * 64 KiB, and the last 64). A texture found changed is checked again at its next draw, so one the
  * title rewrites every frame (a video's planes) is copied as often as it changes; a check that finds
@@ -729,7 +830,11 @@ HRESULT make_upload(ID3D12Device* device, TextureUpload& t) {
     HRESULT hr = t.upload_bytes ? device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                                  nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.upload))
                                 : E_INVALIDARG;
-    if (SUCCEEDED(hr) && t.upload) hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    if (SUCCEEDED(hr) && t.upload) {
+        ++g_stat_uploads_made;
+        note_shadow_stats();
+        hr = t.upload->Map(0, nullptr, reinterpret_cast<void**>(&t.mapped));
+    }
     if (FAILED(hr) || !t.mapped) {
         if (t.upload) t.upload->Release();
         t.upload = nullptr;
@@ -810,30 +915,60 @@ void sweep_retired_locked() {
  */
 constexpr uint64_t kReleaseAfter = 64;   // queue submissions
 struct RetiredShadow {
-    ID3D12Resource* host;
+    Shadow shadow;
     uint64_t submission;
 };
-std::mutex g_implicit_lock;
-std::vector<RetiredShadow> g_implicit_retired;   // under g_implicit_lock
+std::mutex g_implicit_lock;   // taken after g_lock when both are held
+std::multimap<uint64_t, RetiredShadow> g_implicit_retired;   // title_va -> retired shadow; under g_implicit_lock
 std::atomic<uint64_t> g_submissions{0};
-std::atomic<uint64_t> g_implicit_retired_total{0};
-std::atomic<uint64_t> g_implicit_released_total{0};
 
-void retire_implicit(const std::vector<ID3D12Resource*>& hosts) {
+bool take_retired_locked(uint64_t title_va, const D3D12_RESOURCE_DESC& desc, Shadow* out) {
+    std::lock_guard<std::mutex> guard(g_implicit_lock);
+    auto range = g_implicit_retired.equal_range(title_va);
+    for (auto it = range.first; it != range.second; ++it) {
+        if (same_shape(it->second.shadow.desc, desc)) {
+            *out = it->second.shadow;
+            g_implicit_retired.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+void recheck_texture(const void* host) {
+    std::lock_guard<std::mutex> guard(g_texture_lock);
+    auto it = g_texture_uploads.find(host);
+    if (it == g_texture_uploads.end()) return;
+    it->second.checked_at = 0;
+    it->second.interval = 0;
+}
+
+/* Forgets the texture-contents state of `host` (released, or no longer a shadow). */
+void drop_texture_upload(const void* host) {
+    std::lock_guard<std::mutex> guard(g_texture_lock);
+    auto upload = g_texture_uploads.find(host);
+    if (upload != g_texture_uploads.end()) {
+        retire_locked(upload->second);
+        g_texture_uploads.erase(upload);
+    }
+}
+
+void retire_implicit(const std::vector<Shadow>& gone) {
     {
+        // The upload buffer goes; what was copied (the sample of title memory) stays, so a shadow
+        // taken back copies again only if its title memory changed.
         std::lock_guard<std::mutex> guard(g_texture_lock);
-        for (ID3D12Resource* host : hosts) {
-            auto upload = g_texture_uploads.find(host);
-            if (upload != g_texture_uploads.end()) {
-                retire_locked(upload->second);
-                g_texture_uploads.erase(upload);
-            }
+        for (const Shadow& s : gone) {
+            auto upload = g_texture_uploads.find(s.host);
+            if (upload != g_texture_uploads.end()) retire_locked(upload->second);
         }
     }
     const uint64_t now = g_submissions.load();
-    std::lock_guard<std::mutex> guard(g_implicit_lock);
-    for (ID3D12Resource* host : hosts) g_implicit_retired.push_back({host, now});
-    g_implicit_retired_total += hosts.size();
+    {
+        std::lock_guard<std::mutex> guard(g_implicit_lock);
+        for (const Shadow& s : gone) g_implicit_retired.emplace(s.title_va, RetiredShadow{s, now});
+    }
+    g_implicit_retired_total += gone.size();
 }
 
 void sweep_implicit() {
@@ -842,13 +977,12 @@ void sweep_implicit() {
     size_t pending = 0;
     {
         std::lock_guard<std::mutex> guard(g_implicit_lock);
-        for (size_t i = 0; i < g_implicit_retired.size();) {
-            if (g_implicit_retired[i].submission + kReleaseAfter <= now) {
-                release.push_back(g_implicit_retired[i].host);
-                g_implicit_retired[i] = g_implicit_retired.back();
-                g_implicit_retired.pop_back();
+        for (auto it = g_implicit_retired.begin(); it != g_implicit_retired.end();) {
+            if (it->second.submission + kReleaseAfter <= now) {
+                release.push_back(it->second.shadow.host);
+                it = g_implicit_retired.erase(it);
             } else {
-                ++i;
+                ++it;
             }
         }
         pending = g_implicit_retired.size();
@@ -856,11 +990,13 @@ void sweep_implicit() {
     if (release.empty()) return;
     for (ID3D12Resource* host : release) {
         bx_console_forget_resource(host);
+        drop_texture_upload(host);
         host->Release();
         release_texture_memory(host);
     }
     const uint64_t before = g_implicit_released_total.fetch_add(release.size());
     const uint64_t after = before + release.size();
+    note_shadow_stats();
     // Logged at the first release and whenever the total passes a power of two.
     auto bits = [](uint64_t v) {
         int n = 0;
@@ -1001,7 +1137,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const 
                                          : implicit_shadow(device, view_location(xbox_desc), *resource_desc);
     if (!resource) return;
     if (of_buffer) pc.Buffer.FirstElement = first;   // where the view starts in a buffer that is the title's memory
-    bx_xbox_create_host_uav(device, resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest), "CreatePlacedRawUnorderedAccessViewX");
+    bx_xbox_create_host_uav(device, resource, nullptr, &pc, bx_xbox_host_cpu_handle(dest), "CreatePlacedRawUnorderedAccessViewX",
+                            dest.ptr);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Resource* resource, const void* xbox_desc,
@@ -1034,8 +1171,9 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_uav_x(void* self, ID3D12Reso
     BX_D3D_TRACE("XboxDevice", "CreatePlacedUnorderedAccessViewX");
     D3D12_UNORDERED_ACCESS_VIEW_DESC pc{};
     if (xbox_desc) std::memcpy(&pc, xbox_desc, kPcViewDescBytes);
-    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as(resource), nullptr, xbox_desc ? &pc : nullptr,
-                            bx_xbox_host_cpu_handle(dest), "CreatePlacedUnorderedAccessViewX");
+    ID3D12Resource* host_resource = bx_xbox_unwrap_as(resource);
+    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), host_resource, nullptr, xbox_desc ? &pc : nullptr,
+                            bx_xbox_host_cpu_handle(dest), "CreatePlacedUnorderedAccessViewX", dest.ptr);
 }
 
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host) {
@@ -1237,8 +1375,9 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
         desc.MipLevels = 1;
         desc.SampleDesc.Count = 1;
         desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        static std::atomic<uint64_t> made{0};
         ID3D12Resource* resource = nullptr;
-        const HRESULT hr = make_shadow(device, title, desc, "host buffer for bound title memory", &resource, false);
+        const HRESULT hr = make_shadow(device, title, desc, "host buffer for bound title memory", made, &resource, false);
         device->Release();
         if (FAILED(hr) || !resource) return false;
         *host = resource->GetGPUVirtualAddress();
@@ -1277,7 +1416,7 @@ void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT cou
         const size_t i = buffer_holding_locked(r.va, r.size);
         if (i == SIZE_MAX) continue;
         const uint64_t begin = r.va - g_shadows[i].title_va;
-        copy_buffer(g_shadows[i], true, begin, begin + r.size);
+        copy_buffer(g_shadows[i], true, begin, begin + r.size, BxTitleCopy::BoundRefresh);
     }
 }
 
@@ -1378,13 +1517,9 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
     if (known.filled && now - known.checked_at < known.interval) return host;
     // The GPU is still copying from this buffer (from an earlier submission): check later.
     if (known.fence && known.fence->GetCompletedValue() < known.fence_value) return host;
-    // The GPU is past the last copy: the upload buffer is not needed until the title memory
-    // changes, and is made again then (#782).
-    if (known.filled && known.upload) {
-        known.upload->Release();
-        known.upload = nullptr;
-        known.mapped = nullptr;
-    }
+    // The GPU is past the last copy, so its upload buffer may be written again: a texture the title
+    // keeps changing reuses it; one found unchanged releases it below and makes one again only when
+    // its title memory changes (#782).
     known.checked_at = now;
     // The title memory the texture occupies.
     uint64_t bytes = 0;
@@ -1410,20 +1545,37 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
         sample = sample_hash(shadow.title_va, bytes);
         if (filled && sample == known.sample) {
             hr = S_FALSE;   // checked, unchanged
-        } else if (!known.upload && FAILED(hr = make_upload(host, known))) {
-            // no upload buffer: logged below, the next draw tries again
-        } else if (kind == TextureKind::Linear) {
-            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = known.footprints[0];
-            const size_t row = static_cast<size_t>(shadow.desc.Width) * element;
-            for (UINT y = 0; y < shadow.desc.Height; ++y) {
-                std::memcpy(known.mapped + fp.Offset + static_cast<size_t>(y) * fp.Footprint.RowPitch,
-                            reinterpret_cast<const uint8_t*>(shadow.title_va) + static_cast<size_t>(y) * title_pitch, row);
+            if (known.upload) {
+                known.upload->Release();
+                known.upload = nullptr;
+                known.mapped = nullptr;
             }
-            subresources = 1;
-            hr = S_OK;
         } else {
-            hr = bx_gdk_xg_detile(shadow.desc, reinterpret_cast<const void*>(shadow.title_va), known.mapped, known.footprints.data(),
-                                  known.rows.data(), static_cast<UINT>(known.footprints.size()), &subresources);
+            if (known.upload) {
+                if (filled) {   // the first copy writes the buffer prepare_upload made
+                    ++g_stat_uploads_reused;
+                    note_shadow_stats();
+                }
+                hr = S_OK;
+            } else {
+                hr = make_upload(host, known);   // a failure is logged below; the next draw tries again
+            }
+            if (SUCCEEDED(hr) && kind == TextureKind::Linear) {
+                const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = known.footprints[0];
+                const size_t row = static_cast<size_t>(shadow.desc.Width) * element;
+                for (UINT y = 0; y < shadow.desc.Height; ++y) {
+                    std::memcpy(known.mapped + fp.Offset + static_cast<size_t>(y) * fp.Footprint.RowPitch,
+                                reinterpret_cast<const uint8_t*>(shadow.title_va) + static_cast<size_t>(y) * title_pitch, row);
+                }
+                subresources = 1;
+                hr = S_OK;
+                bx_title_copy_count(BxTitleCopy::TextureUpload, static_cast<uint64_t>(row) * shadow.desc.Height);
+            } else if (SUCCEEDED(hr)) {
+                hr = bx_gdk_xg_detile(shadow.desc, reinterpret_cast<const void*>(shadow.title_va), known.mapped,
+                                      known.footprints.data(), known.rows.data(), static_cast<UINT>(known.footprints.size()),
+                                      &subresources);
+                if (hr == S_OK) bx_title_copy_count(BxTitleCopy::TextureUpload, bytes);
+            }
         }
     }
     if (hr == S_OK && shadow.reserved) {
@@ -1879,7 +2031,7 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_resource_map(void* self, UINT subre
             title_va = s.title_va;
             // Make GPU results visible: refresh the read range of title memory from the host.
             const uint64_t begin = read ? read->Begin : 0, end = read ? read->End : s.size;
-            if (s.buffer && end > begin) copy_buffer(s, false, begin, end < s.size ? end : s.size);
+            if (s.buffer && end > begin) copy_buffer(s, false, begin, end < s.size ? end : s.size, BxTitleCopy::MapRead);
             ++s.mapped;
             g_mapped_hosts.insert(s.host);
         }
@@ -1910,7 +2062,7 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_resource_unmap(void* self, UINT subres
             Shadow& s = g_shadows[i];
             // Hand the CPU's writes to the host resource (a null range means all of it).
             const uint64_t begin = written ? written->Begin : 0, end = written ? written->End : s.size;
-            if (s.buffer && end > begin) copy_buffer(s, true, begin, end < s.size ? end : s.size);
+            if (s.buffer && end > begin) copy_buffer(s, true, begin, end < s.size ? end : s.size, BxTitleCopy::UnmapWrite);
             if (s.mapped > 0) --s.mapped;
             if (!s.mapped) g_mapped_hosts.erase(s.host);
             return;
@@ -1941,6 +2093,6 @@ void bx_xbox_sync_mapped_buffers() {
             }
             continue;
         }
-        copy_buffer(s, true, 0, s.size);
+        copy_buffer(s, true, 0, s.size, BxTitleCopy::MappedSync);
     }
 }

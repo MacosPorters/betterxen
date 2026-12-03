@@ -94,6 +94,7 @@ bool ring_place(ID3D12Device* device, const uint8_t* data, size_t size, D3D12_GP
     const uint64_t aligned = (size + 15) & ~15ull;
     if (cursor + aligned > kRing) cursor = 0;
     std::memcpy(mapped + cursor, data, size);
+    bx_title_copy_count(BxTitleCopy::RectList, size);
     *address = ring->GetGPUVirtualAddress() + cursor;
     cursor += aligned;
     return true;

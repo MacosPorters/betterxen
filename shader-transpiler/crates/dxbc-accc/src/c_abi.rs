@@ -677,3 +677,140 @@ pub unsafe extern "C" fn bx_shader_free_pair_translation(
         *t = BxShaderPairTranslation::EMPTY;
     }));
 }
+
+/// Mirror of `bx_shader_compute_translation_t` (abi/include/bx_shader_bridge.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BxShaderComputeTranslation {
+    pub cs_key: u64,
+    pub numthreads: [u32; 3],
+    pub reserved: u32,
+    pub cs_hlsl: *mut u8,
+    pub cs_hlsl_len: usize,
+    pub layout: *mut u8,
+    pub layout_len: usize,
+    pub reason: *mut u8,
+    pub reason_len: usize,
+}
+
+impl BxShaderComputeTranslation {
+    const EMPTY: Self = Self {
+        cs_key: 0,
+        numthreads: [0; 3],
+        reserved: 0,
+        cs_hlsl: ptr::null_mut(),
+        cs_hlsl_len: 0,
+        layout: ptr::null_mut(),
+        layout_len: 0,
+        reason: ptr::null_mut(),
+        reason_len: 0,
+    };
+
+    fn free_buffers(&mut self) {
+        for (buffer, len) in [
+            (&mut self.cs_hlsl, &mut self.cs_hlsl_len),
+            (&mut self.layout, &mut self.layout_len),
+            (&mut self.reason, &mut self.reason_len),
+        ] {
+            free_buffer(*buffer, *len);
+            *buffer = ptr::null_mut();
+            *len = 0;
+        }
+    }
+}
+
+fn translate_compute_status(
+    cs: &[u8],
+    root: Option<&gfx10_translate::RootLayout>,
+    out: &mut BxShaderComputeTranslation,
+) -> i32 {
+    if cs.is_empty() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    out.cs_key = fnv1a64(cs);
+    if gfx10_translate::container::code_words(cs).is_err() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    match gfx10_translate::translate_compute_blob_rooted(cs, None, root) {
+        Ok(t) => {
+            out.numthreads = t.numthreads;
+            let published = publish(&t.cs_hlsl, &mut out.cs_hlsl, &mut out.cs_hlsl_len)
+                .and_then(|()| publish(&t.layout, &mut out.layout, &mut out.layout_len));
+            match published {
+                Ok(()) => BX_SHADER_OK,
+                Err(()) => BX_SHADER_ERR_OOM,
+            }
+        }
+        Err(e) => match publish(&e.0, &mut out.reason, &mut out.reason_len) {
+            Ok(()) => BX_SHADER_ERR_UNSUPPORTED,
+            Err(()) => BX_SHADER_ERR_OOM,
+        },
+    }
+}
+
+/// Translate a console compute shader to HLSL, given the pipeline's root signature layout
+/// (see `bx_shader_translate_compute_rooted` in abi/include/bx_shader_bridge.h).
+///
+/// # Safety
+///
+/// `cs_bytes` must be readable for `cs_len` bytes when non-null. `layout` must be null or point
+/// to a readable `bx_shader_root_layout_t` whose `parameters` is readable for `parameter_count`
+/// entries. `out` must be null or point to a writable `bx_shader_compute_translation_t`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bx_shader_translate_compute_rooted(
+    cs_bytes: *const u8,
+    cs_len: usize,
+    layout: *const BxShaderRootLayout,
+    out: *mut BxShaderComputeTranslation,
+) -> i32 {
+    if out.is_null() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    // SAFETY: `out` is non-null and the caller guarantees it is writable.
+    unsafe { out.write(BxShaderComputeTranslation::EMPTY) };
+    let mut result = BxShaderComputeTranslation::EMPTY;
+    let status = match catch_unwind(AssertUnwindSafe(|| match input_bytes(cs_bytes, cs_len) {
+        Some(cs) => {
+            if layout.is_null() {
+                translate_compute_status(cs, None, &mut result)
+            } else {
+                // SAFETY: non-null, and the caller guarantees the layout is readable.
+                match unsafe { root_layout(&*layout) } {
+                    Some(root) => translate_compute_status(cs, Some(&root), &mut result),
+                    None => BX_SHADER_ERR_INVALID_BLOB,
+                }
+            }
+        }
+        None => BX_SHADER_ERR_INVALID_BLOB,
+    })) {
+        Ok(status) => status,
+        Err(_) => BX_SHADER_ERR_TRANSLATE,
+    };
+    if status != BX_SHADER_OK && status != BX_SHADER_ERR_UNSUPPORTED {
+        result.free_buffers();
+    }
+    // SAFETY: as above.
+    unsafe { out.write(result) };
+    status
+}
+
+/// Free every buffer of a compute translation and clear it. A null pointer is a no-op.
+///
+/// # Safety
+///
+/// `translation` must be null or point to a structure filled by
+/// [`bx_shader_translate_compute_rooted`] whose buffers have not been freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bx_shader_free_compute_translation(
+    translation: *mut BxShaderComputeTranslation,
+) {
+    if translation.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: non-null, and the caller guarantees it is a filled structure.
+        let t = unsafe { &mut *translation };
+        t.free_buffers();
+        *t = BxShaderComputeTranslation::EMPTY;
+    }));
+}

@@ -350,15 +350,17 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_pipeline_state(void* self, const
                                                                REFIID riid, void** ppv);
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, const D3D12_COMMAND_SIGNATURE_DESC* desc,
                                                                   ID3D12RootSignature* root, REFIID riid, void** ppv);
-/* True when [address, address + 32 * count) lies in the title-visible storage of a
-   CBV/SRV/UAV descriptor heap (descriptor_heaps.cpp). */
-bool bx_xbox_title_descriptors(uint64_t address, UINT count);
+/* True when count aligned descriptors of the given stride fit in a title heap. */
+bool bx_xbox_title_descriptors(uint64_t address, UINT count, UINT stride = 32);
 /* descriptor_heaps.cpp: root buffers. An address in plain title memory gets a host buffer when
    translated console shaders are enabled; otherwise it is translated as before. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 /* pipelines.cpp: the table handle is noted for translated console draws, then bound. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
+void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
 /* pipelines.cpp: root signatures, widened for translated console shaders when those are enabled. */
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_root_signature(void* self, UINT node_mask, const void* blob, SIZE_T size,
                                                                REFIID riid, void** ppv);
@@ -441,10 +443,12 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
                                                                     DXGI_FORMAT* castable, REFIID riid, void** ppv);
 
 /* Creates an unordered-access view on the host, or a null view (logged as unimplemented) when the
- * resource is a depth-stencil texture, which the host cannot give one (console_formats.cpp). */
+ * resource is a depth-stencil texture, which the host cannot give one (console_formats.cpp). A
+ * nonzero `mark_handle` (the title's descriptor handle) also leaves the console marker of the view
+ * as made on the host: its host resource and description, with a shared buffer's offset. */
 void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12Resource* counter,
                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE host_dest,
-                             const char* method);
+                             const char* method, uint64_t mark_handle = 0);
 
 /* Entry points that only translate console-only formats before the host call (console_formats.cpp). */
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info(void* self, UINT mask, UINT count,
@@ -495,6 +499,7 @@ void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors_simple(void* self, UINT c
                                                              D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type);
 void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void STDMETHODCALLTYPE bx_xbox_device_create_sampler(void* self, const D3D12_SAMPLER_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 /* `xbox_desc` is a D3D12XBOX_SAMPLER_DESC. */
 void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, const void* xbox_desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors(void* self, UINT dest_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dest_starts,

@@ -18,10 +18,9 @@
  * pipelines than it draws.
  *
  * Translated shaders read entry k of root parameter i's descriptor table as register k of space
- * 100 + i (b for constant buffers, t for textures), and sample with s0 of space 100. Every root
- * signature is therefore widened with those ranges, overlapping the title's own, and with one
- * static sampler. That sampler is linear and wrapping whatever the title asked for: the console
- * sampler a shader names is not decoded yet.
+ * 100 + i (b for constant buffers, t for textures) or space 200 + i (s for samplers).
+ * The host root signature aliases those registers to the corresponding title table entries.
+ * The static sampler at s0 of space 100 remains the fallback for unmodelled samplers.
  *
  * Root signature layouts (#715). A console shader's root arguments are packed values in
  * root-parameter order, so which register holds which parameter depends on the parameter list
@@ -56,6 +55,7 @@
 namespace {
 
 constexpr UINT kWidenedEntries = 8;      // registers 0..7 of each widened space
+constexpr UINT kSamplerSpace = 200;      // space of root parameter 0's sampler table
 constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
 
 bool env_is_one(const char* name) {
@@ -109,11 +109,16 @@ using TranslateFn = bx_shader_status_t (*)(const uint8_t*, size_t, const uint8_t
 using FreeTranslationFn = void (*)(bx_shader_pair_translation_t*);
 using TranslateRootedFn = bx_shader_status_t (*)(const uint8_t*, size_t, const uint8_t*, size_t, const bx_shader_root_layout_t*,
                                                  bx_shader_pair_translation_t*);
+using TranslateComputeRootedFn = bx_shader_status_t (*)(const uint8_t*, size_t, const bx_shader_root_layout_t*,
+                                                        bx_shader_compute_translation_t*);
+using FreeComputeTranslationFn = void (*)(bx_shader_compute_translation_t*);
 
 struct Tools {
     TranslateFn translate = nullptr;
     TranslateRootedFn translate_rooted = nullptr;   // absent in an older bridge: every parameter is then taken for a table
     FreeTranslationFn release = nullptr;
+    TranslateComputeRootedFn translate_compute_rooted = nullptr;
+    FreeComputeTranslationFn release_compute = nullptr;
     DxcCreateInstanceProc dxc = nullptr;
 };
 
@@ -126,6 +131,10 @@ const Tools& tools() {
                 reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_free_pair_translation")));
             t.translate_rooted = reinterpret_cast<TranslateRootedFn>(
                 reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_translate_pair_rooted")));
+            t.translate_compute_rooted = reinterpret_cast<TranslateComputeRootedFn>(
+                reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_translate_compute_rooted")));
+            t.release_compute = reinterpret_cast<FreeComputeTranslationFn>(
+                reinterpret_cast<void*>(GetProcAddress(bridge, "bx_shader_free_compute_translation")));
         }
         if (HMODULE dxc = load_beside(L"dxcompiler.dll")) {
             t.dxc = reinterpret_cast<DxcCreateInstanceProc>(reinterpret_cast<void*>(GetProcAddress(dxc, "DxcCreateInstance")));
@@ -199,10 +208,14 @@ void write_file(const std::string& path, const void* data, size_t size) {
 std::atomic<uint64_t> g_compiled{0};
 std::atomic<uint64_t> g_from_cache{0};
 
+enum class CompileStage { Vertex, Pixel, Compute };
+
 /* HLSL to DXIL (entry `main`), from the disk cache when this source was compiled before. */
-bool compile(const uint8_t* source, size_t size, bool pixel, std::vector<uint8_t>& out, std::string& why) {
+bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector<uint8_t>& out, std::string& why) {
+    const char* ext = stage == CompileStage::Compute ? "cs" : stage == CompileStage::Pixel ? "ps" : "vs";
+    LPCWSTR profile = stage == CompileStage::Compute ? L"cs_6_0" : stage == CompileStage::Pixel ? L"ps_6_0" : L"vs_6_0";
     char name[48];
-    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), pixel ? "ps" : "vs");
+    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), ext);
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
     if (!cached.empty() && read_file(cached, out)) {
         ++g_from_cache;
@@ -220,7 +233,7 @@ bool compile(const uint8_t* source, size_t size, bool pixel, std::vector<uint8_t
         return false;
     }
     const DxcBuffer buffer{source, size, DXC_CP_UTF8};
-    LPCWSTR arguments[] = {L"-T", pixel ? L"ps_6_0" : L"vs_6_0", L"-E", L"main"};
+    LPCWSTR arguments[] = {L"-T", profile, L"-E", L"main"};
     IDxcResult* result = nullptr;
     hr = compiler->Compile(&buffer, arguments, 4, nullptr, __uuidof(IDxcResult), reinterpret_cast<void**>(&result));
     HRESULT status = hr;
@@ -279,7 +292,22 @@ Fn host_d3d12(const char* name) {
 }
 
 /* What the translator needs to know about a root signature: its parameters and flags. */
+unsigned sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
+    unsigned mask = 0;
+    UINT64 next = 0;
+    for (UINT i = 0; i < table.NumDescriptorRanges; ++i) {
+        const auto& range = table.pDescriptorRanges[i];
+        if (range.RangeType != D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return 0;
+        const auto begin = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                               ? next : range.OffsetInDescriptorsFromTableStart;
+        next = begin + range.NumDescriptors;
+        for (auto entry = begin; entry < next && entry < kWidenedEntries; ++entry) mask |= 1u << entry;
+    }
+    return mask;
+}
+
 struct RootLayout {
+    std::vector<unsigned> sampler_masks;
     std::vector<bx_shader_root_parameter_t> parameters;
     UINT flags = 0;
 };
@@ -313,6 +341,8 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
                 out.register_space = p.Descriptor.RegisterSpace;
             }
             layout->parameters.push_back(out);
+            layout->sampler_masks.push_back(p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
+                                                ? sampler_mask(p.DescriptorTable) : 0);
         }
     }
     d->Release();
@@ -337,17 +367,30 @@ ID3DBlob* widen(const void* blob, size_t size) {
         for (size_t i = 0; i < params.size(); ++i) {
             if (params[i].ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue;
             const auto& table = params[i].DescriptorTable;
-            if (table.NumDescriptorRanges && table.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
+            if (!table.NumDescriptorRanges) continue;
+            const bool sampler = table.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             ranges[i].assign(table.pDescriptorRanges, table.pDescriptorRanges + table.NumDescriptorRanges);
-            for (D3D12_DESCRIPTOR_RANGE_TYPE type : {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV}) {
-                D3D12_DESCRIPTOR_RANGE1 r{};
-                r.RangeType = type;
-                r.NumDescriptors = kWidenedEntries;
-                r.BaseShaderRegister = 0;
-                r.RegisterSpace = kFirstSpace + static_cast<UINT>(i);
-                r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
-                r.OffsetInDescriptorsFromTableStart = 0;
-                ranges[i].push_back(r);
+            if (sampler) {
+                const unsigned mask = sampler_mask(table);
+                // Alias only entries declared by the title, including holes between ranges.
+                for (UINT entry = 0; entry < kWidenedEntries; ++entry) {
+                    if (!(mask & (1u << entry))) continue;
+                    ranges[i].push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, entry,
+                                         kSamplerSpace + static_cast<UINT>(i),
+                                         D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE, entry});
+                }
+            } else {
+                for (D3D12_DESCRIPTOR_RANGE_TYPE type :
+                     {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV}) {
+                    D3D12_DESCRIPTOR_RANGE1 r{};
+                    r.RangeType = type;
+                    r.NumDescriptors = kWidenedEntries;
+                    r.BaseShaderRegister = 0;
+                    r.RegisterSpace = kFirstSpace + static_cast<UINT>(i);
+                    r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                    r.OffsetInDescriptorsFromTableStart = 0;
+                    ranges[i].push_back(r);
+                }
             }
             params[i].DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges[i].size());
             params[i].DescriptorTable.pDescriptorRanges = ranges[i].data();
@@ -380,13 +423,14 @@ ID3DBlob* widen(const void* blob, size_t size) {
 } // namespace
 
 bool bx_console_compile_hlsl(const char* source, bool pixel, std::vector<uint8_t>& out, std::string& why) {
-    return compile(reinterpret_cast<const uint8_t*>(source), std::strlen(source), pixel, out, why);
+    return compile(reinterpret_cast<const uint8_t*>(source), std::strlen(source),
+                   pixel ? CompileStage::Pixel : CompileStage::Vertex, out, why);
 }
 
 bool bx_console_shaders_enabled() {
     static const bool enabled = [] {
         const bool on = env_is_one("BX_CONSOLE_SHADERS");
-        if (on) log(BX_LOG_INFO, "console_shaders", "enabled: refused vertex/pixel pipelines are translated when first drawn");
+        if (on) log(BX_LOG_INFO, "console_shaders", "enabled: refused graphics and compute pipelines are translated on first use");
         return on;
     }();
     return enabled;
@@ -434,23 +478,28 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
 /* ---- Pipelines --------------------------------------------------------------------------- */
 
 struct BxConsolePipeline {
+    bool is_compute = false;
     ID3D12Device2* device = nullptr;       // referenced
     ID3D12RootSignature* root = nullptr;   // host object, referenced
     std::vector<uint8_t> stream;           // host stream, shader slots patched per variant
     size_t vs_at = SIZE_MAX, ps_at = SIZE_MAX, layout_at = SIZE_MAX, rt_at = SIZE_MAX, ds_at = SIZE_MAX;
-    std::vector<uint8_t> vs_code, ps_code; // the title's stages
+    std::vector<uint8_t> vs_code, ps_code; // the title's graphics stages
+    std::vector<uint8_t> cs_code;          // the title's compute stage
     std::vector<D3D12_INPUT_ELEMENT_DESC> title_elements;
     std::vector<std::pair<std::string, UINT>> title_semantics;   // each element's semantic name and index
 
     std::mutex lock;
     enum class State { Untried, Ready, Failed } state = State::Untried;
     char key[40] = {};
-    std::vector<uint8_t> vs_dxil, ps_dxil;
+    std::vector<uint8_t> vs_dxil, ps_dxil, cs_dxil;
+    std::array<UINT, 3> numthreads = {};
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host input layout
-    std::vector<BxConsoleUse> uses;                   // table entries the shaders read
+    std::vector<BxConsoleUse> uses;                   // table entries the shaders read or write
     std::unordered_map<std::string, ID3D12PipelineState*> variants;
+    ID3D12PipelineState* host_compute = nullptr;
 
     ~BxConsolePipeline() {
+        if (host_compute) host_compute->Release();
         for (auto& v : variants) {
             if (v.second) v.second->Release();
         }
@@ -536,12 +585,33 @@ std::string bind_inputs(BxConsolePipeline& p, unsigned fetch) {
 }
 
 
+std::shared_ptr<BxConsolePipeline> bx_console_compute_pipeline_create(ID3D12Device* device, ID3D12RootSignature* host_root,
+                                                                      const D3D12_SHADER_BYTECODE& cs) {
+    if (!bx_console_shaders_enabled() || !device || !host_root || !cs.pShaderBytecode || !cs.BytecodeLength) return nullptr;
+    auto p = std::make_shared<BxConsolePipeline>();
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&p->device)))) return nullptr;
+    p->is_compute = true;
+    p->root = host_root;
+    p->root->AddRef();
+    const auto* bytes = static_cast<const uint8_t*>(cs.pShaderBytecode);
+    p->cs_code.assign(bytes, bytes + cs.BytecodeLength);
+    std::snprintf(p->key, sizeof(p->key), "cs_%016llx",
+                  static_cast<unsigned long long>(fnv1a64(p->cs_code.data(), p->cs_code.size())));
+    return p;
+}
+
+bool bx_console_pipeline_is_compute(const BxConsolePipeline* pipeline) {
+    return pipeline && pipeline->is_compute;
+}
+
 std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* device, const std::vector<uint8_t>& stream,
                                                               const std::vector<size_t>& stage_offsets,
                                                               const std::vector<const char*>& stage_names, size_t root_offset) {
     if (!bx_console_shaders_enabled() || !device || root_offset == SIZE_MAX) return nullptr;
     auto p = std::make_shared<BxConsolePipeline>();
     const char* unsupported = nullptr;
+    D3D12_SHADER_BYTECODE cs_bytecode{};
+    bool has_cs = false;
     for (size_t i = 0; i < stage_offsets.size(); ++i) {
         D3D12_SHADER_BYTECODE code{};
         std::memcpy(&code, &stream[stage_offsets[i]], sizeof(code));
@@ -553,11 +623,19 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
         } else if (std::strcmp(stage_names[i], "PS") == 0) {
             p->ps_at = stage_offsets[i];
             p->ps_code.assign(bytes, bytes + code.BytecodeLength);
+        } else if (std::strcmp(stage_names[i], "CS") == 0) {
+            has_cs = true;
+            cs_bytecode = code;
         } else {
-            unsupported = "a stage other than vertex and pixel";
+            unsupported = "a stage other than vertex, pixel or compute";
         }
     }
-    if (!unsupported && (p->vs_code.empty() || p->ps_code.empty())) unsupported = "no vertex/pixel pair";
+    if (!unsupported && has_cs && p->vs_code.empty() && p->ps_code.empty()) {
+        ID3D12RootSignature* host_root = nullptr;
+        std::memcpy(&host_root, &stream[root_offset], sizeof(host_root));
+        return bx_console_compute_pipeline_create(device, host_root, cs_bytecode);
+    }
+    if (!unsupported && (has_cs || p->vs_code.empty() || p->ps_code.empty())) unsupported = "no vertex/pixel pair";
     const size_t so_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT);
     if (so_at != SIZE_MAX) {
         D3D12_STREAM_OUTPUT_DESC so{};
@@ -626,6 +704,41 @@ namespace {
 std::atomic<uint64_t> g_translated{0};
 std::atomic<uint64_t> g_untranslated{0};
 
+/* Parses `USE <kind> [param] <entry>` lines into `uses`, checking widened bounds. */
+void parse_use_line(const std::string& line, const RootLayout* root, std::vector<BxConsoleUse>& uses, std::string& why) {
+    unsigned a = 0, b = 0;
+    char kind[16] = {};
+    const int got = std::sscanf(line.c_str(), "USE %15s %u %u", kind, &a, &b);
+    if (got < 2) return;
+    BxConsoleUseKind use_kind{};
+    if (std::strcmp(kind, "CB") == 0) {
+        use_kind = BxConsoleUseKind::Cb;
+    } else if (std::strcmp(kind, "TEX") == 0) {
+        use_kind = BxConsoleUseKind::Tex;
+    } else if (std::strcmp(kind, "UAVBUF") == 0) {
+        use_kind = BxConsoleUseKind::UavBuf;
+    } else if (std::strcmp(kind, "UAVTEX") == 0) {
+        use_kind = BxConsoleUseKind::UavTex;
+    } else if (std::strcmp(kind, "SMP") == 0 && got == 3) {
+        use_kind = BxConsoleUseKind::Sampler;
+    } else {
+        return;   // USE ROOT or unknown line
+    }
+    const int numbers = got - 1;
+    const unsigned entry = numbers == 2 ? b : a;
+    uses.push_back({use_kind, numbers == 2 ? a : 0, entry});
+    if (entry >= kWidenedEntries) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "it reads table entry %u, beyond the %u widened ones", entry, kWidenedEntries);
+        why = text;
+    } else if (use_kind == BxConsoleUseKind::Sampler &&
+               (!root || a >= root->sampler_masks.size() || !(root->sampler_masks[a] & (1u << entry)))) {
+        char text[112];
+        std::snprintf(text, sizeof(text), "it reads sampler entry %u, outside sampler table %u", entry, a);
+        why = text;
+    }
+}
+
 /* Translates and compiles the pair, and builds the host input layout. Called once, locked. */
 void prepare(BxConsolePipeline* p) {
     p->state = BxConsolePipeline::State::Failed;
@@ -652,8 +765,8 @@ void prepare(BxConsolePipeline* p) {
     if (status == BX_SHADER_OK) {
         const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);
         const uint64_t before = g_compiled.load();
-        const bool compiled = compile(out.vs_hlsl, out.vs_hlsl_len, false, p->vs_dxil, why) &&
-                              compile(out.ps_hlsl, out.ps_hlsl_len, true, p->ps_dxil, why);
+        const bool compiled = compile(out.vs_hlsl, out.vs_hlsl_len, CompileStage::Vertex, p->vs_dxil, why) &&
+                              compile(out.ps_hlsl, out.ps_hlsl_len, CompileStage::Pixel, p->ps_dxil, why);
         unsigned fetch = 0;
         bool fetched = false;
         for (size_t at = 0; compiled && at < layout.size();) {
@@ -661,7 +774,6 @@ void prepare(BxConsolePipeline* p) {
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
             unsigned a = 0, b = 0, c = 0, d = 0;
-            char kind[8] = {};
             if (std::sscanf(line.c_str(), "FETCH %u", &fetch) == 1) {
                 fetched = true;
             } else if (std::sscanf(line.c_str(), "ATTR %u %u %u %u", &a, &b, &c, &d) == 4) {
@@ -673,19 +785,8 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else if (std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) >= 2 &&
-                       (std::strcmp(kind, "CB") == 0 || std::strcmp(kind, "TEX") == 0)) {
-                // Only CB and TEX lines name descriptor-table entries. `USE ROOT <parameter>` is a
-                // root constants or root descriptor parameter, which the host root signature binds
-                // as it is (abi/include/bx_shader_bridge.h); other kinds are ignored.
-                const int numbers = std::sscanf(line.c_str(), "USE %7s %u %u", kind, &a, &b) - 1;
-                const unsigned entry = numbers == 2 ? b : a;
-                p->uses.push_back({std::strcmp(kind, "TEX") == 0, numbers == 2 ? a : 0, entry});
-                if (entry >= kWidenedEntries) {
-                    char text[96];
-                    std::snprintf(text, sizeof(text), "it reads table entry %u, beyond the %u widened ones", entry, kWidenedEntries);
-                    why = text;
-                }
+            } else {
+                parse_use_line(line, root.get(), p->uses, why);
             }
         }
         if (compiled && why.empty() && fetched) {
@@ -719,10 +820,97 @@ void prepare(BxConsolePipeline* p) {
     }
 }
 
+/* Translates, compiles (`cs_6_0`), and creates the host compute pipeline. Called once, locked. */
+void prepare_compute(BxConsolePipeline* p) {
+    p->state = BxConsolePipeline::State::Failed;
+    const Tools& t = tools();
+    uint64_t total = 0;
+    if (!t.translate_compute_rooted || !t.release_compute) {
+        if (sampled(g_untranslated, &total)) {
+            log(BX_LOG_WARN, "console_pipeline",
+                "pipeline %s is not dispatched: bx_shader_bridge.dll has no bx_shader_translate_compute_rooted; total=%llu",
+                p->key, static_cast<unsigned long long>(total));
+        }
+        return;
+    }
+    const ULONGLONG started = GetTickCount64();
+    std::shared_ptr<RootLayout> root;
+    {
+        std::lock_guard<std::mutex> guard(g_root_lock);
+        auto it = g_root_layouts.find(p->root);
+        if (it != g_root_layouts.end()) root = it->second;
+    }
+    bx_shader_compute_translation_t out{};
+    bx_shader_status_t status;
+    if (root) {
+        const bx_shader_root_layout_t layout{root->parameters.data(), static_cast<uint32_t>(root->parameters.size()), root->flags};
+        status = t.translate_compute_rooted(p->cs_code.data(), p->cs_code.size(), &layout, &out);
+    } else {
+        status = t.translate_compute_rooted(p->cs_code.data(), p->cs_code.size(), nullptr, &out);
+    }
+    std::string why;
+    if (status == BX_SHADER_OK) {
+        p->numthreads = {out.numthreads[0], out.numthreads[1], out.numthreads[2]};
+        const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);
+        const uint64_t before = g_compiled.load();
+        const bool compiled = compile(out.cs_hlsl, out.cs_hlsl_len, CompileStage::Compute, p->cs_dxil, why);
+        for (size_t at = 0; compiled && at < layout.size();) {
+            const size_t end = layout.find('\n', at);
+            const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
+            at = end == std::string::npos ? layout.size() : end + 1;
+            parse_use_line(line, root.get(), p->uses, why);
+        }
+        if (compiled && why.empty()) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = p->root;
+            desc.CS = {p->cs_dxil.data(), p->cs_dxil.size()};
+            ID3D12PipelineState* host = nullptr;
+            const HRESULT hr = p->device->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState),
+                                                                     reinterpret_cast<void**>(&host));
+            if (SUCCEEDED(hr) && host) {
+                p->host_compute = host;
+                p->state = BxConsolePipeline::State::Ready;
+                if (sampled(g_translated, &total)) {
+                    log(BX_LOG_INFO, "console_pipeline",
+                        "compute pipeline %s [%u,%u,%u] translated in %llu ms (%s); total=%llu, compiled=%llu, from cache=%llu",
+                        p->key, p->numthreads[0], p->numthreads[1], p->numthreads[2],
+                        static_cast<unsigned long long>(GetTickCount64() - started),
+                        g_compiled.load() == before ? "shaders from the disk cache" : "compiled",
+                        static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_compiled.load()),
+                        static_cast<unsigned long long>(g_from_cache.load()));
+                }
+            } else {
+                char text[96];
+                std::snprintf(text, sizeof(text), "the host refused the translated compute pipeline hr=0x%08lx",
+                              static_cast<unsigned long>(hr));
+                why = text;
+            }
+        }
+    } else if (status == BX_SHADER_ERR_UNSUPPORTED) {
+        why.assign(reinterpret_cast<const char*>(out.reason), out.reason_len);
+    } else {
+        why = "the compute shader is not console shader code";
+    }
+    t.release_compute(&out);
+    if (p->state != BxConsolePipeline::State::Ready && sampled(g_untranslated, &total)) {
+        log(BX_LOG_WARN, "console_pipeline", "compute pipeline %s is not dispatched: %.500s; total=%llu", p->key,
+            why.c_str(), static_cast<unsigned long long>(total));
+    }
+}
+
 } // namespace
 
+ID3D12PipelineState* bx_console_pipeline_for_dispatch(BxConsolePipeline* p, std::array<UINT, 3>* out_numthreads) {
+    if (!p || !p->is_compute) return nullptr;
+    std::lock_guard<std::mutex> guard(p->lock);
+    if (p->state == BxConsolePipeline::State::Untried) prepare_compute(p);
+    if (p->state != BxConsolePipeline::State::Ready || !p->host_compute) return nullptr;
+    if (out_numthreads) *out_numthreads = p->numthreads;
+    return p->host_compute;
+}
+
 ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12GraphicsCommandList* list) {
-    if (!p) return nullptr;
+    if (!p || p->is_compute) return nullptr;
     Targets bound;
     {
         std::lock_guard<std::mutex> guard(g_target_lock);

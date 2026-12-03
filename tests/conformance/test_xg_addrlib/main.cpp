@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <dxgiformat.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,11 +34,57 @@ struct XgResourceDesc {
     uint32_t MiscFlags;
 };
 
+struct XgMipLevelLayout {
+    UINT64 SizeBytes;
+    UINT64 OffsetBytes;
+    UINT64 Slice2DSizeBytes;
+    UINT32 PitchPixels;
+    UINT32 PitchBytes;
+    UINT32 AlignmentBytes;
+    UINT32 PaddedWidthElements;
+    UINT32 PaddedHeightElements;
+    UINT32 PaddedDepthOrArraySize;
+    UINT32 WidthElements;
+    UINT32 HeightElements;
+    UINT32 WidthPixels;
+    UINT32 HeightPixels;
+    UINT32 DepthOrArraySize;
+    UINT32 SampleCount;
+    uint32_t SwizzleMode;
+    UINT64 BankRotationAddressBitMask;
+    UINT64 BankRotationBytesPerSlice;
+    UINT32 SliceDepthElements;
+    UINT32 IsMipTail;
+    UINT32 MipTailOffsets;
+};
+struct XgPlaneLayout {
+    uint32_t Usage;
+    UINT64 SizeBytes;
+    UINT64 SliceSizeBytes;
+    UINT64 BaseOffsetBytes;
+    UINT64 BaseAlignmentBytes;
+    UINT32 BytesPerElement;
+    UINT32 StandardMipCount;
+    UINT32 MipTailMipCount;
+    XgMipLevelLayout MipLayout[15];
+};
+struct XgResourceLayout {
+    UINT64 SizeBytes;
+    UINT64 BaseAlignmentBytes;
+    UINT32 MipLevels;
+    UINT32 Planes;
+    XgPlaneLayout Plane[4];
+    uint32_t Dimension;
+};
+static_assert(sizeof(XgResourceLayout) == 6976, "XG_RESOURCE_LAYOUT");
+static_assert(offsetof(XgPlaneLayout, BytesPerElement) == 40, "plane element size");
+static_assert(offsetof(XgMipLevelLayout, SwizzleMode) == 72, "mip swizzle");
+
 class Computer {
 public:
     virtual ULONG AddRef() = 0;
     virtual ULONG Release() = 0;
-    virtual HRESULT GetResourceLayout(void*) = 0;
+    virtual HRESULT GetResourceLayout(XgResourceLayout*) = 0;
     virtual UINT64 GetResourceSizeBytes() = 0;
     virtual UINT64 GetResourceBaseAlignmentBytes() = 0;
     virtual UINT64 GetMipLevelOffsetBytes(UINT32 plane, UINT32 mip) = 0;
@@ -167,6 +214,128 @@ int main() {
         char what[128];
         std::snprintf(what, sizeof(what), "%s (got %llu)", k.what, c ? static_cast<unsigned long long>(c->GetResourceSizeBytes()) : 0ull);
         check(hr == S_OK && c && c->GetResourceSizeBytes() == k.size, what);
+        if (c) c->Release();
+    }
+
+    // Linear layout is the linear size. Rows stay aligned to 256 bytes; the resource is not
+    // rounded up to 64 KiB. 8x8 RGBA8 is 256-byte rows times 8 = 2,048, where a 64 KiB pad
+    // would be 65,536. 300x100 RGBA8 is 1,280-byte rows (1,200 rounded up to 256) times 100
+    // = 128,000, where a 64 KiB pad would be 131,072.
+    struct LinearCase { uint64_t w; uint32_t h; uint64_t size; const char* what; };
+    const LinearCase linear_cases[] = {
+        {8, 8, 2048, "8x8 RGBA8 linear = 2,048 bytes"},
+        {300, 100, 128000, "300x100 RGBA8 linear = 128,000 bytes"},
+    };
+    for (const LinearCase& k : linear_cases) {
+        XgResourceDesc d{};
+        d.Dimension = 3;
+        d.Width = k.w;
+        d.Height = k.h;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleCount = 1;
+        d.Layout = 0x100;
+        c = nullptr;
+        XgResourceLayout L{};
+        const HRESULT hr = create(&d, &c);
+        char what[160];
+        std::snprintf(what, sizeof(what), "%s (got %llu)", k.what,
+                      c ? static_cast<unsigned long long>(c->GetResourceSizeBytes()) : 0ull);
+        const bool layout_ok = c && c->GetResourceLayout(&L) == S_OK && L.SizeBytes == k.size &&
+                               L.Plane[0].MipLayout[0].SwizzleMode == 0 && L.Planes == 1;
+        check(hr == S_OK && c && c->GetResourceSizeBytes() == k.size && layout_ok, what);
+        if (c) c->Release();
+    }
+
+    // Layout 2 (64 KB, undefined swizzle) keeps whole 64 KiB tiles: 8x8 RGBA8 is 2,048 bytes of
+    // linear data but the request is for a 64 KB layout, so the size is 65,536.
+    {
+        XgResourceDesc d{};
+        d.Dimension = 3;
+        d.Width = 8;
+        d.Height = 8;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleCount = 1;
+        d.Layout = 2;
+        c = nullptr;
+        const HRESULT hr = create(&d, &c);
+        check(hr == S_OK && c && c->GetResourceSizeBytes() == 65536, "8x8 RGBA8 layout 2 = 65,536 bytes");
+        if (c) c->Release();
+    }
+
+    // UNKNOWN (0) on a 2D colour texture is SW_4KB_S. 8x8 RGBA8 fits in one 4 KiB tile
+    // (32x32 texels of 4 bytes), so the size is 4,096 and the reported mode is 5.
+    // The linear size of the same texture is 2,048, so this is not the linear layout.
+    {
+        XgResourceDesc d{};
+        d.Dimension = 3;
+        d.Width = 8;
+        d.Height = 8;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleCount = 1;
+        d.Layout = 0;
+        c = nullptr;
+        XgResourceLayout L{};
+        const HRESULT hr = create(&d, &c);
+        char what[160];
+        std::snprintf(what, sizeof(what), "8x8 RGBA8 UNKNOWN is SW_4KB_S, 4,096 bytes (got %llu mode %u)",
+                      c ? static_cast<unsigned long long>(c->GetResourceSizeBytes()) : 0ull,
+                      (c && c->GetResourceLayout(&L) == S_OK) ? L.Plane[0].MipLayout[0].SwizzleMode : 99u);
+        check(hr == S_OK && c && c->GetResourceSizeBytes() == 4096 && c->GetResourceLayout(&L) == S_OK &&
+                  L.SizeBytes == 4096 && L.Plane[0].MipLayout[0].SwizzleMode == 5,
+              what);
+        if (c) c->Release();
+    }
+
+    // Console formats. Element sizes are the format's bit width (32, 16 or 8). A 128-wide
+    // row of 4-byte elements is 512 bytes, so 8 rows are 4,096. A row of 2-byte or 1-byte
+    // elements aligns to 256, so 8 rows are 2,048. 118 is depth plus a stencil plane: the
+    // depth plane is 2,048 bytes, the stencil plane starts on the next 64 KiB and is 2,048
+    // bytes, and the resource is 67,584 with no further 64 KiB rounding.
+    struct FmtCase {
+        uint32_t format;
+        uint32_t planes;
+        uint32_t depth_bytes;
+        uint32_t stencil_bytes;
+        uint64_t size;
+        const char* what;
+    };
+    const FmtCase fmt_cases[] = {
+        {116, 1, 4, 0, 4096, "116 R10G10B10_7E3_A2_FLOAT is 4 bytes"},
+        {117, 1, 4, 0, 4096, "117 R10G10B10_6E4_A2_FLOAT is 4 bytes"},
+        {118, 2, 2, 1, 67584, "118 D16_UNORM_S8_UINT is a 2-byte depth plane and a 1-byte stencil plane"},
+        {119, 1, 2, 0, 2048, "119 R16_UNORM_X8_TYPELESS is 2 bytes"},
+        {120, 1, 2, 0, 2048, "120 X16_TYPELESS_G8_UINT is 2 bytes"},
+        {189, 1, 4, 0, 4096, "189 R10G10B10_SNORM_A2_UNORM is 4 bytes"},
+        {190, 1, 1, 0, 2048, "190 R4G4_UNORM is 1 byte"},
+    };
+    for (const FmtCase& k : fmt_cases) {
+        XgResourceDesc d{};
+        d.Dimension = 3;
+        d.Width = 128;
+        d.Height = 8;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = k.format;
+        d.SampleCount = 1;
+        d.Layout = 0x100;
+        c = nullptr;
+        XgResourceLayout L{};
+        const HRESULT hr = create(&d, &c);
+        const bool got_layout = c && c->GetResourceLayout(&L) == S_OK;
+        const bool planes = got_layout && L.Planes == k.planes && L.Plane[0].BytesPerElement == k.depth_bytes &&
+                            (k.planes == 1 || L.Plane[1].BytesPerElement == k.stencil_bytes);
+        char what[180];
+        std::snprintf(what, sizeof(what), "%s (hr=0x%08lx size %llu planes %u bpe %u)", k.what,
+                      static_cast<unsigned long>(hr),
+                      c ? static_cast<unsigned long long>(c->GetResourceSizeBytes()) : 0ull,
+                      got_layout ? L.Planes : 0u, got_layout ? L.Plane[0].BytesPerElement : 0u);
+        check(hr == S_OK && c && c->GetResourceSizeBytes() == k.size && planes, what);
         if (c) c->Release();
     }
 

@@ -94,12 +94,17 @@ HRESULT finish(ID3D12Device* device, HRESULT hr, REFIID riid, void** ppv, const 
     const UINT64 size = console_size ? console_size : host_size;
     const ULONGLONG attributes = kObjectTypeResource | kAllocatorIdD3D | (size >= k2M ? kPageSize2M : kPageSize64K);
     void* title = XMemAlloc(static_cast<SIZE_T>(size), attributes);
-    char detail[240];
-    std::snprintf(detail, sizeof(detail), "%s dim=%d size=%llu (%s, host %llu) page=%s title_va=%p", method,
-                  static_cast<int>(desc.Dimension), static_cast<unsigned long long>(size),
-                  console_size ? "console 64 KB tiles" : "host", static_cast<unsigned long long>(host_size),
-                  size >= k2M ? "2MB" : "64KB", title);
-    bx_log_emit(title ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "committed_title_memory", detail);
+    // Logged at the 1st, 2nd, 4th, ... resource up to 65,536, then every 65,536th; a failure always.
+    static std::atomic<uint64_t> made{0};
+    const uint64_t n = title ? ++made : made.load();
+    if (!title || (n <= 65536 ? (n & (n - 1)) == 0 : (n % 65536) == 0)) {
+        char detail[256];
+        std::snprintf(detail, sizeof(detail), "%s dim=%d size=%llu (%s, host %llu) page=%s title_va=%p made=%llu", method,
+                      static_cast<int>(desc.Dimension), static_cast<unsigned long long>(size),
+                      console_size ? "console 64 KB tiles" : "host", static_cast<unsigned long long>(host_size),
+                      size >= k2M ? "2MB" : "64KB", title, static_cast<unsigned long long>(n));
+        bx_log_emit(title ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "committed_title_memory", detail);
+    }
     if (!title || !bx_xbox_title_memory_attach(resource, reinterpret_cast<uint64_t>(title), size, attributes)) {
         resource->Release();
         *ppv = nullptr;

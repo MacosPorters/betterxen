@@ -27,11 +27,19 @@ public:
      * DXIL for D3DMetal until M3 Branch D2, with or without the bridge, and for a container whose
      * DXIL part the bridge cannot classify (a header-only program). Copies live until this
      * object is destroyed.
+     *
+     * The decision is remembered per shader, PSO kind and stage (#818): a later call with the
+     * same bytes returns it without calling the bridge or logging it again, and a passed DXIL
+     * copy is then kept for the process instead of until this object is destroyed.
      */
     HRESULT admit(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& in,
                   D3D12_SHADER_BYTECODE& out);
 
 private:
+    /* The first decision for a shader: classifies, logs and (for DXIL) prepares the copy. */
+    HRESULT decide(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& in,
+                   D3D12_SHADER_BYTECODE& out);
+
     static constexpr size_t kMaxCopies = 5; /* VS, PS, DS, HS, GS */
     uint8_t* copies_[kMaxCopies] = {};
     size_t copy_sizes_[kMaxCopies] = {};

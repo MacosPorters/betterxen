@@ -17,3 +17,24 @@ bool bx_title_memory_present(uint64_t address, uint64_t size, bool write = false
 // How many bytes from `address` are present and readable, up to `limit`, within the one region
 // (or xmem page) that holds `address`.
 uint64_t bx_title_memory_readable_extent(uint64_t address, uint64_t limit);
+
+// Bytes d3d12_xs moves between title memory and host resources, one counter per path. They show
+// what a copy-free path would save (#473 found D3DMetal cannot wrap title memory, so every byte the
+// GPU reads from it goes through one of these).
+enum class BxTitleCopy : unsigned {
+    ShadowCreate,   // a placed or bound buffer's host copy, filled once when it is made
+    BoundRefresh,   // VB/IB/root ranges bound from title memory, copied again at every submit
+    MappedSync,     // buffers the title keeps mapped, copied whole at every submit
+    MapRead,        // host to title, for the read range of a Map
+    UnmapWrite,     // title to host, for the written range of an Unmap
+    TextureUpload,  // texture contents read from title memory for a translated draw
+    ConstantCopy,   // constant buffers copied into the upload ring at submit
+    RectList,       // rect-list vertices expanded into the upload ring, per draw
+    Count,
+};
+
+void bx_title_copy_count(BxTitleCopy path, uint64_t bytes);
+
+// Called once per ExecuteCommandLists. Logs `title_copy_bytes` (running totals) at submissions
+// 1, 2, 4, ... 1024 and every 1024th after that.
+void bx_title_copy_note_submission();
