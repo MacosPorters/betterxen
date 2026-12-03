@@ -132,6 +132,18 @@ Recorded 2026-11-30, for compute translation (#746). Compiled with `xdxc -T cs_6
 
 **Not probed:** what `s0`–`s3` hold in the register form, scratch and LDS setup, wave32 code (`[WaveSize(32)]`), and compute shaders that use more root data than fits in registers without the flag.
 
+## Mesh stage: entry registers and outputs (ACO path, inferred)
+
+Recorded 2026-12-03, for mesh shader translation (#814). Unlike the sections above, these are **inferences from the target build's own mesh shaders** (AGENTS.md section 6), read with the project's own disassembler from a local corpus of 1,569 mesh shader containers. No probe of the project's own has been compiled yet, so every line below is unconfirmed (class U).
+
+- **Shape.** Every one of them has `PSV0` mesh information of 128 output vertices, 128 output primitives, triangle topology and `[numthreads(128, 1, 1)]`. The code runs as 64-lane waves (`s_mov_b64 exec, -1`, 64-bit masks).
+- **Thread index.** Every one computes it as `v_mbcnt_lo/hi` (lane in the wave) plus 64 times bits 27:24 of `s3` (`s_bfe_u32 sN, s3, 0x40018`). No other bit of `s3` is read on entry.
+- **Group index.** Every one reads `v5` only as `v_readfirstlane_b32` followed by `s_lshr_b32 ..., 7`; no other VGPR is read on entry by the common prologue.
+- **Root data.** `s16` and `s17` are 32-bit table pointers (the shader writes 0 to the next register and loads through the pair, as with `s8` in a vertex shader), and 64-bit root addresses follow. Root data is inferred to start at `s16`.
+- **Outputs.** One thread (thread 0) sends `s_sendmsg 9` (GS_ALLOC_REQ) with `m0 = primitives << 12 | vertices`; a group with no vertices or primitives sends 1 and 1 and exports one null primitive. Thread i exports vertex i (`exp pos0`, `exp paramN`) and primitive i (`exp prim`: indices in bits 8:0, 18:10 and 28:20, bit 31 a null primitive), as in AMD's public description of primitive export.
+
+**To confirm:** compile mesh shaders of the project's own with `xdxc -T ms_6_5` and an explicit root signature, and read where root parameters, `SV_GroupID` and `SV_GroupThreadID` arrive, as the graphics and compute probes above did.
+
 ## Open
 
 - **Graphics stages:** root data is probed above; vertex and pixel inputs and exports are not.
