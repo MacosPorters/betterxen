@@ -1578,9 +1578,8 @@ mod tests {
 
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 7usize;
-        let status = unsafe {
-            bx_shader_prepare_for_host(b"nope".as_ptr(), 4, &mut out_ptr, &mut out_len)
-        };
+        let status =
+            unsafe { bx_shader_prepare_for_host(b"nope".as_ptr(), 4, &mut out_ptr, &mut out_len) };
         assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
         assert!(out_ptr.is_null());
         assert_eq!(out_len, 0);
