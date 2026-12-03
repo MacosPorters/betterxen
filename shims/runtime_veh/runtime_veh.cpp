@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <tlhelp32.h>
+#include <winternl.h>
 #include <atomic>
 #include <utility>
 #include <cstdio>
@@ -24,11 +25,34 @@ std::atomic_flag g_crash_logged{};
 std::atomic<bool> g_crash_in_flight{false};
 std::atomic<uint64_t> g_clwb_traps{0};
 std::atomic<uint32_t> g_breakpoint_records{0};
+std::atomic<uint32_t> g_fatal_records{0};
 
 // Breakpoint and assertion-failure records per process, so a guest that uses int3 on purpose
 // cannot flood the log.
 constexpr uint32_t kMaxBreakpointRecords = 16;
 constexpr DWORD kStatusAssertionFailure = 0xC0000420;
+// Exceptions that end the process when nothing handles them, and that no handler of this layer
+// resumes: each is recorded first-chance (fatal_exception), at most kMaxFatalRecords per process.
+// Wine exits the process with the low byte of the code, so an unhandled integer division by zero
+// is exit status 148 (0x94) with nothing else in the log.
+constexpr uint32_t kMaxFatalRecords = 16;
+bool is_fatal_class(DWORD code) {
+    switch (code) {
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW:
+    case EXCEPTION_STACK_OVERFLOW:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_IN_PAGE_ERROR:
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO:
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+    case 0xC0000409:   // STATUS_STACK_BUFFER_OVERRUN (__fastfail)
+        return true;
+    default:
+        return false;
+    }
+}
 
 // Other AMD-only instructions Rosetta 2 (and Intel CPUs) raise #UD on. Their
 // counts reach the JSONL trace only: the frozen .def has no export for them.
@@ -537,6 +561,71 @@ void log_breakpoint(const EXCEPTION_RECORD& record) {
     if (length > 0 && length < static_cast<int>(sizeof(line))) {
         write_log_line(line, static_cast<size_t>(length));
     }
+    SetLastError(last_error);
+}
+
+/* Names the image an address lies in: its file name and base, or "?" and 0. */
+uintptr_t image_of(const void* address, char* module, size_t size) {
+    MEMORY_BASIC_INFORMATION region{};
+    std::snprintf(module, size, "?");
+    if (!VirtualQuery(address, &region, sizeof(region)) || region.Type != MEM_IMAGE) return 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const wchar_t* slash = std::wcsrchr(path, L'\\');
+        if (WideCharToMultiByte(CP_UTF8, 0, slash ? slash + 1 : path, -1, module, static_cast<int>(size), nullptr,
+                                nullptr) == 0) {
+            std::snprintf(module, size, "?");
+        }
+    }
+    return base;
+}
+
+// A first-chance exception of a kind that ends the process when unhandled (is_fatal_class): the
+// faulting instruction as module+rva, the integer registers a division or a bounds check reads,
+// and the first return addresses into images found in the 64 stack slots above rsp (a scan, not
+// an unwind: a slot may be stale). The guest may still handle it; handling is left unchanged.
+void log_fatal_exception(const EXCEPTION_POINTERS& ep) {
+    if (g_fatal_records.load(std::memory_order_relaxed) >= kMaxFatalRecords) return;
+    const uint32_t index = g_fatal_records.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (index > kMaxFatalRecords) return;
+    const DWORD last_error = GetLastError();
+    const EXCEPTION_RECORD& record = *ep.ExceptionRecord;
+    const CONTEXT& c = *ep.ContextRecord;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+    char module[MAX_PATH];
+    const uintptr_t base = image_of(record.ExceptionAddress, module, sizeof(module));
+    char callers[512] = "";
+    size_t used = 0;
+    unsigned found = 0;
+    const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(c.Rsp);
+    for (unsigned slot = 0; slot < 64 && found < 6; ++slot) {
+        uintptr_t value = 0;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), stack + slot, &value, sizeof(value), &got) || got != sizeof(value)) break;
+        char name[MAX_PATH];
+        const uintptr_t at = image_of(reinterpret_cast<const void*>(value), name, sizeof(name));
+        if (!at) continue;
+        const int n = std::snprintf(callers + used, sizeof(callers) - used, "%s%s+%llx", found ? " < " : "", name,
+                                    static_cast<unsigned long long>(value - at));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(callers) - used) break;
+        used += static_cast<size_t>(n);
+        ++found;
+    }
+    char line[1400];
+    const int length = std::snprintf(
+        line, sizeof(line),
+        "{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"WARN\",\"sub\":\"runtime_veh\",\"event\":\"fatal_exception\","
+        "\"detail\":\"exception 0x%08lx at %s+%llx (0x%016llx) rax=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx "
+        "rsp=0x%llx; stack: %s; record %u of %u\"}\n",
+        static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(), record.ExceptionCode, module,
+        static_cast<unsigned long long>(base ? address - base : address), static_cast<unsigned long long>(address),
+        static_cast<unsigned long long>(c.Rax), static_cast<unsigned long long>(c.Rcx),
+        static_cast<unsigned long long>(c.Rdx), static_cast<unsigned long long>(c.R8),
+        static_cast<unsigned long long>(c.R9), static_cast<unsigned long long>(c.Rsp), callers, index,
+        kMaxFatalRecords);
+    if (length > 0 && length < static_cast<int>(sizeof(line))) write_log_line(line, static_cast<size_t>(length));
     SetLastError(last_error);
 }
 
@@ -1479,6 +1568,10 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
         if (code == EXCEPTION_BREAKPOINT && continue_assert(ep)) return EXCEPTION_CONTINUE_EXECUTION;
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    if (is_fatal_class(code)) {
+        log_fatal_exception(*ep);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     if (code == EXCEPTION_ACCESS_VIOLATION) {
         if (retry_after_remap(ep)) return EXCEPTION_CONTINUE_EXECUTION;
         if (!g_av_context_on) return EXCEPTION_CONTINUE_SEARCH;   // diagnostics off: no work at all
@@ -1648,7 +1741,345 @@ __attribute__((noinline)) void log_stub_callers(const char* signature) {
     bx_log_emit(BX_LOG_INFO, "stub", "stub_caller", line);
 }
 
+// Process exit logging (on unless BX_LOG_EXITS=0). A process that ends through an exit call leaves
+// no crash record, so every call that ends this process logs one `process_exit` line first:
+// `<API>(<code> = 0x<hex>) tid=<thread> pid=<process> target=<self|null-handle> <- module+offset < ...`, the
+// direct caller first (the format of `stub_caller`, for `bx-cli ghidra`). TerminateProcess and
+// NtTerminateProcess on another process log `process_terminate_other` with its pid instead. The
+// line is written straight to the log file and flushed before the call proceeds; the arguments
+// and the result are passed through unchanged, and nothing waits on another thread.
+//
+// Method: import address table entries. At attach, and again whenever a module is loaded
+// (LdrRegisterDllNotification), every loaded module's IAT slot that holds the real ExitProcess,
+// TerminateProcess, NtTerminateProcess/ZwTerminateProcess, RtlExitUserProcess or GetProcAddress
+// (as resolved in kernel32, kernelbase and ntdll, so api-set imports and forwarders match by
+// address) is pointed at a logging hook that then calls that same address. GetProcAddress hooks
+// hand out the logging hooks for those names too, so pointers resolved at run time (and
+// delay-load imports) are covered. kernel32's and kernelbase's own imports of the ntdll calls are
+// patched as well, which catches callers whose own slots were missed; a nested call does not log
+// again. Not covered: system calls made directly, exits inside ntdll itself, pointers resolved
+// before this DLL attached, and a kill from outside the process. DLL_PROCESS_DETACH logs
+// `process_detach` with the exit code as a backstop for the paths that run it.
 } // namespace
+} // extern "C"
+
+namespace {
+
+using ExitFn = void(WINAPI*)(UINT);
+using TerminateFn = LONG(WINAPI*)(HANDLE, UINT);
+using GetProcFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
+
+enum ExitKind { kExitCall, kTerminateCall, kGetProcCall };
+struct ExitTarget {
+    const char* name;
+    ExitKind kind;
+};
+constexpr ExitTarget kExitTargets[] = {
+    {"ExitProcess", kExitCall},          {"RtlExitUserProcess", kExitCall},
+    {"TerminateProcess", kTerminateCall}, {"NtTerminateProcess", kTerminateCall},
+    {"ZwTerminateProcess", kTerminateCall}, {"GetProcAddress", kGetProcCall},
+};
+constexpr size_t kExitTargetCount = sizeof(kExitTargets) / sizeof(kExitTargets[0]);
+// The real addresses of each target in kernel32, kernelbase and ntdll.
+void* g_exit_real[kExitTargetCount][3] = {};
+
+// One hook per (target, original address).
+constexpr size_t kExitHookSlots = 16;
+struct ExitHookSlot {
+    size_t target;
+    std::atomic<void*> original;
+};
+ExitHookSlot g_exit_slots[kExitHookSlots];
+std::atomic<size_t> g_exit_slot_count{0};
+CRITICAL_SECTION g_exit_lock;
+bool g_exits_on = false;
+DWORD g_exit_tls = TLS_OUT_OF_INDEXES;   // set while a hooked call is in progress on a thread
+HMODULE g_self_module = nullptr;
+
+template <typename F>
+F proc_as(HMODULE module, const char* name) {
+    return module ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(module, name))) : nullptr;
+}
+
+// One JSONL record, written without the logger's lock (another thread may hold it, or have been
+// killed holding it, while the process ends) and flushed before returning.
+void write_exit_line(const char* event, const char* detail) {
+    char line[1024];
+    const int n = std::snprintf(
+        line, sizeof(line),
+        "{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"WARN\",\"sub\":\"runtime_veh\",\"event\":\"%s\",\"detail\":\"%s\"}\n",
+        static_cast<unsigned long long>(GetTickCount64()), static_cast<unsigned long>(GetCurrentThreadId()), event,
+        detail);
+    if (n <= 0) return;
+    const DWORD len = static_cast<DWORD>(n < static_cast<int>(sizeof(line)) ? n : sizeof(line) - 1);
+    HANDLE out = g_log_handle != INVALID_HANDLE_VALUE ? g_log_handle : GetStdHandle(STD_ERROR_HANDLE);
+    if (!out || out == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(out, line, len, &written, nullptr);
+    FlushFileBuffers(out);
+}
+
+using LdrLockFn = LONG(NTAPI*)(ULONG, ULONG*, PVOID*);
+using LdrUnlockFn = LONG(NTAPI*)(ULONG, PVOID);
+LdrLockFn g_ldr_lock = nullptr;
+LdrUnlockFn g_ldr_unlock = nullptr;
+
+// `<caller> < <caller's caller> ...` for the frames above the hook. Module names need the loader
+// lock; when another thread holds it, the module is named by its base address instead of waiting.
+void exit_chain(void* const* frames, USHORT count, char* out, size_t cap) {
+    ULONG disposition = 0;
+    PVOID cookie = nullptr;
+    const bool locked = g_ldr_lock && g_ldr_unlock && g_ldr_lock(2 /* try only */, &disposition, &cookie) == 0 &&
+                        disposition == 1;
+    size_t length = 0;
+    out[0] = '\0';
+    for (USHORT i = 0; i < count && length + 120 < cap; ++i) {
+        MEMORY_BASIC_INFORMATION region{};
+        uintptr_t base = 0;
+        if (VirtualQuery(frames[i], &region, sizeof(region)) && region.Type == MEM_IMAGE) {
+            base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+        }
+        char name[96] = "anon";
+        if (base && locked) {
+            module_name_utf8(base, name, sizeof(name));
+        } else if (base) {
+            std::snprintf(name, sizeof(name), "0x%llx", static_cast<unsigned long long>(base));
+        }
+        const int n = std::snprintf(out + length, cap - length, "%s%s+%llx", i ? " < " : "", name,
+                                    static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - base));
+        if (n <= 0) break;
+        length += static_cast<size_t>(n);
+    }
+    if (locked) g_ldr_unlock(0, cookie);
+}
+
+// Not inlined: the frame count assumes this function and the hook are frames 0 and 1.
+__attribute__((noinline)) void note_exit(size_t slot, bool has_handle, HANDLE handle, UINT code) {
+    void* frames[6] = {};
+    const USHORT count = RtlCaptureStackBackTrace(2, 6, frames, nullptr);
+    const char* event = "process_exit";
+    char target[48] = "self";
+    if (has_handle && handle == nullptr) {
+        std::snprintf(target, sizeof(target), "null-handle");
+    } else if (has_handle && handle != GetCurrentProcess()) {
+        const DWORD pid = GetProcessId(handle);
+        if (pid != GetCurrentProcessId()) {
+            event = "process_terminate_other";
+            std::snprintf(target, sizeof(target), "pid=%lu", static_cast<unsigned long>(pid));
+        }
+    }
+    char chain[640];
+    exit_chain(frames, count, chain, sizeof(chain));
+    char detail[800];
+    std::snprintf(detail, sizeof(detail), "%s(%u = 0x%x) tid=%lu pid=%lu target=%s <- %s",
+                  kExitTargets[g_exit_slots[slot].target].name, code, code,
+                  static_cast<unsigned long>(GetCurrentThreadId()),
+                  static_cast<unsigned long>(GetCurrentProcessId()), target, chain);
+    write_exit_line(event, detail);
+}
+
+// True for the outermost hooked call on this thread (only that one logs).
+bool enter_exit_hook() {
+    if (g_exit_tls == TLS_OUT_OF_INDEXES) return true;
+    if (TlsGetValue(g_exit_tls)) return false;
+    TlsSetValue(g_exit_tls, reinterpret_cast<LPVOID>(1));
+    return true;
+}
+
+void leave_exit_hook(bool outer) {
+    if (outer && g_exit_tls != TLS_OUT_OF_INDEXES) TlsSetValue(g_exit_tls, nullptr);
+}
+
+FARPROC redirect_proc(LPCSTR name, FARPROC proc);
+
+template <size_t I>
+void WINAPI exit_hook(UINT code) {
+    const auto original = reinterpret_cast<ExitFn>(g_exit_slots[I].original.load(std::memory_order_acquire));
+    if (enter_exit_hook()) note_exit(I, false, nullptr, code);
+    original(code);
+}
+
+template <size_t I>
+LONG WINAPI terminate_hook(HANDLE handle, UINT code) {
+    const auto original = reinterpret_cast<TerminateFn>(g_exit_slots[I].original.load(std::memory_order_acquire));
+    const bool outer = enter_exit_hook();
+    if (outer) note_exit(I, true, handle, code);
+    const LONG result = original(handle, code);
+    leave_exit_hook(outer);
+    return result;
+}
+
+template <size_t I>
+FARPROC WINAPI getproc_hook(HMODULE module, LPCSTR name) {
+    const auto original = reinterpret_cast<GetProcFn>(g_exit_slots[I].original.load(std::memory_order_acquire));
+    return redirect_proc(name, original(module, name));
+}
+
+template <size_t... I>
+struct ExitHookTables {
+    static constexpr ExitFn exits[] = {exit_hook<I>...};
+    static constexpr TerminateFn terminates[] = {terminate_hook<I>...};
+    static constexpr GetProcFn getprocs[] = {getproc_hook<I>...};
+};
+template <size_t... I>
+ExitHookTables<I...> exit_hook_tables(std::index_sequence<I...>);
+using ExitHooks = decltype(exit_hook_tables(std::make_index_sequence<kExitHookSlots>{}));
+
+// The target a pointer is, preferring the import's own name; kExitTargetCount when none.
+size_t exit_target_of(const void* value, const char* name) {
+    if (!value) return kExitTargetCount;
+    size_t by_value = kExitTargetCount;
+    for (size_t t = 0; t < kExitTargetCount; ++t) {
+        for (const void* real : g_exit_real[t]) {
+            if (real != value) continue;
+            if (name && std::strcmp(name, kExitTargets[t].name) == 0) return t;
+            if (by_value == kExitTargetCount) by_value = t;
+        }
+    }
+    return by_value;
+}
+
+// The logging hook that calls `original`, or nullptr when every slot is taken.
+void* exit_hook_for(size_t target, void* original) {
+    EnterCriticalSection(&g_exit_lock);
+    size_t slot = 0;
+    const size_t used = g_exit_slot_count.load(std::memory_order_relaxed);
+    while (slot < used && !(g_exit_slots[slot].target == target && g_exit_slots[slot].original.load() == original)) {
+        ++slot;
+    }
+    if (slot == used && used < kExitHookSlots) {
+        g_exit_slots[slot].target = target;
+        g_exit_slots[slot].original.store(original, std::memory_order_release);
+        g_exit_slot_count.store(used + 1, std::memory_order_release);
+    }
+    LeaveCriticalSection(&g_exit_lock);
+    if (slot >= kExitHookSlots) return nullptr;
+    switch (kExitTargets[target].kind) {
+    case kExitCall:
+        return reinterpret_cast<void*>(ExitHooks::exits[slot]);
+    case kTerminateCall:
+        return reinterpret_cast<void*>(ExitHooks::terminates[slot]);
+    case kGetProcCall:
+        return reinterpret_cast<void*>(ExitHooks::getprocs[slot]);
+    }
+    return nullptr;
+}
+
+FARPROC redirect_proc(LPCSTR name, FARPROC proc) {
+    if (!proc || !name || IS_INTRESOURCE(name)) return proc;
+    const size_t target = exit_target_of(reinterpret_cast<void*>(proc), name);
+    if (target == kExitTargetCount || std::strcmp(name, kExitTargets[target].name) != 0) return proc;
+    void* hook = exit_hook_for(target, reinterpret_cast<void*>(proc));
+    return hook ? reinterpret_cast<FARPROC>(hook) : proc;
+}
+
+// Points this module's IAT slots for the targets at their hooks. Slots not yet bound hold RVAs,
+// which match nothing.
+void patch_exit_imports(uintptr_t base) {
+    if (!base || base == reinterpret_cast<uintptr_t>(g_self_module)) return;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT) {
+        return;
+    }
+    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress || !dir.Size) return;
+    for (auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+         desc->Name && desc->FirstThunk; ++desc) {
+        auto* slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+        const auto* names = desc->OriginalFirstThunk
+            ? reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + desc->OriginalFirstThunk) : nullptr;
+        for (size_t i = 0; slots[i].u1.Function; ++i) {
+            void* value = reinterpret_cast<void*>(slots[i].u1.Function);
+            const char* name = nullptr;
+            if (names && names[i].u1.AddressOfData && !IMAGE_SNAP_BY_ORDINAL64(names[i].u1.Ordinal)) {
+                name = reinterpret_cast<const char*>(
+                    reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData)->Name);
+            }
+            const size_t target = exit_target_of(value, name);
+            if (target == kExitTargetCount) continue;
+            void* hook = exit_hook_for(target, value);
+            DWORD old = 0;
+            if (hook && VirtualProtect(&slots[i].u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &old)) {
+                slots[i].u1.Function = reinterpret_cast<ULONGLONG>(hook);
+                VirtualProtect(&slots[i].u1.Function, sizeof(ULONGLONG), old, &old);
+            }
+        }
+    }
+}
+
+// Every module in the loader's list. Called with the loader lock held (DllMain, load notification).
+void patch_all_exit_imports() {
+    const auto* peb = reinterpret_cast<const PEB*>(NtCurrentTeb()->ProcessEnvironmentBlock);
+    if (!peb || !peb->Ldr) return;
+    const LIST_ENTRY* head = &peb->Ldr->InMemoryOrderModuleList;
+    for (const LIST_ENTRY* link = head->Flink; link && link != head; link = link->Flink) {
+        const auto* entry = CONTAINING_RECORD(link, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+        patch_exit_imports(reinterpret_cast<uintptr_t>(entry->DllBase));
+    }
+}
+
+void CALLBACK exit_dll_notification(ULONG reason, const void*, PVOID) {
+    if (reason == 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */) patch_all_exit_imports();
+}
+
+void start_exit_logging(HMODULE self) {
+    char v[8] = {};
+    const DWORD n = GetEnvironmentVariableA("BX_LOG_EXITS", v, sizeof(v));
+    if (n > 0 && n < sizeof(v) && v[0] == '0') return;
+    g_self_module = self;
+    // The hooks live in this DLL, so it stays loaded for the rest of the process.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&start_exit_logging), &pinned)) {
+        bx_log_emit(BX_LOG_WARN, "runtime_veh", "exit_logging_off", "could not pin bx_runtime_veh.dll");
+        return;
+    }
+    InitializeCriticalSection(&g_exit_lock);
+    g_exit_tls = TlsAlloc();
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const HMODULE modules[3] = {GetModuleHandleW(L"kernel32.dll"), GetModuleHandleW(L"kernelbase.dll"), ntdll};
+    for (size_t t = 0; t < kExitTargetCount; ++t) {
+        for (size_t m = 0; m < 3; ++m) {
+            g_exit_real[t][m] = modules[m] ? reinterpret_cast<void*>(GetProcAddress(modules[m], kExitTargets[t].name))
+                                           : nullptr;
+        }
+    }
+    if (ntdll) {
+        g_ldr_lock = proc_as<LdrLockFn>(ntdll, "LdrLockLoaderLock");
+        g_ldr_unlock = proc_as<LdrUnlockFn>(ntdll, "LdrUnlockLoaderLock");
+    }
+    g_exits_on = true;
+    patch_all_exit_imports();
+    using NotifyFn = void(CALLBACK*)(ULONG, const void*, PVOID);
+    using RegisterFn = LONG(NTAPI*)(ULONG, NotifyFn, PVOID, PVOID*);
+    const auto reg = proc_as<RegisterFn>(ntdll, "LdrRegisterDllNotification");
+    PVOID cookie = nullptr;
+    const bool notified = reg && reg(0, exit_dll_notification, nullptr, &cookie) == 0;
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "hooks=%zu later_modules=%s", g_exit_slot_count.load(),
+                  notified ? "yes" : "no");
+    bx_log_emit(BX_LOG_INFO, "runtime_veh", "exit_logging", detail);
+}
+
+// The backstop line at DLL_PROCESS_DETACH. During process exit the exit code is usually set
+// already; otherwise it reads STILL_ACTIVE (259).
+void log_process_detach(bool process_ending) {
+    if (!g_exits_on) return;
+    DWORD code = 0;
+    if (!GetExitCodeProcess(GetCurrentProcess(), &code)) code = 0xFFFFFFFFu;
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "exit_code=%lu (0x%lx) pid=%lu process_ending=%d",
+                  static_cast<unsigned long>(code), static_cast<unsigned long>(code),
+                  static_cast<unsigned long>(GetCurrentProcessId()), process_ending ? 1 : 0);
+    write_exit_line("process_detach", detail);
+}
+
+} // namespace
+
+extern "C" {
 
 void bx_log_unimpl_api(const char* dll_name, const char* symbol_name) {
     char detail[256];
@@ -1693,14 +2124,17 @@ uint64_t bx_veh_get_clwb_trap_count(void) {
     return g_clwb_traps.load(std::memory_order_relaxed);
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         init_config_and_logging();
         bx_veh_install();
         g_previous_filter = SetUnhandledExceptionFilter(log_unhandled_exception);
         bx_log_emit(BX_LOG_INFO, "runtime_veh", "attached",
                     g_config.profile == BX_PROFILE_ANACONDA ? "profile=anaconda" : "profile=lockhart");
+        start_exit_logging(instance);
     } else if (reason == DLL_PROCESS_DETACH) {
+        // First, while the log handle is still open: other threads may already be gone.
+        log_process_detach(reserved != nullptr);
         // Restore g_previous_filter only when our filter is still the active
         // top-level filter; if the guest installed its own filter after attach,
         // put the guest filter back unchanged. (The frozen .def has no separate

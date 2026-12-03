@@ -62,6 +62,10 @@ pub struct RunReport {
     pub faults: BTreeMap<String, u64>,
     /// Exceptions nothing handled.
     pub unhandled_exceptions: u64,
+    /// The first call that ended the run's process (the last process in the log to log one), from
+    /// runtime_veh's `process_exit` record:
+    /// `<API>(<code> = 0x<hex>) from module+offset < module+offset < module+offset`.
+    pub ended_by: Option<String>,
     /// Pipeline stages that reached the shader gate, by "kind decision" (for example
     /// "stream reject_unclassified_dxil").
     pub shader_gate: BTreeMap<String, u64>,
@@ -152,11 +156,32 @@ fn is_betterxen_module(module: &str) -> bool {
         .any(|m| m.eq_ignore_ascii_case(module))
 }
 
+/// Caller frames of a `process_exit` record shown in a report.
+const EXIT_CALLERS_SHOWN: usize = 3;
+
+/// `ExitProcess(148 = 0x94) tid=7 target=self <- a.exe+10 < b.dll+20 < ...` ->
+/// `ExitProcess(148 = 0x94) from a.exe+10 < b.dll+20 < ...` (at most [`EXIT_CALLERS_SHOWN`] callers).
+fn ended_by_text(detail: &str) -> String {
+    let (head, chain) = detail.split_once(" <- ").unwrap_or((detail, ""));
+    let call = head.split(" tid=").next().unwrap_or(head);
+    let callers: Vec<&str> = chain
+        .split(" < ")
+        .filter(|frame| !frame.is_empty())
+        .take(EXIT_CALLERS_SHOWN)
+        .collect();
+    if callers.is_empty() {
+        call.to_owned()
+    } else {
+        format!("{call} from {}", callers.join(" < "))
+    }
+}
+
 /// Reduces one run's JSONL log to its report.
 pub fn report_run(input: &str) -> RunReport {
     let mut report = RunReport::default();
     let mut first_ts = None;
     let mut last_ts = 0;
+    let mut last_exit_pid: Option<Option<u64>> = None;
     for line in input.lines() {
         let line = line.trim();
         if !line.starts_with('{') {
@@ -219,6 +244,15 @@ pub fn report_run(input: &str) -> RunReport {
                 }
             }
             "unhandled_exception" => report.unhandled_exceptions += 1,
+            "process_exit" => {
+                // Child processes can share the log. The run's own process is taken to be the
+                // one that exits last; its first exit call is the one that ended it.
+                let pid = number_after(detail, " pid=");
+                if last_exit_pid.is_none() || last_exit_pid != Some(pid) {
+                    last_exit_pid = Some(pid);
+                    report.ended_by = Some(ended_by_text(detail));
+                }
+            }
             "shader_gate" => {
                 let kind = detail
                     .split("pso=")
@@ -287,10 +321,35 @@ impl RunReport {
     }
 }
 
+/// What an exit status of the `wine` launcher most likely means. Wine ends a process an unhandled
+/// exception ended with the exception code, and the launcher's status is that code's low byte; a
+/// signal is 128 plus its number. Measured on CrossOver 26.3: an unhandled integer division by zero
+/// is 148, a SIGKILL 137, a SIGTERM 143. A guest's own exit code can collide with these, so this is a
+/// reading to check against the log (`fatal_exception`, `process_exit`), not a fact.
+pub fn decode_status(status: i32) -> Option<&'static str> {
+    Some(match status {
+        3 => {
+            "0x80000003, a breakpoint (a crash handler or an assert), or exit(3) from an msvcrt abort()"
+        }
+        5 => "0xC0000005, an access violation (a title hang watchdog writes to address 0 so)",
+        9 => "0xC0000409, a fast fail (__fastfail or a stack buffer overrun)",
+        29 => "0xC000001D, an illegal instruction",
+        148 => "0xC0000094, an integer division by zero",
+        149 => "0xC0000095, an integer overflow",
+        253 => "0xC00000FD, a stack overflow",
+        137 => "SIGKILL",
+        143 => "SIGTERM (a stop request ends a drained run with 143 too)",
+        _ => return None,
+    })
+}
+
 fn end_text(end: &RunEnd) -> String {
     match end {
         RunEnd::Unknown => "unknown (no run_end record)".to_owned(),
-        RunEnd::Exited(status) => format!("exited by itself, status {status}"),
+        RunEnd::Exited(status) => match decode_status(*status) {
+            Some(meaning) => format!("exited by itself, status {status} (likely {meaning})"),
+            None => format!("exited by itself, status {status}"),
+        },
         RunEnd::TimedOut => "ran until the timeout".to_owned(),
         RunEnd::Signalled(signal) => format!("stopped by signal {signal}"),
         RunEnd::LaunchFailed => "launch failed".to_owned(),
@@ -302,6 +361,9 @@ pub fn render_run(name: &str, report: &RunReport) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Run {name}");
     let _ = writeln!(out, "  outcome            : {}", end_text(&report.end));
+    if let Some(ended_by) = &report.ended_by {
+        let _ = writeln!(out, "  ended by           : {ended_by}");
+    }
     let _ = writeln!(
         out,
         "  frames presented   : {}",
@@ -367,9 +429,13 @@ pub fn render_summary(runs: &[(String, RunReport)]) -> String {
     let total = runs.len();
     let _ = writeln!(out, "Summary of {total} run(s)");
     for (name, report) in runs {
+        let ended_by = report
+            .ended_by
+            .as_ref()
+            .map_or(String::new(), |e| format!(", ended by {e}"));
         let _ = writeln!(
             out,
-            "  {name}: {}; frames {}; {}",
+            "  {name}: {}{ended_by}; frames {}; {}",
             end_text(&report.end),
             report
                 .frames_at_least
@@ -437,6 +503,41 @@ mod tests {
         assert_eq!(report.end, RunEnd::TimedOut);
         assert!(report.clean_boot());
         assert!(report.signatures().is_empty());
+    }
+
+    #[test]
+    fn the_call_that_ended_the_process_is_reported_with_its_callers() {
+        let log = line(
+            1,
+            "runtime_veh",
+            "process_exit",
+            "TerminateProcess(3 = 0x3) tid=9 pid=12 target=self <- helper.exe+10",
+        ) + &line(
+            2,
+            "runtime_veh",
+            "process_exit",
+            "ExitProcess(148 = 0x94) tid=7 pid=4 target=self <- game.exe+10 < game.exe+20 < ucrtbase.dll+30 < kernel32.dll+40",
+        ) + &line(
+            3,
+            "runtime_veh",
+            "process_exit",
+            "RtlExitUserProcess(148 = 0x94) tid=8 pid=4 target=self <- kernel32.dll+50",
+        ) + &line(0, "bx_cli", "run_end", "outcome=exited status=148");
+        let report = report_run(&log);
+        let expected = "ExitProcess(148 = 0x94) from game.exe+10 < game.exe+20 < ucrtbase.dll+30";
+        assert_eq!(report.ended_by.as_deref(), Some(expected));
+        assert!(render_run("r", &report).contains(&format!("ended by           : {expected}")));
+        assert!(
+            render_summary(&[("r".to_owned(), report)])
+                .contains(&format!(", ended by {expected};"))
+        );
+        let other = line(
+            1,
+            "runtime_veh",
+            "process_terminate_other",
+            "TerminateProcess(1 = 0x1) tid=7 pid=4 target=pid=99 <- game.exe+10",
+        );
+        assert_eq!(report_run(&other).ended_by, None);
     }
 
     #[test]
@@ -663,5 +764,37 @@ mod tests {
             "a line starting with a brace is counted even when malformed"
         );
         assert!(report.signatures().is_empty());
+    }
+    #[test]
+    fn exit_statuses_are_decoded() {
+        assert_eq!(
+            super::decode_status(148),
+            Some("0xC0000094, an integer division by zero")
+        );
+        assert!(super::decode_status(3).unwrap().starts_with("0x80000003"));
+        assert_eq!(super::decode_status(0), None);
+        assert_eq!(super::decode_status(42), None);
+        assert_eq!(
+            super::end_text(&super::RunEnd::Exited(148)),
+            "exited by itself, status 148 (likely 0xC0000094, an integer division by zero)"
+        );
+        assert_eq!(
+            super::end_text(&super::RunEnd::Exited(42)),
+            "exited by itself, status 42"
+        );
+        for (status, code) in [
+            (5, "0xC0000005"),
+            (9, "0xC0000409"),
+            (29, "0xC000001D"),
+            (149, "0xC0000095"),
+            (253, "0xC00000FD"),
+        ] {
+            assert!(
+                super::decode_status(status).unwrap().starts_with(code),
+                "status {status}"
+            );
+        }
+        assert!(super::decode_status(137).unwrap().starts_with("SIGKILL"));
+        assert!(super::decode_status(143).unwrap().starts_with("SIGTERM"));
     }
 }

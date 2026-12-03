@@ -430,9 +430,44 @@ fn refuses_unmodeled_sdwa_and_dpp() {
     // v_cmp_lt_f32_sdwa's encoding with the SDWA marker replaced by the DPP16 marker.
     let err = refusal(Stage::Pixel, "7c0204fa ff00e401 bf810000").unwrap();
     assert!(err.starts_with("DPP form of"), "{err}");
-    // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel:[1,0,0] and op_sel_hi all clear: src0 stays f32.
-    let err = refusal(Stage::Pixel, "cc210800 040e0501 bf810000").unwrap();
-    assert!(err.starts_with("op_sel on a 32-bit source"), "{err}");
+}
+
+/// `v_fma_mix_f32` and the mix source selection (RDNA 2 ISA, VOP3P opcode 32: "Size and location
+/// of S0, S1 and S2 controlled by OPSEL: 0=src[31:0], 1=src[31:0], 2=src[15:0], 3=src[31:16]",
+/// with {op_sel_hi, op_sel} as the two bits, and "the NEG_HI field acts instead as an
+/// absolute-value modifier"). Encodings from llvm-mc (gfx1030).
+#[test]
+fn fma_mix_selects_each_source_as_the_isa_says() {
+    let h = pixel_hlsl;
+    // v_fma_mix_f32 v0, s1, 1.0, -1.0 op_sel:[1,0,0] op_sel_hi:[1,0,0]: S0 = s1[31:16] as f16.
+    let out = h("cc200800 0bcde401 f800180f 00000000 bf810000");
+    assert!(
+        out.contains("v0 = asuint(mad(f16tof32((s1 >> 16) & 0xffffu), asfloat(asuint(1.0f)), asfloat(asuint(-1.0f))));"),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, -v1, |v2|, v3 op_sel:[0,0,1] op_sel_hi:[0,1,1].
+    let out = h("cc206200 340e0501 f800180f 00000000 bf810000");
+    assert!(
+        out.contains("v0 = asuint(mad((-asfloat(v1)), abs(f16tof32(v2 & 0xffffu)), f16tof32((v3 >> 16) & 0xffffu)));"),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, v1, v2, v3 clamp: the f32 result saturates.
+    let out = h("cc208000 040e0501 f800180f 00000000 bf810000");
+    assert!(
+        out.contains("v0 = asuint(saturate(mad(asfloat(v1), asfloat(v2), asfloat(v3))));"),
+        "{out}"
+    );
+    // v_fma_mixlo_f16 v0, v1, v2, v3 op_sel:[1,0,0], op_sel_hi clear: selection 1 is src[31:0].
+    let out = h("cc210800 040e0501 f800180f 00000000 bf810000");
+    assert!(
+        out.contains(
+            "v0 = (v0 & 0xffff0000u) | f32tof16(mad(asfloat(v1), asfloat(v2), asfloat(v3)));"
+        ),
+        "{out}"
+    );
+    // v_fma_mix_f32 v0, v1, 1.0, v2 op_sel_hi:[0,1,0]: an inline constant read as f16 is refused.
+    let err = refusal(Stage::Pixel, "cc200000 1409e501 bf810000").unwrap();
+    assert!(err.starts_with("an f16 constant"), "{err}");
 }
 
 /// Integer, conversion and lane instructions (#716). Encodings from llvm-mc (gfx1030); each
@@ -1006,11 +1041,9 @@ fn vconst_overwrite_clears_constant_offset() {
     );
 }
 
-/// Off-address buffer loads (#718), and typed buffer loads (buffer_load_format_*), which are
-/// refused: their data format is in the buffer descriptor, not known at translation.
-/// Encodings from llvm-mc (gfx1030).
+/// Off-address buffer loads (#718). Encodings from llvm-mc (gfx1030).
 #[test]
-fn typed_buffer_loads_refused_off_loads_translated() {
+fn off_buffer_loads_translated() {
     let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
     // buffer_load_dword v1, off, s[4:7], 0 offset:8
     let ps = decode(&words(
@@ -1020,18 +1053,167 @@ fn typed_buffer_loads_refused_off_loads_translated() {
     let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.ps_hlsl;
     assert!(h.contains("cb1_word(((8u) >> 2))"), "{h}");
-    // buffer_load_format_x and buffer_load_format_xy (idxen)
-    for load in ["e0000010 80040000", "e0042000 80040204"] {
-        let ps = decode(&words(&format!(
-            "f4080404 fa000020 {load} f800080f 03020100 bf810000"
-        )))
-        .unwrap();
-        let err = translate_pair(&vs, &ps).unwrap_err();
-        assert!(
-            err.to_string().contains("buffer descriptor"),
-            "expected the typed-load refusal, got: {err}"
-        );
+}
+
+/// Typed buffer loads (#822): the bytes of the table entry's buffer, unpacked by the format code
+/// in root-constant slot k (b0, space300), slot k being the k-th `USE FMT` line. Encodings from
+/// llvm-mc (gfx1030):
+///   s_load_dwordx4 s[16:19], s[8:9], 0x20           f4080404 fa000020   (entry 1)
+///   s_load_dwordx4 s[20:23], s[8:9], 0x40           f4080504 fa000040   (entry 2)
+///   buffer_load_format_x v1, v0, s[16:19], 0 idxen  e0002000 80040100
+///   buffer_load_format_xy v[2:3], v0, s[16:19], 0 offen offset:4         e0041004 80040200
+///   buffer_load_format_xyzw v[4:7], v[0:1], s[16:19], s3 idxen offen    e00c3000 03040400
+///   buffer_load_format_xyz v[8:10], off, s[20:23], 0 offset:12          e008000c 80050800
+///   exp mrt0 v1, v2, v3, v4 done                    f800080f 04030201
+#[test]
+fn typed_buffer_loads_unpack_by_the_format_code() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f4080404 fa000020 f4080504 fa000040 e0002000 80040100 e0041004 80040200 \
+         e00c3000 03040400 e008000c 80050800 f800080f 04030201 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    // The data is the entries' constant buffers; the codes are root constants.
+    assert!(t.layout.contains("USE CB 1\nUSE CB 2\n"), "{}", t.layout);
+    assert!(
+        t.layout.ends_with("USE FMT 0 1\nUSE FMT 0 2\n"),
+        "{}",
+        t.layout
+    );
+    assert!(
+        h.contains("cbuffer BXFMT : register(b0, space300) { uint4 bx_fmt[2]; };"),
+        "{h}"
+    );
+    // Entry 1 has slot 0, entry 2 slot 1.
+    assert!(
+        h.contains("uint4 bx_fmtload1(uint index, uint offset) { uint c = bx_fmt[0][0];"),
+        "{h}"
+    );
+    assert!(
+        h.contains("uint4 bx_fmtload2(uint index, uint offset) { uint c = bx_fmt[0][1];"),
+        "{h}"
+    );
+    // Address = index * stride (code bits 15:8) + voffset + soffset + offset.
+    assert!(
+        h.contains("uint a = index * ((c >> 8) & 255u) + offset;"),
+        "{h}"
+    );
+    // idxen: index v0; offen: byte offset v0 plus 4; idxen offen: v0 and v1 plus s3; off: 12.
+    assert!(h.contains("bx_fmtload1(v0, 0u); t0_0 = bx_f.x; }"), "{h}");
+    assert!(
+        h.contains("bx_fmtload1(0u, v0 + 4u); t1_0 = bx_f.x; t1_1 = bx_f.y; }"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_fmtload1(v0, v1 + s3 + 0u); t2_0 = bx_f.x; t2_1 = bx_f.y; t2_2 = bx_f.z; t2_3 = bx_f.w; }"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_fmtload2(0u, 12u); t3_0 = bx_f.x; t3_1 = bx_f.y; t3_2 = bx_f.z; }"),
+        "{h}"
+    );
+    assert!(
+        h.contains("v1 = t0_0;") && h.contains("v4 = t2_0;") && h.contains("v10 = t3_2;"),
+        "{h}"
+    );
+}
+
+/// The kinds of the format code, unpacked as the format definitions give them (#822): UNORM is
+/// c / (2^bits - 1), 16-bit floats widen with f16tof32, missing components read (0, 0, 1).
+#[test]
+fn typed_buffer_unpack_follows_the_format_definitions() {
+    use gfx10_translate::translate::{
+        FORMAT_KIND_8_UNORM, FORMAT_KIND_10_10_10_2_UNORM, FORMAT_KIND_16_FLOAT, FORMAT_KIND_32,
+        FORMAT_KIND_RAW, FORMAT_SLOTS, FORMAT_SPACE,
+    };
+    // The contract d3d12_xs mirrors (console_descriptors.cpp).
+    assert_eq!(
+        (
+            FORMAT_KIND_RAW,
+            FORMAT_KIND_32,
+            FORMAT_KIND_16_FLOAT,
+            FORMAT_KIND_8_UNORM,
+            FORMAT_KIND_10_10_10_2_UNORM
+        ),
+        (0, 1, 2, 3, 4)
+    );
+    assert_eq!((FORMAT_SPACE, FORMAT_SLOTS), (300, 8));
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f4080404 fa000020 e0002000 80040100 f800080f 04030201 bf810000",
+    ))
+    .unwrap();
+    let h = translate_pair(&vs, &ps).unwrap().ps_hlsl;
+    for piece in [
+        "uint kind = c & 15u;",
+        "if (kind == 0u) return w;",
+        "if (kind == 2u) r = uint4(asuint(f16tof32(w.x)), asuint(f16tof32(w.x >> 16)), asuint(f16tof32(w.y)), asuint(f16tof32(w.y >> 16)));",
+        "if (kind == 3u) r = uint4(asuint(float(w.x & 255u) / 255.0f), asuint(float((w.x >> 8) & 255u) / 255.0f), asuint(float((w.x >> 16) & 255u) / 255.0f), asuint(float(w.x >> 24) / 255.0f));",
+        "if (kind == 4u) r = uint4(asuint(float(w.x & 1023u) / 1023.0f), asuint(float((w.x >> 10) & 1023u) / 1023.0f), asuint(float((w.x >> 20) & 1023u) / 1023.0f), asuint(float(w.x >> 30) / 3.0f));",
+        "uint comps = (c >> 4) & 7u; if (comps < 2u) r.y = 0u; if (comps < 3u) r.z = 0u;",
+        "if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r; }",
+        // Any byte address: the dword is spliced from two when it is not aligned.
+        "uint bx_cbw1(uint a) { uint lo = cb1_word(a >> 2); uint s = (a & 3u) * 8u; return s == 0u ? lo : ((lo >> s) | (cb1_word((a >> 2) + 1u) << (32u - s))); }",
+    ] {
+        assert!(h.contains(piece), "missing {piece} in {h}");
     }
+}
+
+/// A typed load through a descriptor the translator does not trace to a table entry is refused
+/// (only table buffers get a format code), as is a ninth typed buffer in one shader. Encodings
+/// from llvm-mc (gfx1030).
+#[test]
+fn typed_buffer_loads_without_a_format_code_are_refused() {
+    // s_mov_b32 s0, s4; s_mov_b32 s1, s5; s_mov_b32 s2, -1; s_mov_b32 s3, 0x31014fac;
+    // buffer_load_format_xyzw v[4:7], v0, s[0:3], 0 idxen
+    let err = refusal(
+        Stage::Pixel,
+        "be800304 be810305 be8203c1 be8303ff 31014fac e00c2000 80000400 bf810000",
+    )
+    .unwrap();
+    assert!(
+        err.contains("typed buffer load") && err.contains("#822"),
+        "{err}"
+    );
+    // Nine table entries (s_load_dwordx4 s[16:19], s[8:9], 32 * k), each read by
+    // buffer_load_format_x v1, v0, s[16:19], 0 idxen.
+    let mut hex = String::new();
+    for k in 1..=9u32 {
+        hex.push_str(&format!("f4080404 fa{:06x} e0002000 80040100 ", 32 * k));
+    }
+    hex.push_str("bf810000");
+    let err = refusal(Stage::Pixel, &hex).unwrap();
+    assert!(err.contains("more than 8 typed buffers"), "{err}");
+}
+
+/// The compute shader of tests/conformance/test_d3d12_console_typed_buffer_formats (#822):
+/// table entry 0 (root parameter 0, s4) read by buffer_load_format_xyzw at index v0, written to
+/// the root UAV (parameter 1, s[5:6]) at byte v0 * 16. Encodings from llvm-mc (gfx1030).
+#[test]
+fn typed_buffer_load_in_a_compute_shader() {
+    let cs = decode(&words(
+        "be880304 be890380 f4080304 fa000000 bf8cc07f e00c2000 80030200 bf8c3f70 340c0084 \
+         be800305 be810306 be8203c1 be8303ff 31014fac e0781000 80000206 bf810000",
+    ))
+    .unwrap();
+    let param = |kind| RootParameter {
+        kind,
+        values: 0,
+        register: 0,
+        space: 0,
+    };
+    let root = RootLayout {
+        parameters: vec![param(RootKind::Table), param(RootKind::Uav)],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [2, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(t.layout, "USE CB 0\nUSE FMT 0 0\nUSE ROOT 1\n");
+    let h = &t.cs_hlsl;
+    assert!(h.contains("uint c = bx_fmt[0][0];"), "{h}");
+    assert!(h.contains("bx_fmtload0(v0, 0u)"), "{h}");
+    assert!(h.contains("rootbuf1.Store("), "{h}");
 }
 
 /// 16-bit interpolation (v_interp_p2_f16) is refused until the result's register half and the
@@ -1339,7 +1521,10 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
     for expected in [
         "while (++bx_iter < 65536u)",
         "uint bx_cur = bx_group_min(blk, bx_gi);",
-        "{ uint bx_sw = bx_readlane64(v0, ((bx_gi & 32u) | ((((bx_gi & 31u) & 31u) | 0u) ^ 0u)), bx_gi); if (exec) { v0 = bx_sw; } }",
+        // ds_swizzle_b32 v2, v0 offset:0x801f: offset[15] set is the quad mode (RDNA 2 ISA), lane k
+        // of each quad reading lane offset[2k+1:2k]: 3, 3, 1, 0. An inactive source reads 0.
+        "uint bx_sl = (((bx_gi & 63u) & ~3u) | ((0x1fu >> (((bx_gi & 63u) & 3u) << 1)) & 3u));",
+        "if (exec) { v2 = bx_sv ? bx_sw : 0u; }",
         "uint2 bx_qb = bx_ballot64(exec, bx_gi);",
         "if (bx_run) { m10 = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }",
         "if (!bx_run) { exec = false; }",
@@ -1351,4 +1536,415 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
+}
+
+/// Descriptor indexing: an 8-dword texture descriptor loaded from a root table at a byte offset the
+/// shader computes (`s_load_dwordx8 s[12:19], s[8:9], s10`) is entry `s10 / 32` of that table (a
+/// console CBV/SRV/UAV descriptor is 32 bytes), read from an unbounded texture array over the
+/// table and named in a `USE TEXARR` layout line. Encodings from llvm-mc (gfx1030).
+#[test]
+fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Table,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Constants,
+                values: 1,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Uav,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+        ],
+        memory_based: false,
+    };
+    // s_mov_b32 s8, s4; s_mov_b32 s9, 0; s_lshl_b32 s10, s5, 5; s_load_dwordx8 s[12:19], s[8:9], s10;
+    // v_mov_b32 v1, 0; v_mov_b32 v2, 0; image_load v[4:7], v[1:2], s[12:19] dmask:0xf dim:2D unorm;
+    // s[20:23] = {s6, s7, -1, 0x31014fac}; v_mov_b32 v3, 0; buffer_store_dwordx4 v[4:7], v3, s[20:23], 0 offen
+    let cs = decode(&words(
+        "be880304 be890380 8f0a8505 f40c0304 14000000 7e020280 7e040280 bf8cc07f f0001f08 00030401 \
+         be940306 be950307 be9603c1 be9703ff 31014fac 7e060280 bf8c3f70 e0781000 80050403 bf810000",
+    ))
+    .unwrap();
+    let t = translate_compute_rooted(&cs, [1, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    for expected in [
+        "Texture2D<float4> texarr0_2d[] : register(t0, space400);",
+        "s12 = s10 >> 5;",
+        "texarr0_2d[s12].Load(",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    assert!(t.layout.contains("USE TEXARR 0 1\n"), "{}", t.layout);
+    // The same load into 4 dwords stays a descriptor of unknown origin (a sampler or buffer).
+    let err = refusal(Stage::Pixel, "f4080304 14000000 bf810000");
+    assert_eq!(err, None);
+}
+
+/// Pixel shader outputs (RDNA 2 ISA, "EXP Fields": target 0-7 is MRT 0..7, 8 is Z, 9 the null
+/// export with no data). Each color target exported becomes its SV_Target; a Z export with only
+/// VSRC0 enabled becomes SV_Depth; a shader exporting only to the null target has no outputs.
+/// Encodings from llvm-mc (gfx1030).
+#[test]
+fn pixel_outputs_follow_the_export_targets() {
+    let ps = |hex: &str| {
+        let insts = decode(&words(hex)).unwrap();
+        let mut t = Translator::new(Stage::Pixel);
+        t.run(&insts).unwrap_or_else(|e| panic!("{e}"));
+        gfx10_translate::translate::build_ps(&t, &[])
+    };
+    // exp mrt0, v0, v0, v0, v0; exp mrt2, v1, v1, v1, v1 done vm
+    let h = ps("f800000f 00000000 f800182f 01010101 bf810000").unwrap();
+    assert!(
+        h.contains("void main(float4 pos : SV_Position, out float4 bx_o0 : SV_Target0, out float4 bx_o2 : SV_Target2) {"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_o0 = float4(exp0_mrt0.x, exp0_mrt0.y, exp0_mrt0.z, exp0_mrt0.w);"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_o2 = float4(exp1_mrt2.x, exp1_mrt2.y, exp1_mrt2.z, exp1_mrt2.w);"),
+        "{h}"
+    );
+    // exp mrtz, v0, off, off, off done vm
+    let h = ps("f8001881 00000000 bf810000").unwrap();
+    assert!(
+        h.contains("void main(float4 pos : SV_Position, out float bx_depth : SV_Depth) {"),
+        "{h}"
+    );
+    assert!(
+        h.contains("float4 exp0_mrtz = float4(asfloat(v0), 0.0f, 0.0f, 0.0f);"),
+        "{h}"
+    );
+    assert!(h.contains("bx_depth = exp0_mrtz.x;"), "{h}");
+    // v_cmpx_lt_f32_e32 0, v0; exp null, off, off, off, off done vm: lanes outside exec are discarded.
+    let h = ps("7c220080 f8001890 00000000 bf810000").unwrap();
+    assert!(h.contains("void main(float4 pos : SV_Position) {"), "{h}");
+    assert!(h.contains("if (!exec) discard;"), "{h}");
+    // A single mrt0 export keeps the plain form.
+    let h = ps("f800180f 00000000 bf810000").unwrap();
+    assert!(
+        h.contains("float4 main(float4 pos : SV_Position) : SV_Target0 {"),
+        "{h}"
+    );
+    // exp mrtz, v0, v1, off, off done vm: stencil is not translated.
+    assert!(
+        refusal(Stage::Pixel, "f8001883 00000100 bf810000")
+            .unwrap()
+            .contains("only a depth export to mrtz")
+    );
+}
+
+/// A register that held a saved exec mask and is then overwritten by a scalar memory load holds
+/// data: `s_and_b32` on it is an integer AND, not a mask operation. Encodings from llvm-mc.
+#[test]
+fn a_scalar_load_ends_a_registers_mask() {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x0; v_cmp_lt_f32_e64 s4, 0, v0; s_and_saveexec_b32 s12, s4;
+    // v_mov_b32 v1, 1.0; s_mov_b32 exec_lo, s12; s_buffer_load_dword s12, s[0:3], 0x10;
+    // s_and_b32 s5, s12, 8; v_mov_b32 v2, s5; exp mrt0, v1, v2, v1, v1 done vm
+    let h = pixel_hlsl(
+        "f4080004 fa000000 d4010004 02020080 be8c3c04 7e0202f2 befe030c bf8cc07f f4200300 \
+         fa000010 bf8cc07f 8705880c 7e040205 f800180f 01010201 bf810000",
+    );
+    assert!(h.contains("s12 = cb0_word(4);"), "{h}");
+    assert!(h.contains("s5 = (s12 & 8u);"), "{h}");
+}
+
+/// `v_mad_u32_u24`, `v_mad_i32_i24` and `v_perm_b32` (RDNA 2 ISA VOP3 323, 322, 836): the
+/// expressions each instruction becomes (`v_mad_u32_u24` and `v_perm_b32` came with #848). The values they give are checked on the GPU by
+/// test_d3d12_console_alu_ops. Encodings from llvm-mc (gfx1030).
+#[test]
+fn twenty_four_bit_mads_and_byte_permute() {
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let cs = decode(&words(
+        "d744000a 04120702 d543000c 021e0702 d542000d 03fd0b02 00000064 bf810000",
+    ))
+    .unwrap();
+    let t =
+        translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    for expected in [
+        // v_perm_b32 v10, v2, v3, v4: bytes of {S0, S1} chosen by S2.
+        "v10 = bx_perm(v2, v3, v4);",
+        "uint bx_perm(uint s0, uint s1, uint sel)",
+        // v_mad_u32_u24 v12, v2, v3, 7: S0[23:0] * S1[23:0] + S2.
+        "v12 = (((v2 & 0xffffffu) * (v3 & 0xffffffu)) + 7u);",
+        // v_mad_i32_i24 v13, v2, 5, 0x64: the 24-bit sources sign-extended.
+        "v13 = (uint)((((int)(v2 << 8u)) >> 8) * (((int)(5u << 8u)) >> 8) + (int)0x64u);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// `v_permlane16_b32` / `v_permlanex16_b32` in a pixel shader: read in uniform control flow with
+/// `WaveReadLaneAt`; without FI an inactive source keeps the destination, or with BOUND_CTRL
+/// (op_sel[1]) reads 0 (RDNA 2 ISA VOP3 887, 888). The lane each lane reads is checked against
+/// the guide's examples in the crate's unit tests. Encodings from llvm-mc (gfx1030).
+#[test]
+fn pixel_permlanes_read_other_lanes_outside_exec() {
+    // v_cmpx_lt_f32_e32 0, v0; v_permlanex16_b32 v1, v0, 0, 0;
+    // v_permlane16_b32 v2, v0, s0, s1 op_sel:[0,1]; exp mrt0, v1, v2, v1, v1 done vm
+    let h = pixel_hlsl("7c220080 d7780001 02010100 d7771002 00040100 f800180f 01010201 bf810000");
+    for expected in [
+        "uint bx_pv = WaveReadLaneAt(v0, bx_psrc);",
+        "if (exec && bx_pa) { v1 = bx_pv; }",
+        "if (!bx_pa) { bx_pv = 0u; }",
+        "if (exec) { v2 = bx_pv; }",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    assert!(!h.contains("if (exec) {\n                {"), "{h}");
+}
+
+/// `ds_swizzle_b32` in a pixel shader (RDNA 2 ISA, "DS_SWIZZLE_B32 Details"). The destination is
+/// the instruction's vdst and the source its address VGPR. Quad mode (offset[15] set) reads
+/// within each group of 4 lanes, which in a pixel shader is the 2x2 quad: a broadcast of lane k is
+/// `QuadReadLaneAt(v, k)`; a per-lane pattern picks among the four. The 32-lane mask mode reads
+/// with `WaveReadLaneAt`. Under a changed `exec` the write follows `exec` and an inactive source
+/// reads 0. Encodings from llvm-mc (gfx1030).
+#[test]
+fn pixel_ds_swizzle_reads_the_lane_the_offset_names() {
+    let tail = "f800180f 01010101 bf810000";
+    // ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,1,1,1)
+    let h = pixel_hlsl(&format!("d8d48055 01000000 {tail}"));
+    assert!(h.contains("v1 = QuadReadLaneAt(v0, 1u);"), "{h}");
+    // ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,3,2,1,0)
+    let h = pixel_hlsl(&format!("d8d4801b 01000000 {tail}"));
+    assert!(
+        h.contains("v1 = uint4(QuadReadLaneAt(v0, 0u), QuadReadLaneAt(v0, 1u), QuadReadLaneAt(v0, 2u), QuadReadLaneAt(v0, 3u))[(0x1bu >> ((WaveGetLaneIndex() & 3u) << 1)) & 3u];"),
+        "{h}"
+    );
+    // ds_swizzle_b32 v1, v0 offset:swizzle(SWAP,16): xor 0x10, or 0, and 0x1f.
+    let h = pixel_hlsl(&format!("d8d4401f 01000000 {tail}"));
+    assert!(
+        h.contains("v1 = WaveReadLaneAt(v0, ((WaveGetLaneIndex() & ~31u) | (((WaveGetLaneIndex() & 31u) | 0u) ^ 16u)));"),
+        "{h}"
+    );
+    // v_cmpx_lt_f32_e32 0, v0; then the broadcast: computed for every lane, written where exec.
+    let h = pixel_hlsl(&format!("7c220080 d8d48055 01000000 {tail}"));
+    assert!(
+        h.contains("{ uint bx_sw = QuadReadLaneAt(v0, 1u); bool bx_sv = QuadReadLaneAt((exec ? 1u : 0u), 1u) != 0u; if (exec) { v1 = bx_sv ? bx_sw : 0u; } }"),
+        "{h}"
+    );
+    assert!(
+        !h.contains("if (exec) {\n                { uint bx_sw"),
+        "{h}"
+    );
+    // ds_swizzle_b32 v1, v0 offset:swizzle(FFT,0): not translated.
+    assert!(
+        refusal(Stage::Pixel, &format!("d8d4e000 01000000 {tail}"))
+            .unwrap()
+            .contains("FFT and rotate")
+    );
+}
+
+/// A mesh shader of the project's own in the form the console compiler gives every mesh shader
+/// of the target build (`Translator::with_mesh`): thread index from `v_mbcnt` and the wave index
+/// in `s3`, group index from `v5`, thread 0 sends GS_ALLOC_REQ (`m0 = 1 << 12 | 3`: three
+/// vertices, one triangle), thread 0 exports triangle (0, 1, 2) and threads 0..2 a vertex each.
+/// Encodings from llvm-mc (gfx1030, +wavefrontsize64).
+const MESH_TRIANGLE: &str = "d7650000 020100c1 d7660000 020200c1 9381ff03 00040018 d7460000 \
+04010c01 7e000505 90008700 b0021003 be84047e 7da40080 bf880002 befc0302 bf900009 befe0404 \
+7d880081 be86246a bf880004 7e0202ff 00200400 f8000941 00000001 befe0404 7da80083 bf880008 \
+7e040d00 7e060c00 7e080280 7e0c02f2 f80008cf 06040302 f800020f 06040203 bf810000";
+
+/// v_interp_p1/p2 of attr0.x, exported to mrt0 (llvm-mc, gfx1030).
+const PS_ATTR0: &str = "c8080000 c8090001 f800180f 02020202 bf810000";
+
+/// A depth-only mesh pass (no pixel shader): the mesh shader alone, no pixel-shader HLSL, and its
+/// layout lines are the mesh shader's.
+#[test]
+fn mesh_shader_without_pixel_shader() {
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let ms = decode(&words(MESH_TRIANGLE)).unwrap();
+    let t = translate_mesh_pair_rooted(&ms, None, [128, 1, 1], 128, 128, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        t.ms_hlsl.contains("SetMeshOutputCounts(bx_nv, bx_np);"),
+        "{}",
+        t.ms_hlsl
+    );
+    assert!(t.ps_hlsl.is_empty());
+    let with_ps = translate_mesh_pair_rooted(
+        &ms,
+        Some(&decode(&words(PS_ATTR0)).unwrap()),
+        [128, 1, 1],
+        128,
+        128,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        t.ms_hlsl, with_ps.ms_hlsl,
+        "the mesh shader does not depend on the pixel shader"
+    );
+}
+
+#[test]
+fn mesh_shader_entry_registers_allocation_and_exports() {
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let ms = decode(&words(MESH_TRIANGLE)).unwrap();
+    let ps = decode(&words(PS_ATTR0)).unwrap();
+    let t = translate_mesh_pair_rooted(&ms, Some(&ps), [128, 1, 1], 128, 128, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ms_hlsl;
+    for expected in [
+        "struct MSOut { float4 pos : SV_Position; float4 param0 : PARAM0; };",
+        "[outputtopology(\"triangle\")]",
+        "[numthreads(128, 1, 1)]",
+        "void main(uint bx_gi : SV_GroupIndex, uint3 bx_gid : SV_GroupID, out vertices MSOut bx_verts[128], out indices uint3 bx_tris[128]) {",
+        // Entry: wave index in s3 bits 27:24, group index above bit 7 of v5.
+        "uint s3 = (bx_gi >> 6) << 24;",
+        "uint v5 = (bx_gid.x << 7) | (bx_gi & 127u);",
+        // GS_ALLOC_REQ takes m0.
+        "bx_m0 = s2;",
+        "bx_ms_alloc = bx_m0;",
+        // Exports only from lanes in exec.
+        "if (exec) { bx_ms_prim = v1; bx_ms_has_prim = true; }",
+        "if (exec) { exp_pos0 = float4(asfloat(v2), asfloat(v3), asfloat(v4), asfloat(v6)); }",
+        "if (exec) { exp_param0 = float4(asfloat(v3), asfloat(v2), asfloat(v4), asfloat(v6)); }",
+        // s_and_saveexec_b64: a wave not at this block keeps its saved mask and SCC.
+        "{ bool old_exec = exec; bool bx_ne = exec && vcc; bool bx_sc = bx_any64(bx_ne, bx_gi); if (bx_run) { exec = bx_ne; m6 = old_exec; scc = bx_sc; } }",
+        // Counts: vertices in bits 11:0, primitives from bit 12.
+        "uint bx_nv = min(bx_ms_alloc & 0xfffu, 128u);",
+        "uint bx_np = min((bx_ms_alloc >> 12) & 0xfffu, 128u);",
+        "SetMeshOutputCounts(bx_nv, bx_np);",
+        "bx_verts[bx_gi].pos = float4(exp_pos0.x, exp_pos0.y, exp_pos0.z, exp_pos0.w);",
+        "bx_verts[bx_gi].param0 = float4(exp_param0.x, exp_param0.y, exp_param0.z, exp_param0.w);",
+        // Indices in bits 8:0, 18:10 and 28:20; bit 31 a null primitive.
+        "uint3 bx_idx = uint3(bx_ms_prim & 0x1ffu, (bx_ms_prim >> 10) & 0x1ffu, (bx_ms_prim >> 20) & 0x1ffu);",
+        "bool bx_null = !bx_ms_has_prim || (bx_ms_prim >> 31) != 0u || any(bx_idx >= bx_nv);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    // The allocation is set and outputs written after the group has run, in uniform control flow.
+    let run_end = h.rfind("GroupMemoryBarrierWithGroupSync();").unwrap();
+    assert!(h.find("SetMeshOutputCounts").unwrap() > run_end, "{h}");
+    assert!(h.find("bx_verts[bx_gi]").unwrap() > run_end, "{h}");
+    assert!(t.ps_hlsl.contains("float4 attr0 : PARAM0"), "{}", t.ps_hlsl);
+    assert_eq!(t.layout, "");
+}
+
+#[test]
+fn mesh_shader_refusals() {
+    use gfx10_translate::translate::build_ms;
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let ms = decode(&words(MESH_TRIANGLE)).unwrap();
+    let ps = decode(&words(PS_ATTR0)).unwrap();
+    // GS_ALLOC_REQ outside a mesh shader.
+    assert_eq!(
+        refusal(Stage::Vertex, "befc0302 bf900009 bf810000").as_deref(),
+        Some("instruction 's_sendmsg 9'")
+    );
+    // A message other than GS_ALLOC_REQ (3: GS done).
+    let other = decode(&words("befc0302 bf900003 bf810000")).unwrap();
+    let mut t = Translator::with_mesh([128, 1, 1], 128, 128, None);
+    assert_eq!(
+        t.run(&other).unwrap_err().0,
+        "instruction 's_sendmsg 3'".to_string()
+    );
+    // exp pos1 (the misc vector) is not modelled: v_mov_b32 v0, 0; exp pos1 v0, v0, v0, v0 done.
+    let pos1 = decode(&words("7e000280 f80008df 00000000 bf810000")).unwrap();
+    let mut t = Translator::with_mesh([128, 1, 1], 128, 128, None);
+    assert!(
+        t.run(&pos1)
+            .unwrap_err()
+            .0
+            .starts_with("mesh export to pos1")
+    );
+    // No allocation sent: exp pos0 and prim only.
+    let no_alloc = decode(&words(
+        "7e000280 f80008cf 00000000 f8000941 00000000 bf810000",
+    ))
+    .unwrap();
+    let mut t = Translator::with_mesh([128, 1, 1], 128, 128, None);
+    t.run(&no_alloc).unwrap();
+    assert!(build_ms(&t).unwrap_err().0.contains("no output allocation"));
+    // More threads than D3D12 allows, and more outputs than threads.
+    assert!(
+        translate_mesh_pair_rooted(&ms, Some(&ps), [256, 1, 1], 128, 128, None)
+            .unwrap_err()
+            .0
+            .contains("D3D12 allows 128")
+    );
+    assert!(
+        translate_mesh_pair_rooted(&ms, Some(&ps), [64, 1, 1], 128, 128, None)
+            .unwrap_err()
+            .0
+            .contains("from 64 threads")
+    );
+}
+
+/// Instructions the target build's mesh shaders use, from the RDNA 2 ISA definitions (encodings
+/// from llvm-mc, gfx1030): v_mad_u32_u24 (24-bit operands, low 32 bits of the sum), v_perm_b32
+/// (byte select), and the data forms of s_bitset1_b32 and s_not_b32.
+#[test]
+fn mad_u24_perm_bitset1_and_not() {
+    let h = pixel_hlsl(
+        "d5430000 040e0501 d7440000 03fe0501 0c060500 be801d01 be800701 f800180f 00000000 bf810000",
+    );
+    for expected in [
+        "v0 = (((v1 & 0xffffffu) * (v2 & 0xffffffu)) + v3);",
+        "v0 = bx_perm(v1, v2, 0xc060500u);",
+        "s0 = s0 | (1u << (s1 & 31u));",
+        "s0 = ~s1;",
+        // Selectors 0-3 read S1, 4-7 S0; 8-11 replicate bit 15 or 31 of S1 or S0; 12 is zero.
+        "uint bx_perm_byte(uint s0, uint s1, uint b) { if (b < 4u) return (s1 >> (b * 8u)) & 0xffu;",
+        "if (b < 8u) return (s0 >> ((b - 4u) * 8u)) & 0xffu;",
+        "if (b < 12u) return (((b < 10u ? s1 : s0) >> (((b - 8u) & 1u) * 16u + 15u)) & 1u) * 0xffu;",
+        "return (b == 12u) ? 0u : 0xffu; }",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+}
+
+/// In a compute group of several waves (run in lockstep), `s_and_saveexec_b64` at a block one wave
+/// has branched past must not write that wave's saved mask or SCC (RDNA 2 ISA S_AND_SAVEEXEC_B64:
+/// D = EXEC, EXEC = S0 & EXEC, SCC = EXEC != 0, for the wave that executes it). The GPU behaviour
+/// is checked by test_d3d12_console_wave_masks. Encodings from llvm-mc (gfx1030, +wavefrontsize64).
+#[test]
+fn compute_saveexec_writes_only_the_waves_at_its_block() {
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    // s_mov_b64 s[12:13], exec; v_cmp_gt_u32 vcc, 64, v0; s_and_saveexec_b64 s[10:11], vcc;
+    // s_cbranch_execz 3; v_cmp_gt_u32 vcc, 32, v0; s_and_saveexec_b64 s[12:13], vcc;
+    // s_or_b64 exec, exec, s[12:13]; s_or_b64 exec, exec, s[10:11]; s_mov_b64 exec, s[12:13]; ...
+    let cs = decode(&words(
+        "be8c047e 7d8800c0 be8a246a bf880003 7d8800a0 be8c246a 88fe0c7e 88fe0a7e befe040c be800304 \
+         be810305 be8203c1 be8303ff 31014fac 34020082 4a040081 e0701000 80000201 bf810000",
+    ))
+    .unwrap();
+    let t =
+        translate_compute_rooted(&cs, [128, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("{ bool old_exec = exec; bool bx_ne = exec && vcc; bool bx_sc = bx_any64(bx_ne, bx_gi); if (bx_run) { exec = bx_ne; m12 = old_exec; scc = bx_sc; } }"),
+        "{h}"
+    );
+    assert!(!h.contains("  m12 = old_exec;"), "{h}");
 }

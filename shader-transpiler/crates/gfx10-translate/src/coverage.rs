@@ -1,13 +1,16 @@
 //! Translator coverage over a local folder of console shaders.
 //!
-//! Each file is one stage: a console container or a raw code blob, named `*_VS.*`, `*_PS.*` or `*_CS.*`
-//! (other files are skipped). Every shader is decoded and translated on its own; the first
-//! reason it is refused counts as its blocker. The ranked list says which instruction or feature
+//! Each file is one stage: a console container or a raw code blob, named `*_VS.*`, `*_PS.*`,
+//! `*_CS.*` or `*_MS.*` (other files are skipped). A `*_AS.*` container whose `DXIL` part is a
+//! mesh shader (program kind 13) counts as one: earlier dumps named mesh shaders `AS`, from the PC
+//! SDK's stream subobject numbers (#813). Every shader is decoded and translated on its own; the first
+//! reason it is refused counts as its blocker, and a shader counts as translated only when its HLSL
+//! is built. The ranked list says which instruction or feature
 //! to add next. Shaders come from a collaborator's own runs and stay on their machine.
 
-use crate::container::code_words;
+use crate::container::{code_words, dxil_program_kind};
 use crate::decode::decode;
-use crate::translate::{Stage, Translator};
+use crate::translate::{Stage, Translator, build_cs, build_ps, build_vs};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -65,8 +68,31 @@ pub fn stage_blocker(blob: &[u8], stage: Stage) -> Option<String> {
         Ok(i) => i,
         Err(e) => return Some(blocker_key(&format!("decode: {e}"))),
     };
-    let mut t = Translator::new(stage);
-    t.run(&insts).err().map(|e| blocker_key(&e.0))
+    let mut t = if stage == Stage::Mesh {
+        match crate::mesh_shape(blob) {
+            Ok((numthreads, vertices, primitives)) => {
+                Translator::with_mesh(numthreads, vertices, primitives, None)
+            }
+            Err(e) => return Some(blocker_key(&e.0)),
+        }
+    } else {
+        Translator::new(stage)
+    };
+    if let Err(e) = t.run(&insts) {
+        return Some(blocker_key(&e.0));
+    }
+    // Counted as translated only when the stage's HLSL is produced: a pixel shader's inputs are
+    // taken from the attributes it reads.
+    let built = match stage {
+        Stage::Vertex => build_vs(&t).map(|_| ()),
+        Stage::Pixel => {
+            let params: Vec<String> = t.attrs.iter().map(|a| format!("param{a}")).collect();
+            build_ps(&t, &params).map(|_| ())
+        }
+        Stage::Compute => build_cs(&t).map(|_| ()),
+        Stage::Mesh => crate::translate::build_ms(&t).map(|_| ()),
+    };
+    built.err().map(|e| blocker_key(&format!("build: {}", e.0)))
 }
 
 pub fn scan(dir: &Path) -> io::Result<Coverage> {
@@ -88,10 +114,15 @@ pub fn scan(dir: &Path) -> io::Result<Coverage> {
             Stage::Pixel
         } else if name.contains("_CS.") {
             Stage::Compute
+        } else if name.contains("_MS.") || name.contains("_AS.") {
+            Stage::Mesh
         } else {
             continue;
         };
         let blob = fs::read(&path)?;
+        if name.contains("_AS.") && dxil_program_kind(&blob) != Some(13) {
+            continue;
+        }
         cov.shaders += 1;
         match stage_blocker(&blob, stage) {
             None => cov.translated += 1,

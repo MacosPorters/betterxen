@@ -46,8 +46,8 @@ All issues below have **disjoint file scopes** and can be claimed simultaneously
 
 ### `[M1-C1]` `d3d12_xs.dll` Device Creation & Auto-Logging COM Vtable Proxy
 - **Scope:** `shims/d3d12_xs/**`, `tests/conformance/test_d3d12_xs/**`
-- **Contract:** Implement `D3D12XboxCreateDevice` wrapping Wine `d3d12.dll` (`D3D12CreateDevice` on D3DMetal 3.0) in a COM proxy implementing `ID3D12Device` through `ID3D12Device11`, `ID3D12CommandQueue`, `ID3D12CommandAllocator`, and `ID3D12GraphicsCommandList` through `10`. Every unimplemented Xbox-only vtable slot must call `BX_VTABLE_STUB_LOG(iface, slot, method)`. Wire `CreateGraphicsPipelineState` / `CreateComputePipelineState` to inspect shader blobs via `abi/include/bx_shader_bridge.h`.
-- **Test:** `test_d3d12_xs.exe` calls `D3D12XboxCreateDevice`, creates a command queue + allocator + list + root signature, and exits cleanly under CrossOver + D3DMetal 3.0.
+- **Contract:** Implement `D3D12XboxCreateDevice` wrapping Wine `d3d12.dll` (`D3D12CreateDevice` on Mullion, the bottle's graphics layer, ADR 0012) in a COM proxy implementing `ID3D12Device` through `ID3D12Device11`, `ID3D12CommandQueue`, `ID3D12CommandAllocator`, and `ID3D12GraphicsCommandList` through `10`. Every unimplemented Xbox-only vtable slot must call `BX_VTABLE_STUB_LOG(iface, slot, method)`. Wire `CreateGraphicsPipelineState` / `CreateComputePipelineState` to inspect shader blobs via `abi/include/bx_shader_bridge.h`.
+- **Test:** `test_d3d12_xs.exe` calls `D3D12XboxCreateDevice`, creates a command queue + allocator + list + root signature, and exits cleanly under CrossOver with Mullion.
 
 ### `[M1-C2]` `xg_xs.dll` Texture Address Computer MVP
 - **Scope:** `shims/xg_xs/**`, `tests/conformance/test_xg_xs/**`
@@ -56,17 +56,15 @@ All issues below have **disjoint file scopes** and can be claimed simultaneously
 
 ---
 
-## Track D — Shader Pipeline & D3DMetal Isolation
+## Track D — Shader Pipeline
 
 ### `[M1-D1]` `dxbc-accc` C ABI DLL (`bx_shader_bridge.dll`) & Shader Telemetry
 - **Scope:** `shader-transpiler/crates/dxbc-accc/**`
 - **Contract:** Expose `bx_shader_inspect`, `bx_shader_prepare_for_host`, and `bx_shader_free_buffer` matching `abi/include/bx_shader_bridge.h`, add an `FSPX` section-table parser (section 0/1/6/7 header extraction), and log shader-kind histograms (DXIL vs. ACCC/FSPX) to prepare for the M2 Decision Gate.
 - **Test:** `cargo test -p dxbc-accc` passes on synthetic `DXBC+DXIL`, `DXBC+ACCC(FSPX)`, and malformed blobs.
 
-### `[M1-D2]` Standalone `utmapp/d3dmetal-native` Evaluation & Harness Prototype
-- **Scope:** `shader-transpiler/crates/d3dmetal-harness/**`, `docs/research/upstream-registry.md`
-- **Contract:** Record `utmapp/d3dmetal-native` (MIT) in `docs/research/upstream-registry.md` and build an opt-in macOS test binary that links user-supplied `D3DMetal.framework` via `d3dmetal-native` to compile and execute a synthetic SM 6.6 DXIL compute shader outside CrossOver/Wine.
-- **Test:** Documented reproducible local run against user-supplied `D3DMetal.framework` with exact buffer readback check.
+### `[M1-D2]` D3DMetal Isolation Harness — retired
+Done in #417 and removed with D3DMetal support ([ADR 0012](../adr/0012-mullion-replaces-d3dmetal.md)); the harness crate is preserved in Git history.
 
 ---
 

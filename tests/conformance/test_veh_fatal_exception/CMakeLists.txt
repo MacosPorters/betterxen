@@ -1,0 +1,2 @@
+add_executable(test_veh_fatal_exception main.cpp)
+target_link_libraries(test_veh_fatal_exception PRIVATE bx_runtime_veh kernel32)

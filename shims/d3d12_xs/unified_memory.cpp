@@ -215,8 +215,13 @@ bool changed_locked(Cover& c, uint64_t begin, uint64_t end) {
 }
 
 // The mapping listener: on the thread that changes the mapping, under xmem's remap lock.
+// Registered whether or not memory is shared: placed_x.cpp also releases its copies of memory the
+// title frees (bx_xbox_placed_mapping_changed).
 void mapping_changed(uint64_t begin, uint64_t end) {
-    if (!g_enabled.load()) return;
+    if (!g_enabled.load()) {
+        bx_xbox_placed_mapping_changed(begin, end);
+        return;
+    }
     size_t gone = 0;
     {
         std::lock_guard<std::mutex> guard(g_lock);
@@ -304,6 +309,7 @@ void bx_unified_init(ID3D12Device* host) {
     log(BX_LOG_INFO, detail);
     if (!same_memory || !wanted) {
         if (device13) device13->Release();
+        bx_xmem_set_mapping_listener(mapping_changed);   // for the copies placed_x.cpp makes instead
         return;
     }
     host->AddRef();

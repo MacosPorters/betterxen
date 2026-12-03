@@ -160,6 +160,8 @@ CUSTOM = {
                             "DrawIndexedInstanced": "bx_xbox_list_draw_indexed_instanced",
                             "Dispatch": "bx_xbox_list_dispatch",
                             "DispatchX": "bx_xbox_list_dispatch_x",
+                            "DispatchMesh": "bx_xbox_list_dispatch_mesh",
+                            "DispatchMeshX": "bx_xbox_list_dispatch_mesh_x",
                             "CopyResourceX": "bx_xbox_list_copy_resource_x",
                             "ExecuteIndirect": "bx_xbox_list_execute_indirect"},
 }

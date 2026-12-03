@@ -24,6 +24,11 @@
  * known here): a title that reads its descriptors back, rather than only copying them, would
  * see it. Entries without a marker are left as the host heap has them and are logged.
  *
+ * Typed buffer loads (#822) read a table entry's constant buffer as raw loads do and unpack it by a
+ * format code, written to root constants at each translated draw or dispatch from the view in the
+ * entry at that moment (bx_console_set_buffer_formats). The format is the one the title gave the
+ * buffer view: a constant view made for a buffer view keeps it.
+ *
  * Limits, logged when met: a registered texture is kept referenced until the shim releases it
  * (placed_x.cpp releases implicit shadows the title has replaced; their markers then resolve to null
  * views); a table changed between a draw and the submission of its list is read at submission.
@@ -36,6 +41,7 @@
 #include "title_memory.h"
 
 #include <array>
+#include <climits>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -82,6 +88,8 @@ struct View {
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     bool has_uav_desc = false;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    bool has_typed = false;                  // CBV: made for this buffer view (#822)
+    D3D12_SHADER_RESOURCE_VIEW_DESC typed{};
 };
 
 std::mutex g_view_lock;
@@ -268,14 +276,18 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
 } // namespace
 
 void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
-                            ID3D12Resource* owner) {
+                            ID3D12Resource* owner, const D3D12_SHADER_RESOURCE_VIEW_DESC* typed) {
     if (!bx_console_shaders_enabled() || !title_handle) return;
     View view;
     view.cbv = host_desc;
     view.title_va = title_va;
-    char key[80];
-    std::snprintf(key, sizeof(key), "c%llx:%llx:%u", static_cast<unsigned long long>(title_va),
-                  static_cast<unsigned long long>(host_desc.BufferLocation), host_desc.SizeInBytes);
+    view.has_typed = typed != nullptr;
+    if (typed) view.typed = *typed;
+    char key[112];
+    std::snprintf(key, sizeof(key), "c%llx:%llx:%u:%d:%u:%u:%u", static_cast<unsigned long long>(title_va),
+                  static_cast<unsigned long long>(host_desc.BufferLocation), host_desc.SizeInBytes, typed ? 1 : 0,
+                  typed ? static_cast<unsigned>(typed->Format) : 0u, typed ? typed->Shader4ComponentMapping : 0u,
+                  typed ? static_cast<unsigned>(typed->Buffer.Flags) | (typed->Buffer.StructureByteStride << 8) : 0u);
     write_marker(title_handle, intern(key, view, owner));
 }
 
@@ -461,6 +473,144 @@ bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::share
     return true;
 }
 
+namespace {
+
+/* Format codes of typed buffer loads (#822); the contract is gfx10-translate's FORMAT_KIND_*:
+   bits 3:0 kind, 6:4 components, 7 integer, 15:8 element bytes. 0: not translated (raw dwords). */
+constexpr uint32_t kKind32 = 1, kKind16Float = 2, kKind8Unorm = 3, kKind1010102Unorm = 4;
+
+struct BufferFormat {
+    DXGI_FORMAT format;
+    uint32_t kind, components, integer, bytes;
+};
+constexpr BufferFormat kBufferFormats[] = {
+    {DXGI_FORMAT_R32_FLOAT, kKind32, 1, 0, 4},
+    {DXGI_FORMAT_R32_UINT, kKind32, 1, 1, 4},
+    {DXGI_FORMAT_R32_SINT, kKind32, 1, 1, 4},
+    {DXGI_FORMAT_R32G32_FLOAT, kKind32, 2, 0, 8},
+    {DXGI_FORMAT_R32G32_UINT, kKind32, 2, 1, 8},
+    {DXGI_FORMAT_R32G32_SINT, kKind32, 2, 1, 8},
+    {DXGI_FORMAT_R32G32B32_FLOAT, kKind32, 3, 0, 12},
+    {DXGI_FORMAT_R32G32B32_UINT, kKind32, 3, 1, 12},
+    {DXGI_FORMAT_R32G32B32_SINT, kKind32, 3, 1, 12},
+    {DXGI_FORMAT_R32G32B32A32_FLOAT, kKind32, 4, 0, 16},
+    {DXGI_FORMAT_R32G32B32A32_UINT, kKind32, 4, 1, 16},
+    {DXGI_FORMAT_R32G32B32A32_SINT, kKind32, 4, 1, 16},
+    {DXGI_FORMAT_R16_FLOAT, kKind16Float, 1, 0, 2},
+    {DXGI_FORMAT_R16G16_FLOAT, kKind16Float, 2, 0, 4},
+    {DXGI_FORMAT_R16G16B16A16_FLOAT, kKind16Float, 4, 0, 8},
+    {DXGI_FORMAT_R8_UNORM, kKind8Unorm, 1, 0, 1},
+    {DXGI_FORMAT_R8G8_UNORM, kKind8Unorm, 2, 0, 2},
+    {DXGI_FORMAT_R8G8B8A8_UNORM, kKind8Unorm, 4, 0, 4},
+    {DXGI_FORMAT_R10G10B10A2_UNORM, kKind1010102Unorm, 4, 0, 4},
+};
+
+constexpr size_t kFormatSlots = 8;   // gfx10-translate FORMAT_SLOTS
+
+/* Why a typed binding gets code 0. */
+enum FormatMiss : uint32_t { NoTable, NoView, NoBufferFormat, NotBuffer, RawOrStructured, Mapping, Untranslated };
+const char* const kFormatMiss[] = {
+    "no bound table",
+    "no view this layer created",
+    "a view without a buffer format",
+    "a view that is not of a buffer",
+    "a raw or structured view, which has no format",
+    "a component mapping other than the default",
+    "a format typed buffer loads do not translate",
+};
+
+/* The code of a typed buffer view, or 0 with the reason in `miss`. */
+uint32_t buffer_format_code(const D3D12_SHADER_RESOURCE_VIEW_DESC& v, FormatMiss* miss) {
+    if (v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+        *miss = NotBuffer;
+        return 0;
+    }
+    if ((v.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) || v.Buffer.StructureByteStride) {
+        *miss = RawOrStructured;
+        return 0;
+    }
+    if (v.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
+        *miss = Mapping;
+        return 0;
+    }
+    for (const BufferFormat& f : kBufferFormats) {
+        if (f.format == v.Format) return f.kind | (f.components << 4) | (f.integer << 7) | (f.bytes << 8);
+    }
+    *miss = Untranslated;
+    return 0;
+}
+
+std::mutex g_format_log_lock;
+std::unordered_set<uint64_t> g_format_logged;   // (format << 8 | reason) already logged
+
+} // namespace
+
+void bx_console_set_buffer_formats(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline,
+                                   bool compute) {
+    const BxConsoleUse* formats = nullptr;
+    size_t count = 0;
+    UINT param = UINT_MAX;
+    if (!bx_console_pipeline_formats(pipeline.get(), &formats, &count, &param) || !count || param == UINT_MAX) return;
+    std::array<uint64_t, kTables> tables{};
+    {
+        std::lock_guard<std::mutex> guard(g_list_lock);
+        const auto& map = compute ? g_compute_tables : g_tables;
+        auto bound = map.find(list);
+        if (bound != map.end()) tables = bound->second;
+    }
+    uint32_t codes[kFormatSlots] = {};
+    const size_t n = count < kFormatSlots ? count : kFormatSlots;
+    for (size_t k = 0; k < n; ++k) {
+        FormatMiss why = NoTable;
+        const uint64_t entry = formats[k].param < kTables && tables[formats[k].param]
+                                   ? tables[formats[k].param] + static_cast<uint64_t>(kDescriptorSize) * formats[k].entry
+                                   : 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        if (entry && bx_xbox_title_descriptors(entry, 1)) {
+            uint32_t words[3] = {};
+            std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
+            why = NoView;
+            if (words[0] == kMarkerMagic && words[2] == ~words[1]) {
+                std::lock_guard<std::mutex> guard(g_view_lock);
+                if (words[1] != 0 && words[1] < g_views.size()) {
+                    const View& view = g_views[words[1]];
+                    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = view.kind == ViewKind::Cbv && view.has_typed ? &view.typed
+                                                                  : view.kind == ViewKind::Srv && view.has_srv_desc ? &view.srv
+                                                                                                                     : nullptr;
+                    why = NoBufferFormat;
+                    if (desc) {
+                        format = desc->Format;
+                        codes[k] = buffer_format_code(*desc, &why);
+                    }
+                }
+            }
+        }
+        if (codes[k]) continue;
+        // Logged once per format and reason: the shader reads raw dwords for this binding.
+        const uint64_t once = (static_cast<uint64_t>(format) << 8) | why;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> guard(g_format_log_lock);
+            first = g_format_logged.insert(once).second;
+        }
+        if (first) {
+            const char* key = "";
+            ID3D12Device* device = nullptr;
+            const BxConsoleUse* uses = nullptr;
+            size_t use_count = 0;
+            bx_console_pipeline_info(pipeline.get(), &device, &uses, &use_count, &key);
+            log(BX_LOG_WARN, "console_buffer_format",
+                "pipeline %s reads typed buffer entry %u of root parameter %u through %s (DXGI format %u); its typed loads read raw dwords",
+                key, formats[k].entry, formats[k].param, kFormatMiss[why], static_cast<unsigned>(format));
+        }
+    }
+    if (compute) {
+        list->SetComputeRoot32BitConstants(param, static_cast<UINT>(n), codes, 0);
+    } else {
+        list->SetGraphicsRoot32BitConstants(param, static_cast<UINT>(n), codes, 0);
+    }
+}
+
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {
     std::lock_guard<std::mutex> guard(g_list_lock);
     g_draws.erase(list);
@@ -564,6 +714,29 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             if (!done.insert(entry * 8 + static_cast<uint64_t>(uses[u].kind)).second) continue;
             if (sampler) resolve_sampler(device, key, uses[u], entry);
             else resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
+        }
+        // Texture arrays (descriptor indexing): the shader may read any entry of the table, so each
+        // entry holding a shader resource view this layer made is resolved. Other entries are the
+        // table's constant buffers, UAVs or unused slots, and are left as they are.
+        const BxConsoleUse* arrays = nullptr;
+        size_t array_count = 0;
+        if (!bx_console_pipeline_arrays(draw.pipeline.get(), &arrays, &array_count)) continue;
+        for (size_t a = 0; a < array_count; ++a) {
+            if (arrays[a].param >= kTables || !draw.tables[arrays[a].param]) continue;
+            for (UINT e = 0; e < arrays[a].entry; ++e) {
+                const uint64_t entry = draw.tables[arrays[a].param] + static_cast<uint64_t>(kDescriptorSize) * e;
+                if (!bx_xbox_title_descriptors(entry, 1)) break;
+                uint32_t words[3] = {};
+                std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
+                if (words[0] != kMarkerMagic || words[2] != ~words[1]) continue;
+                {
+                    std::lock_guard<std::mutex> guard(g_view_lock);
+                    if (words[1] == 0 || words[1] >= g_views.size() || g_views[words[1]].kind != ViewKind::Srv) continue;
+                }
+                const BxConsoleUse use{BxConsoleUseKind::Tex, arrays[a].param, e};
+                if (!done.insert(entry * 8 + static_cast<uint64_t>(use.kind)).second) continue;
+                resolve(device, key, use, entry, uploads.list ? &uploads : nullptr);
+            }
         }
     }
     if (uploads.list) {
