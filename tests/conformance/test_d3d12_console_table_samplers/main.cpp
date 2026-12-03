@@ -522,10 +522,12 @@ int main() {
 
     // Submits the list again and checks each draw's colour. The second submission finds both
     // host sampler slots already holding the sampler their entry names, so submission leaves
-    // them alone (an earlier submission may still read them). Not checked: a list submitted again
-    // after the title changed a sampler entry in its own memory: on D3DMetal (no longer supported,
-    // ADR 0012) such a list kept the sampler of its first submission whether or not the slot was
-    // written again. Not yet measured on Mullion.
+    // them alone (an earlier submission may still read them). The third follows a title-side
+    // change of entry 1 from clamp to wrap (the title copies the wrap sampler's bytes over it, as it fills
+    // its tables), so that slot is written again before the list runs and draw 1 must wrap. On
+    // D3DMetal (no longer supported, ADR 0012) such a list kept the sampler of its first
+    // submission, so the check was removed (e53f351d); Mullion's sampler heap is written in place
+    // (#864), so it is checked again here (#831).
     auto resubmit = [&](UINT64 value, bool second_wraps, const char* what) {
         slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
         CHECK(slot<QueueSignalFn>(queue, kQueueSignal)(queue, fence, value) == S_OK, "%s: queue Signal", what);
@@ -543,6 +545,8 @@ int main() {
         }
     };
     resubmit(2, false, "unchanged resubmission");
+    std::memcpy(reinterpret_cast<void*>(dest.ptr + kSamplerBytes), reinterpret_cast<void*>(source.ptr), kSamplerBytes);
+    resubmit(3, true, "entry 1 changed to wrap in title memory");
 
     const std::string log = read_log();
     if (!log.empty()) {
