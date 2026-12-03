@@ -286,6 +286,11 @@ void bx_xbox_command_memory_forget(const void* host);
 void bx_xbox_descriptor_heap_forget(IUnknown* host);
 /* Records title-visible memory (from XMemAlloc) for a host resource; freed when it is released. */
 bool bx_xbox_title_memory_attach(ID3D12Resource* host, uint64_t title_va, uint64_t size, ULONGLONG attributes);
+/* A committed buffer whose XMemAlloc memory at `title_va` the host can wrap (unified_memory.h): a
+   host buffer that is that memory, recorded with `attributes` (freed with it), as `riid` in `*out`
+   (one reference). False, with nothing made, when it cannot be shared (then the caller keeps its
+   own host buffer and attaches the memory). */
+bool bx_xbox_title_memory_share(const D3D12_RESOURCE_DESC& desc, uint64_t title_va, ULONGLONG attributes, REFIID riid, void** out);
 /* Texture uploads of one submission (console_descriptors.cpp): an open list the shim executes on
    the queue ahead of the title's lists, and the fence value signaled after it. */
 struct BxTextureUploads {
