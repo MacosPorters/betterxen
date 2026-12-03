@@ -62,7 +62,7 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
                              : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride
                                                                 : bx_texture_element_bytes(desc->Format, &block);
         biased = *desc;
-        host = bx_xbox_buffer_for_view(device, host, block ? 0 : element, &biased.Buffer.FirstElement);
+        host = bx_xbox_buffer_for_view(device, host, block ? 0 : element, &biased.Buffer.FirstElement, true);
         biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
         desc = &biased;
     }

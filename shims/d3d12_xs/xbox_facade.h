@@ -239,11 +239,14 @@ bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESO
    size. Returns false when neither is one (the caller then copies as before). */
 bool bx_xbox_copy_unified_buffers(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src);
 /* The host buffer for a view of placed buffer `host` whose elements are `element` bytes, and the
-   view's first element in it. A view counts whole elements from the start of the buffer it is
-   made on: for a shared buffer that works when the stride divides the bias (`*first` is moved by
-   it). Otherwise the view is made on a copy of the title's buffer, as every view was before
-   (counted and logged). Any other resource is returned as it is. */
-ID3D12Resource* bx_xbox_buffer_for_view(ID3D12Device* device, ID3D12Resource* host, UINT element, UINT64* first);
+   view's first element in it (`*first` is moved to it). A view counts whole elements from the
+   start of the buffer it is made on. A placed buffer that is the title's memory serves the view
+   itself when the element size divides its bias. Otherwise the view is made on a buffer kept over
+   the same memory from a start that fits (unified_memory.h, bx_unified_cover), and when there is
+   none on a copy of the title's buffer, as every view was before (counted and logged). `writable`:
+   a shader writes through the view. Any other resource is returned as it is. */
+ID3D12Resource* bx_xbox_buffer_for_view(ID3D12Device* device, ID3D12Resource* host, UINT element, UINT64* first,
+                                        bool writable = false);
 extern "C" {
 /* ID3D12Resource::GetDesc and GetDesc1: such a buffer reports the description the title gave it,
    not its larger host buffer's. */

@@ -411,6 +411,24 @@ above are whole-run totals under different loads).
 | Mullion `main` | 74 | 0 | 7: those six and `test_d3d12_presentx` (the fault in Mullion at teardown) |
 | Mullion, `BX_UNIFIED_MEMORY=1` for every test | 72 | 0 | 9: those seven, and two tests that count the words "not mapped" in the log, which a line of the new `unified_memory` summary contained; both pass with the line reworded |
 
+**Views: one kept buffer per memory range, not one per view.** The second stage first made one
+host buffer per view (address and shape) and kept the copy path's rule (#782) that a view's buffer
+is released when a view of another address or shape overlaps it. Extended to views that fit only
+from an earlier host page, that version stalled the title's GPU work 85 to 105 s into the intro in
+4 runs of 4 (two with all such views, one each with only the read and only the written ones); 2
+runs of 2 without those views and 1 with all views as copies did not stall. `test_d3d12_unified_views`
+shows the mechanism: the views read and write the right elements, but after views of other shapes
+were made over the same memory and 80 submissions passed, the first views read zeros and their
+writes were lost. The title does this all the time (140,000 such replacements in four minutes).
+Views now use buffers `unified_memory.cpp` keeps per memory range, shared by all views and
+bindings in the range and dropped only when xmem reports a change under what is read through
+them. One run with that version: no stall in 180 s of intro; footprint 5,631 MB 100 s after launch
+and 5,876 / 6,213 / 6,569 MB at 30 / 90 / 180 s into the intro; at the end 10,988 kept buffers
+live (24,270 made, 13,282 dropped after remaps or frees) had served 1,635,068 views and 43,018
+bindings; 117,689 views fitted no host page start and got copies (17 MiB live). Inference, not
+shown: that the stall was the released buffers; the runs agree with it and the test shows the
+defect, but which GPU work stopped was not identified.
+
 With shared buffers on, `test_d3d12_title_memory_geometry` (vertex and index data in plain title
 memory, changed between recording and submission) and `test_d3d12_placed` pass their pixel and byte
 checks through the shared path.
