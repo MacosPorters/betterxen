@@ -36,6 +36,12 @@
  * the codes are written at each translated draw or dispatch (console_descriptors.cpp). A pipeline
  * reading typed buffers on a root signature without them is not drawn (logged).
  *
+ * Descriptor indexing. A shader that loads a texture descriptor from a table at an entry it computes
+ * reads it from an unbounded Texture2D (space 400 + i) or Texture2DArray (space 500 + i) array over
+ * root parameter i's table, named in a `USE TEXARR <root parameter> <dim>` layout line. widen() adds
+ * both ranges to every table, last in it, and at submission each entry of such a table that holds a
+ * shader resource view is resolved (console_descriptors.cpp), up to kArrayEntries (logged beyond).
+ *
  * Not handled here, and logged when met: pipelines with other stages, stream output or view
  * instancing; table entries beyond the widened range.
  */
@@ -74,6 +80,12 @@ constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
 constexpr UINT kFormatSpace = 300;       // the typed buffers' format codes (gfx10-translate FORMAT_SPACE)
 constexpr UINT kFormatSlots = 8;         // format codes per pipeline (gfx10-translate FORMAT_SLOTS)
 constexpr UINT kRootValueLimit = 64;     // D3D12: 32-bit values a root signature may hold
+/* Descriptor indexing: an unbounded SRV range over each table at register 0 of these spaces + the
+ * root parameter (gfx10-translate TEXTURE_ARRAY_SPACE_2D, _2D_ARRAY), read as Texture2D[] and
+ * Texture2DArray[]. At submission at most kArrayEntries entries of such a table are resolved. */
+constexpr UINT kArraySpace2d = 400;
+constexpr UINT kArraySpace2dArray = 500;
+constexpr UINT kArrayEntries = 4096;
 
 bool env_is_one(const char* name) {
     char value[8] = {};
@@ -327,6 +339,7 @@ SamplerMask sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
 
 struct RootLayout {
     std::vector<SamplerMask> sampler_masks;
+    std::vector<UINT> table_entries;   // per parameter: entries its table spans (UINT_MAX unbounded, 0 not a table)
     std::vector<bx_shader_root_parameter_t> parameters;
     UINT flags = 0;
     UINT format_param = UINT_MAX;   // the host root parameter of the format codes, if appended
@@ -363,6 +376,22 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
             layout->parameters.push_back(out);
             layout->sampler_masks.push_back(p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
                                                 ? sampler_mask(p.DescriptorTable) : SamplerMask{});
+            UINT span = 0;
+            if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                UINT next = 0;
+                for (UINT r = 0; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
+                    const D3D12_DESCRIPTOR_RANGE1& range = p.DescriptorTable.pDescriptorRanges[r];
+                    const UINT first = range.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                                           ? next : range.OffsetInDescriptorsFromTableStart;
+                    if (range.NumDescriptors == UINT_MAX) {
+                        span = UINT_MAX;
+                        break;
+                    }
+                    next = first + range.NumDescriptors;
+                    if (next > span) span = next;
+                }
+            }
+            layout->table_entries.push_back(span);
         }
     }
     d->Release();
@@ -410,6 +439,17 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
                     r.NumDescriptors = kWidenedEntries;
                     r.BaseShaderRegister = 0;
                     r.RegisterSpace = kFirstSpace + static_cast<UINT>(i);
+                    r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+                    r.OffsetInDescriptorsFromTableStart = 0;
+                    ranges[i].push_back(r);
+                }
+                // Texture arrays over the whole table, last in it (descriptor indexing).
+                for (UINT space : {kArraySpace2d, kArraySpace2dArray}) {
+                    D3D12_DESCRIPTOR_RANGE1 r{};
+                    r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                    r.NumDescriptors = UINT_MAX;
+                    r.BaseShaderRegister = 0;
+                    r.RegisterSpace = space + static_cast<UINT>(i);
                     r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
                     r.OffsetInDescriptorsFromTableStart = 0;
                     ranges[i].push_back(r);
@@ -541,6 +581,7 @@ struct BxConsolePipeline {
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host input layout
     std::vector<BxConsoleUse> uses;                   // table entries the shaders read or write
     std::vector<BxConsoleUse> formats;                // typed buffers, in format-code slot order
+    std::vector<BxConsoleUse> arrays;                 // texture arrays: table and entries to resolve
     UINT format_param = UINT_MAX;                     // host root parameter of the format codes
     std::unordered_map<std::string, ID3D12PipelineState*> variants;
     ID3D12PipelineState* host_compute = nullptr;
@@ -786,6 +827,30 @@ void parse_use_line(const std::string& line, const RootLayout* root, std::vector
     }
 }
 
+/* A `USE TEXARR <root parameter> <dim>` line: a texture array over the table. True when `line` was one. */
+bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root) {
+    unsigned param = 0, dim = 0;
+    if (std::sscanf(line.c_str(), "USE TEXARR %u %u", &param, &dim) != 2) return false;
+    UINT span = root && param < root->table_entries.size() ? root->table_entries[param] : UINT_MAX;
+    if (span > kArrayEntries) {
+        static std::atomic<uint64_t> capped{0};
+        uint64_t total = 0;
+        if (sampled(capped, &total)) {
+            log(BX_LOG_WARN, "console_texture_array",
+                "pipeline reads textures at computed entries of root parameter %u, whose table spans %s entries; the "
+                "first %u are resolved at submission, the rest are left as the host heap has them; total=%llu",
+                param, span == UINT_MAX ? "unbounded" : std::to_string(span).c_str(), kArrayEntries,
+                static_cast<unsigned long long>(total));
+        }
+        span = kArrayEntries;
+    }
+    for (BxConsoleUse& a : p->arrays) {
+        if (a.param == param) return true;   // the 2D and 2D-array forms share the table
+    }
+    p->arrays.push_back({BxConsoleUseKind::Tex, param, span});
+    return true;
+}
+
 /* A `USE FMT <root parameter> <entry>` line (#822): the next format-code slot. True when `line` was one. */
 bool parse_format_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
     unsigned param = 0, entry = 0;
@@ -846,7 +911,7 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else if (!parse_format_line(line, p, root.get(), why)) {
+            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get())) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
@@ -919,7 +984,9 @@ void prepare_compute(BxConsolePipeline* p) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
-            if (!parse_format_line(line, p, root.get(), why)) parse_use_line(line, root.get(), p->uses, why);
+            if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get())) {
+                parse_use_line(line, root.get(), p->uses, why);
+            }
         }
         if (compiled && why.empty()) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -1039,6 +1106,15 @@ bool bx_console_pipeline_formats(BxConsolePipeline* p, const BxConsoleUse** form
     *formats = p->formats.data();   // not changed once the pipeline is ready
     *count = p->formats.size();
     *param = p->format_param;
+    return true;
+}
+
+bool bx_console_pipeline_arrays(BxConsolePipeline* p, const BxConsoleUse** arrays, size_t* count) {
+    if (!p) return false;
+    std::lock_guard<std::mutex> guard(p->lock);
+    if (p->state != BxConsolePipeline::State::Ready) return false;
+    *arrays = p->arrays.data();   // not changed once the pipeline is ready
+    *count = p->arrays.size();
     return true;
 }
 

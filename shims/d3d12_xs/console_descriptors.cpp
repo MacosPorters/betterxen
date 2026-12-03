@@ -715,6 +715,29 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             if (sampler) resolve_sampler(device, key, uses[u], entry);
             else resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
         }
+        // Texture arrays (descriptor indexing): the shader may read any entry of the table, so each
+        // entry holding a shader resource view this layer made is resolved. Other entries are the
+        // table's constant buffers, UAVs or unused slots, and are left as they are.
+        const BxConsoleUse* arrays = nullptr;
+        size_t array_count = 0;
+        if (!bx_console_pipeline_arrays(draw.pipeline.get(), &arrays, &array_count)) continue;
+        for (size_t a = 0; a < array_count; ++a) {
+            if (arrays[a].param >= kTables || !draw.tables[arrays[a].param]) continue;
+            for (UINT e = 0; e < arrays[a].entry; ++e) {
+                const uint64_t entry = draw.tables[arrays[a].param] + static_cast<uint64_t>(kDescriptorSize) * e;
+                if (!bx_xbox_title_descriptors(entry, 1)) break;
+                uint32_t words[3] = {};
+                std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
+                if (words[0] != kMarkerMagic || words[2] != ~words[1]) continue;
+                {
+                    std::lock_guard<std::mutex> guard(g_view_lock);
+                    if (words[1] == 0 || words[1] >= g_views.size() || g_views[words[1]].kind != ViewKind::Srv) continue;
+                }
+                const BxConsoleUse use{BxConsoleUseKind::Tex, arrays[a].param, e};
+                if (!done.insert(entry * 8 + static_cast<uint64_t>(use.kind)).second) continue;
+                resolve(device, key, use, entry, uploads.list ? &uploads : nullptr);
+            }
+        }
     }
     if (uploads.list) {
         ctx->list->Close();

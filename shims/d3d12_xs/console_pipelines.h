@@ -76,6 +76,11 @@ bool bx_console_pipeline_info(BxConsolePipeline* pipeline, ID3D12Device** device
    pipeline is translated. */
 bool bx_console_pipeline_formats(BxConsolePipeline* pipeline, const BxConsoleUse** formats, size_t* count, UINT* param);
 
+/* Texture arrays a translated pipeline reads at computed table entries (descriptor indexing, `USE
+   TEXARR <root parameter> <dim>` lines): `param` is the root parameter and `entry` how many entries
+   of its table to resolve at submission (`kind` is unused). False before the pipeline is ready. */
+bool bx_console_pipeline_arrays(BxConsolePipeline* pipeline, const BxConsoleUse** arrays, size_t* count);
+
 /* console_descriptors.cpp: descriptors the title copies itself. `title_handle` is the title's
    descriptor handle (an address in its descriptor memory). */
 void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc);
