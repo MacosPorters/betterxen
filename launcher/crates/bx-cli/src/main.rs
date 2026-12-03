@@ -716,7 +716,11 @@ fn free_gib(path: &Path) -> Option<u64> {
         let mut stat: libc::statvfs = std::mem::zeroed();
         (libc::statvfs(c_path.as_ptr(), &raw mut stat) == 0).then_some(stat)
     }?;
-    Some(u64::from(stat.f_bavail).saturating_mul(stat.f_frsize) / (1 << 30))
+    // `f_bavail` is 32-bit on macOS and already 64-bit on Linux; the conversion is needed on the
+    // first and a no-op on the second.
+    #[allow(clippy::useless_conversion)]
+    let available_blocks = u64::from(stat.f_bavail);
+    Some(available_blocks.saturating_mul(stat.f_frsize) / (1 << 30))
 }
 
 const MIN_FREE_GIB: u64 = 10;
