@@ -3,10 +3,11 @@
 # test: its exit code and its last PASS/FAIL/SKIP lines. Used to compare graphics layers.
 # usage: suite.sh <bottle> <backend> <output directory> [test name pattern] [extra bx-cli flags...]
 # BX_SUITE_BIN names the folder of built shims and tests (default: build-shims/bin).
-# One GPU job at a time: do not run two of these, or one beside a title run.
+# One GPU job at a time: the whole suite runs under scripts/gpu-lock.sh (AGENTS.md Section 10).
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
+[ "${BX_GPU_LOCK_HELD:-0}" = 1 ] || exec "$ROOT/scripts/gpu-lock.sh" "$0" "$@"
 bottle="$1"; backend="$2"; out="$3"; pattern="${4:-test_}"; shift 3; [ $# -gt 0 ] && shift
 BIN="${BX_SUITE_BIN:-$ROOT/build-shims/bin}"
 mkdir -p "$out"
