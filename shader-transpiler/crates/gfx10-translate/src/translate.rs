@@ -1900,7 +1900,10 @@ impl Translator {
                 _ => return refuse(format!("instruction '{}'", inst)),
             };
             let d = self.mask_dst(&ops[0])?;
-            if self.stage == Stage::Mesh && self.structured && self.group_threads() > 64 {
+            if matches!(self.stage, Stage::Mesh | Stage::Compute)
+                && self.structured
+                && self.group_threads() > 64
+            {
                 // Waves run in lockstep (`multi_wave`): a wave not at this block has exec forced
                 // off and must not overwrite its saved mask or SCC. The ballot stays outside the
                 // guard so every thread reaches its barriers.
