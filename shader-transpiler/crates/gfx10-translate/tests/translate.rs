@@ -1006,11 +1006,9 @@ fn vconst_overwrite_clears_constant_offset() {
     );
 }
 
-/// Off-address buffer loads (#718), and typed buffer loads (buffer_load_format_*), which are
-/// refused: their data format is in the buffer descriptor, not known at translation.
-/// Encodings from llvm-mc (gfx1030).
+/// Off-address buffer loads (#718). Encodings from llvm-mc (gfx1030).
 #[test]
-fn typed_buffer_loads_refused_off_loads_translated() {
+fn off_buffer_loads_translated() {
     let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
     // buffer_load_dword v1, off, s[4:7], 0 offset:8
     let ps = decode(&words(
@@ -1020,18 +1018,167 @@ fn typed_buffer_loads_refused_off_loads_translated() {
     let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.ps_hlsl;
     assert!(h.contains("cb1_word(((8u) >> 2))"), "{h}");
-    // buffer_load_format_x and buffer_load_format_xy (idxen)
-    for load in ["e0000010 80040000", "e0042000 80040204"] {
-        let ps = decode(&words(&format!(
-            "f4080404 fa000020 {load} f800080f 03020100 bf810000"
-        )))
-        .unwrap();
-        let err = translate_pair(&vs, &ps).unwrap_err();
-        assert!(
-            err.to_string().contains("buffer descriptor"),
-            "expected the typed-load refusal, got: {err}"
-        );
+}
+
+/// Typed buffer loads (#822): the bytes of the table entry's buffer, unpacked by the format code
+/// in root-constant slot k (b0, space300), slot k being the k-th `USE FMT` line. Encodings from
+/// llvm-mc (gfx1030):
+///   s_load_dwordx4 s[16:19], s[8:9], 0x20           f4080404 fa000020   (entry 1)
+///   s_load_dwordx4 s[20:23], s[8:9], 0x40           f4080504 fa000040   (entry 2)
+///   buffer_load_format_x v1, v0, s[16:19], 0 idxen  e0002000 80040100
+///   buffer_load_format_xy v[2:3], v0, s[16:19], 0 offen offset:4         e0041004 80040200
+///   buffer_load_format_xyzw v[4:7], v[0:1], s[16:19], s3 idxen offen    e00c3000 03040400
+///   buffer_load_format_xyz v[8:10], off, s[20:23], 0 offset:12          e008000c 80050800
+///   exp mrt0 v1, v2, v3, v4 done                    f800080f 04030201
+#[test]
+fn typed_buffer_loads_unpack_by_the_format_code() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f4080404 fa000020 f4080504 fa000040 e0002000 80040100 e0041004 80040200 \
+         e00c3000 03040400 e008000c 80050800 f800080f 04030201 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    // The data is the entries' constant buffers; the codes are root constants.
+    assert!(t.layout.contains("USE CB 1\nUSE CB 2\n"), "{}", t.layout);
+    assert!(
+        t.layout.ends_with("USE FMT 0 1\nUSE FMT 0 2\n"),
+        "{}",
+        t.layout
+    );
+    assert!(
+        h.contains("cbuffer BXFMT : register(b0, space300) { uint4 bx_fmt[2]; };"),
+        "{h}"
+    );
+    // Entry 1 has slot 0, entry 2 slot 1.
+    assert!(
+        h.contains("uint4 bx_fmtload1(uint index, uint offset) { uint c = bx_fmt[0][0];"),
+        "{h}"
+    );
+    assert!(
+        h.contains("uint4 bx_fmtload2(uint index, uint offset) { uint c = bx_fmt[0][1];"),
+        "{h}"
+    );
+    // Address = index * stride (code bits 15:8) + voffset + soffset + offset.
+    assert!(
+        h.contains("uint a = index * ((c >> 8) & 255u) + offset;"),
+        "{h}"
+    );
+    // idxen: index v0; offen: byte offset v0 plus 4; idxen offen: v0 and v1 plus s3; off: 12.
+    assert!(h.contains("bx_fmtload1(v0, 0u); t0_0 = bx_f.x; }"), "{h}");
+    assert!(
+        h.contains("bx_fmtload1(0u, v0 + 4u); t1_0 = bx_f.x; t1_1 = bx_f.y; }"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_fmtload1(v0, v1 + s3 + 0u); t2_0 = bx_f.x; t2_1 = bx_f.y; t2_2 = bx_f.z; t2_3 = bx_f.w; }"),
+        "{h}"
+    );
+    assert!(
+        h.contains("bx_fmtload2(0u, 12u); t3_0 = bx_f.x; t3_1 = bx_f.y; t3_2 = bx_f.z; }"),
+        "{h}"
+    );
+    assert!(
+        h.contains("v1 = t0_0;") && h.contains("v4 = t2_0;") && h.contains("v10 = t3_2;"),
+        "{h}"
+    );
+}
+
+/// The kinds of the format code, unpacked as the format definitions give them (#822): UNORM is
+/// c / (2^bits - 1), 16-bit floats widen with f16tof32, missing components read (0, 0, 1).
+#[test]
+fn typed_buffer_unpack_follows_the_format_definitions() {
+    use gfx10_translate::translate::{
+        FORMAT_KIND_8_UNORM, FORMAT_KIND_10_10_10_2_UNORM, FORMAT_KIND_16_FLOAT, FORMAT_KIND_32,
+        FORMAT_KIND_RAW, FORMAT_SLOTS, FORMAT_SPACE,
+    };
+    // The contract d3d12_xs mirrors (console_descriptors.cpp).
+    assert_eq!(
+        (
+            FORMAT_KIND_RAW,
+            FORMAT_KIND_32,
+            FORMAT_KIND_16_FLOAT,
+            FORMAT_KIND_8_UNORM,
+            FORMAT_KIND_10_10_10_2_UNORM
+        ),
+        (0, 1, 2, 3, 4)
+    );
+    assert_eq!((FORMAT_SPACE, FORMAT_SLOTS), (300, 8));
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f4080404 fa000020 e0002000 80040100 f800080f 04030201 bf810000",
+    ))
+    .unwrap();
+    let h = translate_pair(&vs, &ps).unwrap().ps_hlsl;
+    for piece in [
+        "uint kind = c & 15u;",
+        "if (kind == 0u) return w;",
+        "if (kind == 2u) r = uint4(asuint(f16tof32(w.x)), asuint(f16tof32(w.x >> 16)), asuint(f16tof32(w.y)), asuint(f16tof32(w.y >> 16)));",
+        "if (kind == 3u) r = uint4(asuint(float(w.x & 255u) / 255.0f), asuint(float((w.x >> 8) & 255u) / 255.0f), asuint(float((w.x >> 16) & 255u) / 255.0f), asuint(float(w.x >> 24) / 255.0f));",
+        "if (kind == 4u) r = uint4(asuint(float(w.x & 1023u) / 1023.0f), asuint(float((w.x >> 10) & 1023u) / 1023.0f), asuint(float((w.x >> 20) & 1023u) / 1023.0f), asuint(float(w.x >> 30) / 3.0f));",
+        "uint comps = (c >> 4) & 7u; if (comps < 2u) r.y = 0u; if (comps < 3u) r.z = 0u;",
+        "if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r; }",
+        // Any byte address: the dword is spliced from two when it is not aligned.
+        "uint bx_cbw1(uint a) { uint lo = cb1_word(a >> 2); uint s = (a & 3u) * 8u; return s == 0u ? lo : ((lo >> s) | (cb1_word((a >> 2) + 1u) << (32u - s))); }",
+    ] {
+        assert!(h.contains(piece), "missing {piece} in {h}");
     }
+}
+
+/// A typed load through a descriptor the translator does not trace to a table entry is refused
+/// (only table buffers get a format code), as is a ninth typed buffer in one shader. Encodings
+/// from llvm-mc (gfx1030).
+#[test]
+fn typed_buffer_loads_without_a_format_code_are_refused() {
+    // s_mov_b32 s0, s4; s_mov_b32 s1, s5; s_mov_b32 s2, -1; s_mov_b32 s3, 0x31014fac;
+    // buffer_load_format_xyzw v[4:7], v0, s[0:3], 0 idxen
+    let err = refusal(
+        Stage::Pixel,
+        "be800304 be810305 be8203c1 be8303ff 31014fac e00c2000 80000400 bf810000",
+    )
+    .unwrap();
+    assert!(
+        err.contains("typed buffer load") && err.contains("#822"),
+        "{err}"
+    );
+    // Nine table entries (s_load_dwordx4 s[16:19], s[8:9], 32 * k), each read by
+    // buffer_load_format_x v1, v0, s[16:19], 0 idxen.
+    let mut hex = String::new();
+    for k in 1..=9u32 {
+        hex.push_str(&format!("f4080404 fa{:06x} e0002000 80040100 ", 32 * k));
+    }
+    hex.push_str("bf810000");
+    let err = refusal(Stage::Pixel, &hex).unwrap();
+    assert!(err.contains("more than 8 typed buffers"), "{err}");
+}
+
+/// The compute shader of tests/conformance/test_d3d12_console_typed_buffer_formats (#822):
+/// table entry 0 (root parameter 0, s4) read by buffer_load_format_xyzw at index v0, written to
+/// the root UAV (parameter 1, s[5:6]) at byte v0 * 16. Encodings from llvm-mc (gfx1030).
+#[test]
+fn typed_buffer_load_in_a_compute_shader() {
+    let cs = decode(&words(
+        "be880304 be890380 f4080304 fa000000 bf8cc07f e00c2000 80030200 bf8c3f70 340c0084 \
+         be800305 be810306 be8203c1 be8303ff 31014fac e0781000 80000206 bf810000",
+    ))
+    .unwrap();
+    let param = |kind| RootParameter {
+        kind,
+        values: 0,
+        register: 0,
+        space: 0,
+    };
+    let root = RootLayout {
+        parameters: vec![param(RootKind::Table), param(RootKind::Uav)],
+        memory_based: false,
+    };
+    let t = translate_compute_rooted(&cs, [2, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(t.layout, "USE CB 0\nUSE FMT 0 0\nUSE ROOT 1\n");
+    let h = &t.cs_hlsl;
+    assert!(h.contains("uint c = bx_fmt[0][0];"), "{h}");
+    assert!(h.contains("bx_fmtload0(v0, 0u)"), "{h}");
+    assert!(h.contains("rootbuf1.Store("), "{h}");
 }
 
 /// 16-bit interpolation (v_interp_p2_f16) is refused until the result's register half and the
