@@ -273,6 +273,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     if (!s) {
         if (any) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", "no fences for this queue; writes and waits dropped");
         queue->ExecuteCommandLists(count, host.data());
+        bx_console_submitted(queue);
         return;
     }
     static std::atomic<bool> logged{false};
@@ -326,6 +327,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
         }
     }
     if (start < count) queue->ExecuteCommandLists(count - start, host.data() + start);
+    bx_console_submitted(queue);
 }
 
 } // namespace

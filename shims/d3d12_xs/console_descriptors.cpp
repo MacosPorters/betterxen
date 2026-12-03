@@ -17,8 +17,15 @@
  * Direct3D's own copies (CopyDescriptors, CopyDescriptorsSimple) copy the title-side bytes as
  * well as the host descriptors, as they do on the console: the title goes on to copy from their
  * destinations by hand.
- * A constant buffer's bytes are copied from title memory into an upload ring at that moment, so
- * the host sees what the title had written by submission whatever backs the title's address.
+ * A constant buffer at a 256-byte-aligned address in unified title memory (ADR 0011) is read in
+ * place: the host view points at the host buffer that is the title's memory, and nothing is
+ * copied (BX_UNIFIED_CONSTANTS=0 turns this off). Any other constant buffer's bytes are copied from
+ * title memory into the constant ring at that moment, so the host sees what the title had written
+ * by submission whatever backs the title's address. The ring is made of 4 MiB upload buffers; a
+ * buffer is written again only once the GPU has finished every submission that read it (a fence
+ * per queue, signalled after the submission's lists), and a submission that needs more takes
+ * another buffer, up to 128 MiB. Past that the copy is refused and logged, never wrapped onto
+ * constants a draw still needs.
  *
  * The marker is BetterXen's own format, not the console's descriptor encoding (which is not
  * known here): a title that reads its descriptors back, rather than only copying them, would
@@ -39,6 +46,7 @@
 
 #include "bx_log.h"
 #include "title_memory.h"
+#include "unified_memory.h"
 
 #include <array>
 #include <climits>
@@ -52,6 +60,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -133,41 +142,150 @@ bool readable(uint64_t address, uint64_t size) {
     return bx_title_memory_present(address, size);
 }
 
-/* The constant data at `title_va`, copied to an upload ring at a 256-byte-aligned offset. The
-   ring wraps: at 16 MiB it holds at least 256 buffers of the largest size, far more than the
-   draws of the lists in flight. */
-bool constant_copy(ID3D12Device* device, uint64_t title_va, uint64_t size, D3D12_CONSTANT_BUFFER_VIEW_DESC* out) {
-    constexpr uint64_t kRing = 16ull << 20;
-    static ID3D12Resource* ring = nullptr;
-    static uint8_t* mapped = nullptr;
-    static uint64_t cursor = 0;
-    static std::mutex lock;
-    if (!size || size > 65536 || !readable(title_va, size)) return false;
-    std::lock_guard<std::mutex> guard(lock);
-    if (!ring) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC d{};
-        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        d.Width = kRing;
-        d.Height = d.DepthOrArraySize = d.MipLevels = 1;
-        d.SampleDesc.Count = 1;
-        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                   __uuidof(ID3D12Resource), reinterpret_cast<void**>(&ring))) ||
-            FAILED(ring->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
-            ring = nullptr;
-            return false;
+/* The constant ring (see the top of the file). g_ring_lock guards everything here but t_used. */
+struct RingBuffer {
+    ID3D12Resource* buffer = nullptr;
+    uint8_t* mapped = nullptr;
+    unsigned users = 0;   // submissions that copied into it and have not reached their queue yet
+    std::vector<std::pair<ID3D12Fence*, uint64_t>> until;   // free once each fence has reached its value
+};
+constexpr uint64_t kRingBuffer = 4ull << 20;
+constexpr size_t kRingBuffers = 32;   // 128 MiB
+std::mutex g_ring_lock;
+std::vector<std::unique_ptr<RingBuffer>> g_ring;
+RingBuffer* g_ring_current = nullptr;
+uint64_t g_ring_cursor = 0;
+thread_local std::vector<RingBuffer*> t_used;   // ring buffers this thread's submission copied into
+struct QueueFence {
+    ID3D12Fence* fence = nullptr;
+    uint64_t value = 0;
+};
+std::unordered_map<const void*, QueueFence> g_ring_fences;   // per queue
+std::atomic<uint64_t> g_ring_full{0};
+
+bool ring_free_locked(const RingBuffer& r) {
+    if (r.users) return false;
+    for (const auto& [fence, value] : r.until) {
+        if (fence->GetCompletedValue() < value) return false;
+    }
+    return true;
+}
+
+// Waits up to 2 s for a ring buffer no submission being prepared uses, the one whose fences are
+// lowest first. g_ring_lock held.
+RingBuffer* ring_wait_locked() {
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    RingBuffer* got = nullptr;
+    for (auto& r : g_ring) {
+        if (r.get() == g_ring_current || r->users || !event) continue;
+        bool done = true;
+        for (const auto& [fence, value] : r->until) {
+            if (fence->GetCompletedValue() >= value) continue;
+            done = SUCCEEDED(fence->SetEventOnCompletion(value, event)) && WaitForSingleObject(event, 2000) == WAIT_OBJECT_0;
+            if (!done) break;
+        }
+        if (done) {
+            got = r.get();
+            break;
         }
     }
+    if (event) CloseHandle(event);
+    return got;
+}
+
+RingBuffer* ring_make(ID3D12Device* device) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = kRingBuffer;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    auto r = std::make_unique<RingBuffer>();
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               __uuidof(ID3D12Resource), reinterpret_cast<void**>(&r->buffer))) ||
+        FAILED(r->buffer->Map(0, nullptr, reinterpret_cast<void**>(&r->mapped)))) {
+        if (r->buffer) r->buffer->Release();
+        return nullptr;
+    }
+    g_ring.push_back(std::move(r));
+    const size_t n = g_ring.size();
+    if (n > 1 && (n & (n - 1)) == 0) {
+        log(BX_LOG_INFO, "constant_ring", "the constant ring grew to %zu buffers (%llu MiB): the draws in flight need that much", n,
+            static_cast<unsigned long long>(n * (kRingBuffer >> 20)));
+    }
+    return g_ring.back().get();
+}
+
+/* The constant data at `title_va`, copied to the constant ring at a 256-byte-aligned offset. */
+bool constant_copy(ID3D12Device* device, uint64_t title_va, uint64_t size, D3D12_CONSTANT_BUFFER_VIEW_DESC* out) {
+    if (!size || size > 65536 || !readable(title_va, size)) return false;
     const uint64_t aligned = (size + 255) & ~255ull;
-    if (cursor + aligned > kRing) cursor = 0;
-    std::memset(mapped + cursor, 0, aligned);
-    std::memcpy(mapped + cursor, reinterpret_cast<const void*>(title_va), size);
+    std::lock_guard<std::mutex> guard(g_ring_lock);
+    if (!g_ring_current || g_ring_cursor + aligned > kRingBuffer) {
+        RingBuffer* next = nullptr;
+        for (auto& r : g_ring) {
+            if (r.get() != g_ring_current && ring_free_locked(*r)) {
+                next = r.get();
+                break;
+            }
+        }
+        if (!next && g_ring.size() < kRingBuffers) next = ring_make(device);
+        if (!next) next = ring_wait_locked();
+        if (!next) {
+            uint64_t total = 0;
+            if (sampled(g_ring_full, &total)) {
+                log(BX_LOG_WARN, "constant_ring",
+                    "the constant ring is full (%zu buffers, all read by work in flight or by this submission); a constant buffer "
+                    "is not copied and its draw reads what the host view had; total=%llu",
+                    g_ring.size(), static_cast<unsigned long long>(total));
+            }
+            return false;
+        }
+        next->until.clear();
+        g_ring_current = next;
+        g_ring_cursor = 0;
+    }
+    RingBuffer* r = g_ring_current;
+    std::memset(r->mapped + g_ring_cursor, 0, aligned);
+    std::memcpy(r->mapped + g_ring_cursor, reinterpret_cast<const void*>(title_va), size);
     bx_title_copy_count(BxTitleCopy::ConstantCopy, size);
-    out->BufferLocation = ring->GetGPUVirtualAddress() + cursor;
+    out->BufferLocation = r->buffer->GetGPUVirtualAddress() + g_ring_cursor;
     out->SizeInBytes = static_cast<UINT>(aligned);
-    cursor += aligned;
+    g_ring_cursor += aligned;
+    bool listed = false;
+    for (RingBuffer* used : t_used) listed = listed || used == r;
+    if (!listed) {
+        t_used.push_back(r);
+        ++r->users;
+    }
+    return true;
+}
+
+bool unified_constants() {
+    static const bool on = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_UNIFIED_CONSTANTS", v, sizeof(v)) == 1 && v[0] == '0');
+    }();
+    return on;
+}
+
+/* A view of the constant data at `title_va` in title memory itself: only at a 256-byte-aligned
+   address (the PC contract for a constant buffer view's location) in unified title memory. */
+bool constant_in_place(uint64_t title_va, uint64_t size, D3D12_CONSTANT_BUFFER_VIEW_DESC* out) {
+    if (!size || size > 65536 || (title_va & 255) || !unified_constants() || !bx_unified_enabled()) return false;
+    const uint64_t aligned = (size + 255) & ~255ull;
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (!bx_unified_gpu_va(title_va, aligned, &host) || (host & 255)) return false;
+    out->BufferLocation = host;
+    out->SizeInBytes = static_cast<UINT>(aligned);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        log(BX_LOG_INFO, "constant_ring",
+            "constant buffers at 256-byte-aligned addresses in unified title memory are read in place, not copied "
+            "(BX_UNIFIED_CONSTANTS=0 copies them)");
+    }
     return true;
 }
 
@@ -237,7 +355,8 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
     if (ok && use.kind == BxConsoleUseKind::Cb && view.kind == ViewKind::Cbv) {
         bx_xbox_survey_cbv(view.title_va, true);   // diagnostic (unified-memory survey)
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
-        if (constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
+        if (constant_in_place(view.title_va, view.cbv.SizeInBytes, &copy) ||
+            constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
             device->CreateConstantBufferView(&copy, host);
         } else {
             device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
@@ -671,6 +790,38 @@ UploadContext* upload_context(ID3D12CommandQueue* queue) {
 }
 
 } // namespace
+
+void bx_console_submitted(ID3D12CommandQueue* queue) {
+    if (t_used.empty()) return;
+    std::vector<RingBuffer*> used;
+    used.swap(t_used);
+    std::lock_guard<std::mutex> guard(g_ring_lock);
+    QueueFence& qf = g_ring_fences[queue];
+    if (!qf.fence) {
+        ID3D12Device* device = nullptr;
+        if (SUCCEEDED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) && device) {
+            device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&qf.fence));
+            device->Release();
+        }
+    }
+    if (!qf.fence || FAILED(queue->Signal(qf.fence, qf.value + 1))) {
+        // Without a fence these ring buffers are never known to be free: they stay in use.
+        log(BX_LOG_WARN, "constant_ring", "no fence for this queue; %zu constant ring buffer(s) are not reused", used.size());
+        return;
+    }
+    ++qf.value;
+    for (RingBuffer* r : used) {
+        --r->users;
+        bool updated = false;
+        for (auto& entry : r->until) {
+            if (entry.first == qf.fence) {
+                entry.second = qf.value;
+                updated = true;
+            }
+        }
+        if (!updated) r->until.emplace_back(qf.fence, qf.value);
+    }
+}
 
 void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count) {
     if (!bx_console_shaders_enabled()) return;

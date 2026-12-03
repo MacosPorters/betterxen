@@ -122,3 +122,6 @@ void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
    contents copied for those views are uploaded by a list of the shim's own, executed on `queue`
    first. */
 void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count);
+/* After the submission's lists have gone to `queue` (gpu_writes.cpp): the constant ring buffers that
+   bx_console_submit copied into on this thread are reused once `queue` has finished them. */
+void bx_console_submitted(ID3D12CommandQueue* queue);
