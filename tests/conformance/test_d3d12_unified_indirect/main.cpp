@@ -12,7 +12,8 @@
  * this test's first submission does not complete within 10 s.
  *
  * BX_INDIRECT_COPY=0 turns the shim's copy off, so the host reads the arguments where they are: run
- * that way, this test measures the host itself, and case 3 shows whether it sees such a write.
+ * that way, this test measures the host itself, and case 3 shows whether it sees such a write. Case 4
+ * (the shim read the arguments through a buffer of its own) then fails by design.
  *
  * Checked, with expected values computed here (fill_cs66: word i = f(i), the documented kernel):
  *   1. arguments (3, 1, 1) written by the CPU into title memory after the buffer was placed: the
@@ -440,11 +441,13 @@ int main() {
         // (#842): a hard check with BX_TEST_ALIAS_VISIBLE=1 (a host with that fix), a note otherwise.
         char visible[4] = {};
         const bool strict = GetEnvironmentVariableA("BX_TEST_ALIAS_VISIBLE", visible, sizeof(visible)) == 1 && visible[0] == '1';
-        const bool read_ok = read_words(g, out3, readback, words) && mismatches(words, 128) == 0;
+        const bool read_back = read_words(g, out3, readback, words);
+        CHECK(read_back, "case 3's output was read back");
+        const bool read_ok = read_back && mismatches(words, 128) == 0;
         if (strict) {
             CHECK(read_ok, "the aliasing buffer's arguments were read: 2 groups ran, words 0..127 written (%u wrong)",
                   mismatches(words, 128));
-        } else if (!read_ok) {
+        } else if (read_back && !read_ok) {
             std::printf("note: case 3 read stale arguments (%u wrong); the host lacks dttdrv/mullion#438 "
                         "(set BX_TEST_ALIAS_VISIBLE=1 on a host with it to check)\n", mismatches(words, 128));
         }

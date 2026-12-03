@@ -23,7 +23,6 @@ remains unsupported.
 - **`test_d3d12_unified_indirect` case 3: indirect arguments written through a second buffer at the same title address.** An aliasing barrier separates the write from the indirect read.
   - **Strict mode:** with `BX_TEST_ALIAS_VISIBLE=1` it requires the arguments written through the other buffer. That needs a host with dttdrv/mullion#438 and the shim's barriers from #842; without it, the test prints a note.
   - **Measurement switch:** `BX_INDIRECT_COPY=0` turns off the shim's copy of indirect arguments.
-- **`test_d3d12_unified_indirect`: arguments written through a second buffer the title placed at the same address** (#824). On the title, indirect arguments are written by earlier GPU work, which may reach the memory through another host buffer than the one the indirect read names. The new case checks that the read sees that write, through the shim's argument copy. `BX_INDIRECT_COPY=0` turns the copy off, so the test can measure the host itself for a report upstream.
 - **Console mesh-shader pipelines with no pixel shader (depth-only passes) are translated and drawn.**
   - What it fixed: the shim refused them as "a mesh shader without a pixel shader". In a title run that refused at least 2,048 pipelines and skipped at least 131,072 `DispatchMesh` calls.
   - `gfx10-translate`: `translate_mesh_pair_rooted` takes `Option<&[Inst]>` for the pixel shader.
