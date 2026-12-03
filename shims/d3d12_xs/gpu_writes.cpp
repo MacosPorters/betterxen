@@ -4,7 +4,7 @@
  * Write32/64BitValueBottomOfPipeX and ...TopOfPipeX record "when the GPU reaches this point, store
  * this value at this address"; Wait32/64BitValueX "the GPU waits here until the value at this
  * address meets the comparison". On the console the address is title memory, and both take effect
- * at their position in the command list. The host GPU can neither write nor read title memory, so:
+ * at their position in the command list. Here the CPU carries both out on title memory, so:
  *
  *  - An Execute whose lists carry no writes or waits goes to the host unchanged.
  *  - Otherwise the submission is split at list boundaries. A list's waits come before it: the
