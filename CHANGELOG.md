@@ -17,6 +17,7 @@ remains unsupported.
   - **`[ABI]` `bx_shader_bridge`:** `bx_shader_prepare_for_d3dmetal` is renamed `bx_shader_prepare_for_host` (same contract).
   - **Removed:** the `d3dmetal-harness` crate (its `fill_cs66` shader moves to `tests/conformance/shaders/`), and the research notes `d3dmetal-gpu-limits.md` and `d3dmetal-swapchain-references.md`. `test_d3dmetal_gpu_limits` and `test_d3dmetal_translator_caps` become `test_host_gpu_limits` and `test_host_translator_caps`.
   - **Docs:** AGENTS.md, README, CONTRIBUTING, the roadmap, the licence notes and the run instructions name Mullion. ADRs 0005, 0008 and 0009 carry a "superseded in part" note; dated reports and earlier changelog entries are kept as written.
+- **D3DMetal leftovers in docs and comments (ADR 0012).** The Wave 1 backlog names Mullion as the layer under `D3D12XboxCreateDevice` and marks the D3DMetal isolation harness item retired. Comments in `d3d12_xs` (descriptor table width, GPU value writes) and two conformance tests no longer describe D3DMetal as the current host; `test_d3d12_console_table_samplers` says its unchecked case was measured on D3DMetal only. No behaviour changes.
 
 ### Added
 - **Console mesh-shader pipelines with no pixel shader (depth-only passes) are translated and drawn.**

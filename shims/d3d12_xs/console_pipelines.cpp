@@ -75,7 +75,7 @@
 
 namespace {
 
-/* Registers 0..255 of each widened space (#751). Was 8, the width that worked on D3DMetal. Mullion
+/* Registers 0..255 of each widened space (#751; previously 8). Mullion
  * binds only the registers a translated shader declares, each at its offset in the table, and
  * refuses overlap only between ranges of one register type and space (its d3d12_root_signature.cpp
  * and airconv's dxbc_binding_rootsig.cpp), so a wider range costs nothing per entry. The ranges
