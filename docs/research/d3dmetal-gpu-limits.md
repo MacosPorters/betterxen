@@ -6,7 +6,7 @@ handle (#453). Writing the translator is out of scope.
 The note has two parts:
 
 - [Measured constraints](#measured-constraints) come from
-  `tests/conformance/test_d3dmetal_gpu_limits`, an original synthetic D3D12 compute
+  `tests/conformance/test_host_gpu_limits`, an original synthetic D3D12 compute
   fixture checked against values computed on the CPU. These are the only items the
   roadmap links to. They are a local Apple Silicon run by the implementer, class A for
   the stated host only, not independently reproduced.
@@ -103,7 +103,7 @@ independently reproduced, not CrossOver 26.3, and not an Xbox hardware result.
 | Wine | CodeWeavers Wine 11.0 built from CodeWeavers' published source; CrossOver itself was not installed |
 | D3DMetal | 4.0b3 from Apple's Game Porting Toolkit (x86_64; SHA-256 of the binary starts with `b16aab78127d`), user-supplied |
 | Shaders | DXC 1.9.2609 via `shaders/compile.sh`; the same DXC reproduces the d3dmetal-harness `fill_cs66` container byte for byte (SHA-256 `7df11b63…`) |
-| Command | `ROSETTA_ADVERTISE_AVX=1 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" wine build-shims/bin/test_d3dmetal_gpu_limits.exe` in a fresh prefix |
+| Command | `ROSETTA_ADVERTISE_AVX=1 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" wine build-shims/bin/test_host_gpu_limits.exe` in a fresh prefix |
 | Runs | 3, identical outcomes apart from the 64-try drop counts; exit 0, `SUMMARY: 4 required checks, 0 failed` each time |
 
 | Check | Outcome |
@@ -139,13 +139,13 @@ row with the same result.
 
 | Need | Check | Result | What was measured |
 | --- | --- | --- | --- |
-| Descriptors fetched by index (SM 6.6 dynamic resources) | `test_d3dmetal_translator_caps` `heap_index` | **runs correctly** | Resource binding tier 3. A UAV, a raw SRV, a typed SRV, a texture and a sampler, all taken from the descriptor heaps by index (`ResourceDescriptorHeap`, `SamplerDescriptorHeap`, root signature flags `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and `SAMPLER_HEAP_DIRECTLY_INDEXED`): all 65 values correct. |
-| 64-lane waves | `test_d3dmetal_translator_caps` `wave64`, with `test_d3dmetal_gpu_limits` `wave` | **workaround** | The host runs 32-lane waves (`WaveLaneCountMin = Max = 32`), and a `[WaveSize(64)]` kernel is created but not run (above). A 64-thread group standing for one 64-lane wave gives the 64-lane ballot, exclusive prefix sum, read-lane and sum on all 64 lanes, both through groupshared memory and through the host's own wave operations merged across its two waves. |
-| 64-bit atomics on typed resources | `test_d3dmetal_gpu_limits` `atomic64`, `lock64` | **workaround** | D3DMetal reports `AtomicInt64OnTypedResourceSupported = 1` and `AtomicInt64OnDescriptorHeapResourceSupported = 1`, but kernels using 64-bit atomics, on typed and on raw resources, are created and not run: even their plain stores are missing. The per-texel lock over 32-bit words with a retry cap of 1024 is exact (0 of 512 updates dropped); with a cap of 64 it drops updates. A translator must not trust the reported support. |
-| Amplification and mesh shaders | `test_d3dmetal_translator_caps` `mesh` | **runs correctly** | `D3D12_MESH_SHADER_TIER_1` (enum value 10). An amplification shader passes a payload to two mesh groups through `DispatchMesh`; each draws half of a 4x4 target with a pixel shader: all 16 pixels correct. |
+| Descriptors fetched by index (SM 6.6 dynamic resources) | `test_host_translator_caps` `heap_index` | **runs correctly** | Resource binding tier 3. A UAV, a raw SRV, a typed SRV, a texture and a sampler, all taken from the descriptor heaps by index (`ResourceDescriptorHeap`, `SamplerDescriptorHeap`, root signature flags `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` and `SAMPLER_HEAP_DIRECTLY_INDEXED`): all 65 values correct. |
+| 64-lane waves | `test_host_translator_caps` `wave64`, with `test_host_gpu_limits` `wave` | **workaround** | The host runs 32-lane waves (`WaveLaneCountMin = Max = 32`), and a `[WaveSize(64)]` kernel is created but not run (above). A 64-thread group standing for one 64-lane wave gives the 64-lane ballot, exclusive prefix sum, read-lane and sum on all 64 lanes, both through groupshared memory and through the host's own wave operations merged across its two waves. |
+| 64-bit atomics on typed resources | `test_host_gpu_limits` `atomic64`, `lock64` | **workaround** | D3DMetal reports `AtomicInt64OnTypedResourceSupported = 1` and `AtomicInt64OnDescriptorHeapResourceSupported = 1`, but kernels using 64-bit atomics, on typed and on raw resources, are created and not run: even their plain stores are missing. The per-texel lock over 32-bit words with a retry cap of 1024 is exact (0 of 512 updates dropped); with a cap of 64 it drops updates. A translator must not trust the reported support. |
+| Amplification and mesh shaders | `test_host_translator_caps` `mesh` | **runs correctly** | `D3D12_MESH_SHADER_TIER_1` (enum value 10). An amplification shader passes a payload to two mesh groups through `DispatchMesh`; each draws half of a 4x4 target with a pixel shader: all 16 pixels correct. |
 
 No need is *blocked*, so no ADR is required by #671. The shaders are regenerated with
-`tests/conformance/test_d3dmetal_translator_caps/shaders/compile.sh` (same DXC release as below).
+`tests/conformance/test_host_translator_caps/shaders/compile.sh` (same DXC release as below).
 
 ## Unverified reports (not evidence)
 
@@ -189,7 +189,7 @@ synthetic workload that would turn it into evidence.
 
 ## Regenerating the shaders
 
-`tests/conformance/test_d3dmetal_gpu_limits/shaders/compile.sh` regenerates the committed
+`tests/conformance/test_host_gpu_limits/shaders/compile.sh` regenerates the committed
 headers with Microsoft's DXC release v1.9.2609 (`dxc_2026_09_29.zip`, SHA-256
 `ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1`, the same package the
 d3dmetal-harness records), running `bin/x64/dxc.exe` under a Wine loader.

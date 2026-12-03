@@ -152,7 +152,7 @@ int main(void) {
         return 2;
     }
     inspect_fn inspect = (inspect_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_inspect");
-    prepare_fn prepare = (prepare_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_prepare_for_d3dmetal");
+    prepare_fn prepare = (prepare_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_prepare_for_host");
     free_fn release = (free_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_free_buffer");
     if (!inspect || !prepare || !release) {
         fprintf(stderr, "FAIL: check_bridge: missing export\n");

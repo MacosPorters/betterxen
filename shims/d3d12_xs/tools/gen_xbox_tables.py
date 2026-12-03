@@ -40,7 +40,7 @@ FAMILIES = {
     "ID3D12Device11": ("ID3D12Device10", "Device"),
     "ID3D12Resource2": ("ID3D12Resource2", "Resource"),
     "ID3D12Heap1": ("ID3D12Heap", "Heap"),             # Mullion answers ID3D12Heap, not Heap1
-    "ID3D12Fence1": ("ID3D12Fence", "Fence"),          # D3DMetal answers ID3D12Fence, not Fence1
+    "ID3D12Fence1": ("ID3D12Fence", "Fence"),          # a host may answer ID3D12Fence, not Fence1
     "ID3D12DescriptorHeap": ("ID3D12DescriptorHeap", "DescriptorHeap"),
     "ID3D12RootSignature": ("ID3D12RootSignature", "RootSignature"),
     "ID3D12PipelineState": ("ID3D12PipelineState", "PipelineState"),

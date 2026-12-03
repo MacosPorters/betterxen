@@ -55,7 +55,7 @@ dll=$out/bx_shader_bridge.dll
 # slot must be a direct RVA owned by one of the expected names.
 "$objdump" -p "$dll" | python3 -I -c '
 import re, sys
-expected = {"bx_shader_inspect", "bx_shader_prepare_for_d3dmetal", "bx_shader_free_buffer"}
+expected = {"bx_shader_inspect", "bx_shader_prepare_for_host", "bx_shader_free_buffer"}
 # The Windows-provided system DLLs a Rust std cdylib imports; anything else is an error.
 allowed = {"kernel32.dll", "ntdll.dll", "bcryptprimitives.dll", "userenv.dll", "ws2_32.dll"}
 allowed_prefixes = ("api-ms-win-crt-", "api-ms-win-core-")

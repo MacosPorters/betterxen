@@ -17,8 +17,8 @@
  * The host call is ID3D12Device13::OpenExistingHeapFromAddress1(address, size) with a buffer placed
  * on the heap it returns. It takes the title's addresses as they are, whatever pool pages lie
  * behind them (a title maps pool pages to GPU addresses in any order). Whether the host has it is
- * found by trying it once on this layer's own memory, never by the host's name. D3DMetal 3.0
- * does not; Mullion does since its commit c34bbc3c0.
+ * found by trying it once on this layer's own memory, never by the host's name. Mullion has it
+ * since its commit c34bbc3c0.
  *
  * Two kinds of host buffer are made:
  *   - one of its own for each buffer the title places (bx_unified_buffer): the title's resource
@@ -32,9 +32,9 @@
  * A wrapped range is wrapped at the pages it shows at that moment: when the title maps other pages
  * there or releases them, xmem says so (bx_xmem_set_mapping_listener) and the buffer is dropped.
  *
- * BX_UNIFIED_MEMORY=1 turns this on where the host can do it. Off (the default until the target
- * build has been compared both ways), or on a host that cannot, every caller falls back to the
- * copy it made before, and says why in the `unified_memory` log event.
+ * On by default where the host can do it; BX_UNIFIED_MEMORY=0 turns it off. Off, or on a host
+ * that cannot, every caller falls back to the copy it made before, and says why in the
+ * `unified_memory` log event.
  */
 #include <windows.h>
 #include <d3d12.h>

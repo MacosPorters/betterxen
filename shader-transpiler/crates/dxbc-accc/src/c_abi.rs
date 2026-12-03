@@ -1,7 +1,7 @@
 //! C ABI entry points from `abi/include/bx_shader_bridge.h`.
 //!
 //! `bx_shader_inspect` classifies a blob and fills `bx_shader_inspection_t`
-//! without logging or retaining chunk lists. `bx_shader_prepare_for_d3dmetal`
+//! without logging or retaining chunk lists. `bx_shader_prepare_for_host`
 //! copies `container_size` bytes when the container has a `DXIL` program
 //! header, even if an `FSPX` table in the same container is malformed. An
 //! empty `DXIL` chunk is `BX_SHADER_ERR_INVALID_BLOB`. It returns
@@ -369,7 +369,7 @@ pub unsafe extern "C" fn bx_shader_inspect(
 /// When `in_bytes` is non-null it must be readable for `in_len` bytes.
 /// `out_bytes` and `out_len` must both be non-null and writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bx_shader_prepare_for_d3dmetal(
+pub unsafe extern "C" fn bx_shader_prepare_for_host(
     in_bytes: *const u8,
     in_len: usize,
     out_bytes: *mut *mut u8,
@@ -406,7 +406,7 @@ fn free_buffer(ptr: *mut u8, len: usize) {
     unsafe { dealloc(ptr, layout) };
 }
 
-/// Free a buffer allocated by [`bx_shader_prepare_for_d3dmetal`].
+/// Free a buffer allocated by [`bx_shader_prepare_for_host`].
 ///
 /// A null `ptr` or a `len` of 0 is a no-op. `len` must be the length returned
 /// in `out_len` for that pointer. The allocation uses alignment 1.
@@ -414,7 +414,7 @@ fn free_buffer(ptr: *mut u8, len: usize) {
 /// # Safety
 ///
 /// When `ptr` is non-null and `len` is non-zero, `ptr` must have been returned
-/// by [`bx_shader_prepare_for_d3dmetal`] and `len` must be the matching length.
+/// by [`bx_shader_prepare_for_host`] and `len` must be the matching length.
 /// The pointer must not be freed twice.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bx_shader_free_buffer(ptr: *mut u8, len: usize) {

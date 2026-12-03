@@ -110,8 +110,8 @@ void put_fourcc(char* dst, const uint8_t* src) {
  * so the M2 shader-format gate can tell DXIL from other payloads. Nothing is modified or copied.
  *
  * Returns false when a non-empty DXBC container is malformed or has no shader program chunk
- * (DXIL/SHEX/SHDR), so we return E_INVALIDARG instead of forwarding a container that crashes
- * D3DMetal 3.0.
+ * (DXIL/SHEX/SHDR), so we return E_INVALIDARG instead of forwarding a container that has
+ * crashed a host.
  */
 bool log_shader(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& code) {
     if (!code.pShaderBytecode || code.BytecodeLength == 0) {
@@ -458,7 +458,7 @@ constexpr size_t record_size() {
 /* The title's stream uses the GDK's subobject numbering (d3d12_xs.h). It matches the PC SDK's
  * up to VIEW_INSTANCING (22) and then differs: the GDK has AS = 23 and MS = 24, then five
  * Xbox-only subobjects at 25..29, where the PC SDK has AS = 24 and MS = 25. A stream is read
- * with the GDK's numbers and handed to D3DMetal with the host's. */
+ * with the GDK's numbers and handed to the host with the host's. */
 enum : uint32_t {
     kXboxSubobjectAS = 23,
     kXboxSubobjectMS = 24,
@@ -662,7 +662,7 @@ HRESULT STDMETHODCALLTYPE BxDeviceProxy::CreatePipelineState(const D3D12_PIPELIN
     }
 
     /* M2 shader format gate (#576): the stream form classifies its stages like the desc forms,
-     * so an ACCC-only container is refused instead of reaching D3DMetal unparsed. */
+     * so an ACCC-only container is refused instead of reaching the host unparsed. */
     std::vector<uint8_t> stream;
     std::vector<size_t> offsets;
     std::vector<const char*> names;

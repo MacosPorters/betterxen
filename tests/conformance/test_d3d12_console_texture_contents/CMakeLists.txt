@@ -1,4 +1,4 @@
-# Texture contents in title memory reach a translated draw (#745). Needs D3DMetal,
+# Texture contents in title memory reach a translated draw (#745). Needs Mullion,
 # bx_shader_bridge.dll and the GDK's PC dxcompiler.dll beside the shims (bx-cli run
 # --gdk-libraries); skips without them.
 #

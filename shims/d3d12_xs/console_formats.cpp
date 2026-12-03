@@ -40,8 +40,8 @@ void bx_note_console_format(DXGI_FORMAT format, const char* where) {
 
 /* The console allows D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL together with ALLOW_UNORDERED_ACCESS,
  * and a title writes the depth plane from a compute shader through an R32_FLOAT unordered-access
- * view. PC Direct3D 12 forbids the combination. D3DMetal accepts the resource, answers the view
- * with a Metal texture view that Metal refuses ("texture view pixelFormat
+ * view. PC Direct3D 12 forbids the combination. A layer on Metal that accepts the resource answers the
+ * view with a Metal texture view that Metal refuses ("texture view pixelFormat
  * (MTLPixelFormatDepth32Float) not castable"), and Metal aborts the process.
  *
  * Until that write path is emulated, such a descriptor gets a null view of the same description

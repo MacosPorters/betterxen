@@ -38,7 +38,7 @@
 //! size and stage metadata but does not classify as executable `DXIL`.
 //!
 //! The C entry points in [`c_abi`] match `abi/include/bx_shader_bridge.h`.
-//! `bx_shader_inspect` fills the C struct without logging. `bx_shader_prepare_for_d3dmetal`
+//! `bx_shader_inspect` fills the C struct without logging. `bx_shader_prepare_for_host`
 //! copies `container_size` bytes when an executable `DXIL` chunk is present,
 //! including when an accompanying `FSPX` table is malformed, and logs only an
 //! ACCC-only `BX_SHADER_ERR_UNSUPPORTED` result. `bx_shader_translate_pair`
@@ -55,7 +55,7 @@ pub use c_abi::{
     BX_SHADER_ERR_UNSUPPORTED, BX_SHADER_OK, BxShaderComputeTranslation, BxShaderInspection,
     BxShaderPairTranslation, BxShaderRootLayout, BxShaderRootParameter, bx_shader_free_buffer,
     bx_shader_free_compute_translation, bx_shader_free_pair_translation, bx_shader_inspect,
-    bx_shader_prepare_for_d3dmetal, bx_shader_translate_compute_rooted, bx_shader_translate_pair,
+    bx_shader_prepare_for_host, bx_shader_translate_compute_rooted, bx_shader_translate_pair,
     bx_shader_translate_pair_rooted,
 };
 pub use fspx::{FSPX_MAX_SECTIONS, FspxCodeBounds, FspxInfo, FspxSection, FspxStageConfig};
@@ -1412,7 +1412,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
         assert!(out_ptr.is_null());
@@ -1484,7 +1484,7 @@ mod tests {
         let mut out_ptr: *mut u8 = ptr_sentinel();
         let mut out_len = 99usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_OK);
         assert_eq!(out_len, 88);
@@ -1518,7 +1518,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 99usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
         assert!(out_ptr.is_null());
@@ -1560,7 +1560,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 7usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
         assert!(out_ptr.is_null());
@@ -1579,7 +1579,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 7usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(b"nope".as_ptr(), 4, &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(b"nope".as_ptr(), 4, &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
         assert!(out_ptr.is_null());
@@ -1591,7 +1591,7 @@ mod tests {
         );
         assert_eq!(
             unsafe {
-                bx_shader_prepare_for_d3dmetal(
+                bx_shader_prepare_for_host(
                     std::ptr::null(),
                     0,
                     std::ptr::null_mut(),
@@ -1615,7 +1615,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 0usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_OK);
         assert_eq!(out_len, container_size);
@@ -1654,7 +1654,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 1usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_OK);
         assert_eq!(out_len, container_size);
@@ -1702,7 +1702,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
         assert!(out_ptr.is_null());
@@ -1724,7 +1724,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
         assert!(out_ptr.is_null());
@@ -1774,7 +1774,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 3usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
         assert!(out_ptr.is_null());
@@ -1813,7 +1813,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
         assert!(out_ptr.is_null());
@@ -1844,7 +1844,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
         assert!(out_ptr.is_null());
@@ -1873,7 +1873,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
         assert!(out_ptr.is_null());
@@ -1949,7 +1949,7 @@ mod tests {
         let mut out_ptr = ptr_sentinel();
         let mut out_len = 8usize;
         let status = unsafe {
-            bx_shader_prepare_for_d3dmetal(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
+            bx_shader_prepare_for_host(blob.as_ptr(), blob.len(), &mut out_ptr, &mut out_len)
         };
         assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
         assert!(out_ptr.is_null());

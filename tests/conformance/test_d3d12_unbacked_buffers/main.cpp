@@ -6,7 +6,7 @@
  * index and vertex data that lives in plain title memory, with no Direct3D resource created for
  * it. BetterXen gives such memory a host buffer when it is bound (drawing from it is covered by
  * test_d3d12_title_memory_geometry). When it cannot, because the address is not readable memory,
- * the address must still not be passed through: it is not a host address, and D3DMetal
+ * the address must still not be passed through: it is not a host address, and a host
  * dereferences the buffer it fails to find (a null read inside IASetIndexBuffer). The binding is
  * then left empty (Direct3D 12 defines a null binding) and the call is logged as unimplemented.
  *

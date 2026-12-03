@@ -19,8 +19,8 @@ bool bx_title_memory_present(uint64_t address, uint64_t size, bool write = false
 uint64_t bx_title_memory_readable_extent(uint64_t address, uint64_t limit);
 
 // Bytes d3d12_xs moves between title memory and host resources, one counter per path. They show
-// what a copy-free path would save (#473 found D3DMetal cannot wrap title memory, so every byte the
-// GPU reads from it goes through one of these).
+// what the copy-free path saves (unified_memory.h): on a host that cannot wrap title memory, or
+// for a range it cannot share, every byte the GPU reads from it goes through one of these).
 enum class BxTitleCopy : unsigned {
     ShadowCreate,   // a placed or bound buffer's host copy, filled once when it is made
     BoundRefresh,   // VB/IB/root ranges bound from title memory, copied again at every submit

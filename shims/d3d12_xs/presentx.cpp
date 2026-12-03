@@ -299,7 +299,7 @@ void BxPresentSwapChain::destroy() {
         /*
          * The count the host's Release returned. Non-zero means something else still references
          * the swapchain: back buffers or host pointers the caller holds, or the host itself
-         * (see docs/research/d3dmetal-swapchain-references.md). It is reported, never "fixed up"
+         * It is reported, never "fixed up"
          * by releasing references this object does not own.
          */
         char detail[96];

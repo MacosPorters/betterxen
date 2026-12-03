@@ -18,7 +18,7 @@ The gate needs a classifier that guest pipeline creation actually reaches, plus 
   - the `SFI0` feature flags (`D3D_SHADER_FEATURE_*` values from DirectX-Headers `d3dcommon.h`);
   - the `PSV0` wave lane range.
 - **Decisions:**
-  - **DXIL and dual containers:** go to the host as the bridge's prepared copy (`bx_shader_prepare_for_d3dmetal`).
+  - **DXIL and dual containers:** go to the host as the bridge's prepared copy (`bx_shader_prepare_for_host`).
   - **ACCC-only containers:** are refused with `E_NOTIMPL` before the host device is called.
   - **Legacy DXBC and unclassifiable input:** pass unchanged.
   - **A missing bridge:** is logged once (`shader_bridge_missing`). Shaders then pass unclassified, except that a container with an `ACCC` chunk and no `DXIL` chunk is still refused with `E_NOTIMPL`, found by a bounds-checked chunk scan, because D3DMetal crashes on it. The bridge is loaded only by full path from `d3d12_xs.dll`'s own directory.

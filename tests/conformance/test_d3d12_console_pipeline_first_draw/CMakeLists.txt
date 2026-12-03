@@ -1,4 +1,4 @@
-# Console pipelines translated at first draw (#720). Needs D3DMetal, bx_shader_bridge.dll and the
+# Console pipelines translated at first draw (#720). Needs Mullion, bx_shader_bridge.dll and the
 # GDK's PC dxcompiler.dll beside the shims (bx-cli run --gdk-libraries); skips without them.
 add_executable(test_d3d12_console_pipeline_first_draw main.cpp)
 target_compile_definitions(test_d3d12_console_pipeline_first_draw PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)

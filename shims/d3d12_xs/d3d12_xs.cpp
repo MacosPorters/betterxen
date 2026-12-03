@@ -10,7 +10,7 @@
 
 /*
  * Track C (M1-C1, #414): Xbox Series D3D12 entry points over the host's d3d12.dll
- * (Wine's d3d12.dll, which CrossOver backs with D3DMetal or another translation layer).
+ * (Wine's d3d12.dll, which the bottle backs with Mullion, ADR 0012).
  *
  * D3D12XboxCreateDevice creates a host device with D3D12CreateDevice and returns an
  * auto-logging COM proxy around it (see proxy.h). Root signature serialization and
@@ -58,8 +58,7 @@ void log_serialize_failure(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc, HRES
 
 // A host that checks shader container hashes, as Windows does, refuses the unsigned DXIL this
 // layer's translator produces. Direct3D 12 defines one way to have such shaders taken: experimental
-// shader models (D3D12ExperimentalShaderModels), enabled before a device exists. D3DMetal takes
-// unsigned shaders either way. Asked once, before the first host device; the answer is logged.
+// shader models (D3D12ExperimentalShaderModels), enabled before a device exists. Asked once, before the first host device; the answer is logged.
 // BX_D3D12_EXPERIMENTAL=0 skips the call.
 void enable_unsigned_shaders(HMODULE d3d12) {
     static std::atomic<bool> asked{false};
@@ -200,7 +199,7 @@ HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID r
         bx_log_emit(*ppv ? BX_LOG_INFO : BX_LOG_ERROR, "d3d12_xs", "xbox_layout",
                     *ppv ? "device=xbox_function_tables"
                          : "device=refused: the host device lacks the interface the Xbox device table forwards to "
-                           "(the D3DMetal backend provides it)");
+                           "(a layer that answers the Xbox interface IDs provides it)");
         return *ppv ? S_OK : failure;
     }
     hr = proxy->QueryInterface(riid, ppv);

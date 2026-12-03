@@ -73,8 +73,7 @@ void* bx_xbox_wrap(REFIID riid, void* host, HRESULT* failure = nullptr);
 /* The interface to ask a host object for when a title names `riid`: the PC interface the Xbox
    table for `riid` forwards to, or `riid` itself when no table answers it. A title names Xbox
    interface IDs, some of which no PC interface has (the command lists from
-   ID3D12GraphicsCommandList4 on); D3DMetal answers those, a host that knows only the PC IDs
-   returns E_NOINTERFACE. */
+   ID3D12GraphicsCommandList4 on); a host that knows only the PC IDs returns E_NOINTERFACE. */
 REFIID bx_xbox_host_riid(REFIID riid);
 
 /* After a (REFIID, void**) creation call: wraps a successful result. */
@@ -218,7 +217,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_wait_frame_event_x(void* self, UINT typ
 
 /*
  * Title memory and host objects (ADR 0009). Everything that maps title-visible GPU memory to
- * host objects goes through these functions, so the backend behind them (D3DMetal today) can be
+ * host objects goes through these functions, so the layer behind them can be
  * replaced on its own: title descriptor handles to host handles (descriptor_heaps.cpp) and title
  * GPU addresses to host addresses (placed_x.cpp). Unknown values pass through unchanged.
  */

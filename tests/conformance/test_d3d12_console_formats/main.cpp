@@ -10,7 +10,7 @@
  * creates unordered-access views on depth-stencil textures (the console allows
  * ALLOW_DEPTH_STENCIL together with ALLOW_UNORDERED_ACCESS; PC Direct3D 12 does not).
  *
- * On a host that does not know them (D3DMetal), either makes Metal abort the process, so the
+ * On a host on Metal that does not know them, either makes Metal abort the process, so the
  * failure mode of this test without the fix is that the process dies at the first such call and
  * the runner sees a non-zero exit with no PASS line.
  *

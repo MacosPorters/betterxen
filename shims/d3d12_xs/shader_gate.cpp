@@ -70,7 +70,7 @@ BOOL CALLBACK load_bridge(PINIT_ONCE, PVOID, PVOID*) {
     }
     if (module) {
         g_bridge.inspect = proc<InspectFn>(module, "bx_shader_inspect");
-        g_bridge.prepare = proc<PrepareFn>(module, "bx_shader_prepare_for_d3dmetal");
+        g_bridge.prepare = proc<PrepareFn>(module, "bx_shader_prepare_for_host");
         g_bridge.release = proc<FreeFn>(module, "bx_shader_free_buffer");
     }
     if (!g_bridge.inspect || !g_bridge.prepare || !g_bridge.release) {

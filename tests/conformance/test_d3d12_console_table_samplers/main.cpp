@@ -523,7 +523,7 @@ int main() {
     // Submits the list again and checks each draw's colour. The second submission finds both
     // host sampler slots already holding the sampler their entry names, so submission leaves
     // them alone (an earlier submission may still read them). Not checked: a list submitted again
-    // after the title changed a sampler entry in its own memory. On D3DMetal such a list keeps the
+    // after the title changed a sampler entry in its own memory. On a layer on Metal such a list keeps the
     // sampler of its first submission whether or not the slot is written again.
     auto resubmit = [&](UINT64 value, bool second_wraps, const char* what) {
         slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);

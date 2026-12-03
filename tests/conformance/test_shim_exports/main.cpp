@@ -35,7 +35,7 @@ static const ShimExpectation kChecks[] = {
     {"ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll", "CreateWindowExA"},
     /* The 17th shipped DLL: the Rust-built bridge from abi/defs/bx_shader_bridge.def. */
     {"bx_shader_bridge.dll", "bx_shader_inspect"},
-    {"bx_shader_bridge.dll", "bx_shader_prepare_for_d3dmetal"},
+    {"bx_shader_bridge.dll", "bx_shader_prepare_for_host"},
     {"bx_shader_bridge.dll", "bx_shader_free_buffer"},
     {"bx_shader_bridge.dll", "bx_shader_translate_pair"},
     {"bx_shader_bridge.dll", "bx_shader_free_pair_translation"},

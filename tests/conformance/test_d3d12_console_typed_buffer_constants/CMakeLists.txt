@@ -1,6 +1,6 @@
 # A console shader reads, as a constant buffer, a typed buffer view made by
 # CreatePlacedRawShaderResourceViewX whose first element is not at byte 0. Needs
-# D3DMetal, bx_shader_bridge.dll and the GDK's PC dxcompiler.dll beside the shims (bx-cli run
+# Mullion, bx_shader_bridge.dll and the GDK's PC dxcompiler.dll beside the shims (bx-cli run
 # --gdk-libraries); skips without them.
 add_executable(test_d3d12_console_typed_buffer_constants main.cpp)
 target_compile_definitions(test_d3d12_console_typed_buffer_constants PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)

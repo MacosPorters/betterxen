@@ -76,7 +76,7 @@ struct BxPresentDesc {
  * reports it has not been removed, it logs and deliberately leaks what pending GPU work may
  * still touch (swapchain, fence, event, host queue) and releases its queue proxy reference.
  * After device removal everything is released. Time spent inside the host's own Release is not bounded: on the
- * wined3d/vkd3d path (not D3DMetal) an intermittent stall in it was observed.
+ * wined3d/vkd3d path an intermittent stall in it was observed.
  */
 struct IBxPresentSwapChain : public IUnknown {
     /* Same rules as IDXGISwapChain::GetBuffer. The caller owns the returned reference. */
@@ -103,7 +103,7 @@ struct IBxPresentSwapChain : public IUnknown {
      * The bridge itself returns DXGI_ERROR_INVALID_CALL, without calling the host, for a
      * sync_interval above 4, for any flag (none is supported, including DXGI_PRESENT_TEST),
      * once the window is destroyed, and when Present or WaitForIdle is re-entered on a thread
-     * already inside one of them. D3DMetal 3.0 was observed to answer S_OK to the first three.
+     * already inside one of them. A host was observed to answer S_OK to the first three.
      */
     virtual HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) = 0;
     /*

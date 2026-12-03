@@ -1,4 +1,4 @@
-# A console pipeline reading a root-constants parameter is drawn (#744). Needs D3DMetal,
+# A console pipeline reading a root-constants parameter is drawn (#744). Needs Mullion,
 # bx_shader_bridge.dll and the GDK's PC dxcompiler.dll beside the shims (bx-cli run
 # --gdk-libraries); skips without them.
 add_executable(test_d3d12_console_root_constants main.cpp)

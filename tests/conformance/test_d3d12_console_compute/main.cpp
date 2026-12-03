@@ -15,7 +15,7 @@
  *      CopyDescriptorsSimple and a title-side 32-byte memcpy executes image_store and fills a 16x16
  *      R8G8B8A8_UNORM texture with the expected (x/16, y/16, 0.5, 1.0) gradient;
  *   5. LDS (ds_write_b32 / s_barrier / ds_read_b32), cross-half Wave64 (v_readlane_b32 lane 33),
- *      and buffer atomics (buffer_atomic_add ... glc) produce bit-exact output on D3DMetal;
+ *      and buffer atomics (buffer_atomic_add ... glc) produce bit-exact output on the host;
  *   6. An untranslatable compute shader is accepted at CreateComputePipelineStateX and skipped at
  *      Dispatch without crashing, logging the refusal reason.
  *   9. A table UAV of a depth-stencil texture (console-only combination) resolves to the null view

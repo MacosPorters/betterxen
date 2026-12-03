@@ -1,5 +1,5 @@
 /*
- * #671: what D3DMetal does with the features translated console shaders need. Each check
+ * #671: what the host layer does with the features translated console shaders need. Each check
  * ends in one result line, "RESULT: <check> runs-correctly | workaround | blocked", with the
  * observations it rests on:
  *
@@ -10,14 +10,14 @@
  *                   routes over a 64-thread group, through groupshared memory and through the
  *                   host's own wave operations merged across waves (ballot, prefix sum, read
  *                   lane, active sum). workaround when a route gives the 64-lane answers; the
- *                   [WaveSize(64)] attribute itself is measured by test_d3dmetal_gpu_limits.
- *   3. atomic64     Measured by test_d3dmetal_gpu_limits (typed 64-bit atomics, lock emulation);
+ *                   [WaveSize(64)] attribute itself is measured by test_host_gpu_limits.
+ *   3. atomic64     Measured by test_host_gpu_limits (typed 64-bit atomics, lock emulation);
  *                   not repeated here.
  *   4. mesh         Amplification -> mesh -> pixel into a 4x4 target: the reported mesh shader
  *                   tier, pipeline creation, and every pixel's value.
  *
  * Talks to the host d3d12.dll directly (no BetterXen shim in the path), so under
- * CrossOver/Wine with D3DMetal it measures D3DMetal. Expected values are computed here on
+ * CrossOver/Wine with Mullion it measures Mullion. Expected values are computed here on
  * the CPU from the public HLSL/D3D12 semantics, never by the GPU.
  *
  * A check whose result is not runs-correctly is an observation, not a failure: the test exits
@@ -747,7 +747,7 @@ int main() {
 
     check_heap_index(g);
     check_wave64(g);
-    std::printf("RESULT: atomic64 see-test_d3dmetal_gpu_limits (typed 64-bit atomics and their lock emulation are measured there)\n");
+    std::printf("RESULT: atomic64 see-test_host_gpu_limits (typed 64-bit atomics and their lock emulation are measured there)\n");
     check_mesh(g);
     if (g.lost) require(false, "GPU work must finish and the device must stay alive");
 

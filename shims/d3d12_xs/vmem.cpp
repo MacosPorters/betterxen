@@ -74,7 +74,7 @@ struct Record {
     uint64_t config_generation = 0;
     bx_xmem_region_info_t region{};
     /* Diagnostic mirror of the external xmem charges for live host heaps.
-       D3DMetal keeps freed memory in its own pool, so this counts live heaps
+       A host may keep freed memory in its own pool, so this counts live heaps
        only: charge on create, credit on the final Release. It does not assume
        the OS reclaimed the pages. xmem's external_bytes is authoritative. */
     uint64_t charged_private_bytes = 0;
@@ -213,7 +213,7 @@ public:
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = InterlockedDecrement(&refs_);
         if (left == 0) {
-            /* Final Release of a live heap. D3DMetal may pool the pages after this,
+            /* Final Release of a live heap. The host may pool the pages after this,
                so the budget credit is the live-heap count, not a physical-memory drop. */
             if (host1_) {
                 host1_->Release();

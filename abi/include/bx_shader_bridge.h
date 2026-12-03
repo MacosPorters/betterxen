@@ -12,12 +12,12 @@ extern "C" {
  * C ABI contract between Track C (d3d12_xs.dll) and Track D (shader-transpiler).
  * Used at Create*PipelineState / CreateStateObject time to inspect shader blobs
  * (DXBC+DXIL vs DXBC+ACCC/FSPX RDNA2 ISA) and translate console-compiled shaders
- * into D3DMetal-consumable DXIL (or report unsupported forms cleanly).
+ * into DXIL the host Direct3D 12 layer can consume (or report unsupported forms cleanly).
  */
 
 typedef enum bx_shader_kind {
     BX_SHADER_UNKNOWN       = 0,
-    BX_SHADER_DXBC_DXIL     = 1, /* Standard DXIL inside DXBC container (fast path to D3DMetal) */
+    BX_SHADER_DXBC_DXIL     = 1, /* Standard DXIL inside DXBC container (fast path to the host) */
     BX_SHADER_DXBC_LEGACY   = 2, /* Legacy SM5 SHDR/SHEX inside DXBC */
     BX_SHADER_DXBC_ACCC     = 3, /* Console-compiled AMD RDNA2 (ACCC / FSPX) without DXIL */
     BX_SHADER_DXBC_DUAL     = 4  /* Contains both DXIL and ACCC chunks */
@@ -64,10 +64,10 @@ bx_shader_status_t bx_shader_inspect(
 );
 
 /*
- * Convert an incoming console shader blob into a D3DMetal-compatible DXBC/DXIL blob.
+ * Convert an incoming console shader blob into a DXBC/DXIL blob the host can consume.
  * On BX_SHADER_OK, caller must free `*out_bytes` with `bx_shader_free_buffer`.
  */
-bx_shader_status_t bx_shader_prepare_for_d3dmetal(
+bx_shader_status_t bx_shader_prepare_for_host(
     const uint8_t* in_bytes,
     size_t in_len,
     uint8_t** out_bytes,
