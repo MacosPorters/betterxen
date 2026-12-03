@@ -25,11 +25,34 @@ std::atomic_flag g_crash_logged{};
 std::atomic<bool> g_crash_in_flight{false};
 std::atomic<uint64_t> g_clwb_traps{0};
 std::atomic<uint32_t> g_breakpoint_records{0};
+std::atomic<uint32_t> g_fatal_records{0};
 
 // Breakpoint and assertion-failure records per process, so a guest that uses int3 on purpose
 // cannot flood the log.
 constexpr uint32_t kMaxBreakpointRecords = 16;
 constexpr DWORD kStatusAssertionFailure = 0xC0000420;
+// Exceptions that end the process when nothing handles them, and that no handler of this layer
+// resumes: each is recorded first-chance (fatal_exception), at most kMaxFatalRecords per process.
+// Wine exits the process with the low byte of the code, so an unhandled integer division by zero
+// is exit status 148 (0x94) with nothing else in the log.
+constexpr uint32_t kMaxFatalRecords = 16;
+bool is_fatal_class(DWORD code) {
+    switch (code) {
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_INT_OVERFLOW:
+    case EXCEPTION_STACK_OVERFLOW:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_IN_PAGE_ERROR:
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
+    case EXCEPTION_FLT_DIVIDE_BY_ZERO:
+    case EXCEPTION_FLT_INVALID_OPERATION:
+    case EXCEPTION_DATATYPE_MISALIGNMENT:
+    case 0xC0000409:   // STATUS_STACK_BUFFER_OVERRUN (__fastfail)
+        return true;
+    default:
+        return false;
+    }
+}
 
 // Other AMD-only instructions Rosetta 2 (and Intel CPUs) raise #UD on. Their
 // counts reach the JSONL trace only: the frozen .def has no export for them.
@@ -538,6 +561,71 @@ void log_breakpoint(const EXCEPTION_RECORD& record) {
     if (length > 0 && length < static_cast<int>(sizeof(line))) {
         write_log_line(line, static_cast<size_t>(length));
     }
+    SetLastError(last_error);
+}
+
+/* Names the image an address lies in: its file name and base, or "?" and 0. */
+uintptr_t image_of(const void* address, char* module, size_t size) {
+    MEMORY_BASIC_INFORMATION region{};
+    std::snprintf(module, size, "?");
+    if (!VirtualQuery(address, &region, sizeof(region)) || region.Type != MEM_IMAGE) return 0;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(region.AllocationBase);
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(reinterpret_cast<HMODULE>(base), path, MAX_PATH);
+    if (length > 0 && length < MAX_PATH) {
+        const wchar_t* slash = std::wcsrchr(path, L'\\');
+        if (WideCharToMultiByte(CP_UTF8, 0, slash ? slash + 1 : path, -1, module, static_cast<int>(size), nullptr,
+                                nullptr) == 0) {
+            std::snprintf(module, size, "?");
+        }
+    }
+    return base;
+}
+
+// A first-chance exception of a kind that ends the process when unhandled (is_fatal_class): the
+// faulting instruction as module+rva, the integer registers a division or a bounds check reads,
+// and the first return addresses into images found in the 64 stack slots above rsp (a scan, not
+// an unwind: a slot may be stale). The guest may still handle it; handling is left unchanged.
+void log_fatal_exception(const EXCEPTION_POINTERS& ep) {
+    if (g_fatal_records.load(std::memory_order_relaxed) >= kMaxFatalRecords) return;
+    const uint32_t index = g_fatal_records.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (index > kMaxFatalRecords) return;
+    const DWORD last_error = GetLastError();
+    const EXCEPTION_RECORD& record = *ep.ExceptionRecord;
+    const CONTEXT& c = *ep.ContextRecord;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(record.ExceptionAddress);
+    char module[MAX_PATH];
+    const uintptr_t base = image_of(record.ExceptionAddress, module, sizeof(module));
+    char callers[512] = "";
+    size_t used = 0;
+    unsigned found = 0;
+    const uintptr_t* stack = reinterpret_cast<const uintptr_t*>(c.Rsp);
+    for (unsigned slot = 0; slot < 64 && found < 6; ++slot) {
+        uintptr_t value = 0;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), stack + slot, &value, sizeof(value), &got) || got != sizeof(value)) break;
+        char name[MAX_PATH];
+        const uintptr_t at = image_of(reinterpret_cast<const void*>(value), name, sizeof(name));
+        if (!at) continue;
+        const int n = std::snprintf(callers + used, sizeof(callers) - used, "%s%s+%llx", found ? " < " : "", name,
+                                    static_cast<unsigned long long>(value - at));
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(callers) - used) break;
+        used += static_cast<size_t>(n);
+        ++found;
+    }
+    char line[1400];
+    const int length = std::snprintf(
+        line, sizeof(line),
+        "{\"ts_ms\":%llu,\"tid\":%lu,\"level\":\"WARN\",\"sub\":\"runtime_veh\",\"event\":\"fatal_exception\","
+        "\"detail\":\"exception 0x%08lx at %s+%llx (0x%016llx) rax=0x%llx rcx=0x%llx rdx=0x%llx r8=0x%llx r9=0x%llx "
+        "rsp=0x%llx; stack: %s; record %u of %u\"}\n",
+        static_cast<unsigned long long>(GetTickCount64()), GetCurrentThreadId(), record.ExceptionCode, module,
+        static_cast<unsigned long long>(base ? address - base : address), static_cast<unsigned long long>(address),
+        static_cast<unsigned long long>(c.Rax), static_cast<unsigned long long>(c.Rcx),
+        static_cast<unsigned long long>(c.Rdx), static_cast<unsigned long long>(c.R8),
+        static_cast<unsigned long long>(c.R9), static_cast<unsigned long long>(c.Rsp), callers, index,
+        kMaxFatalRecords);
+    if (length > 0 && length < static_cast<int>(sizeof(line))) write_log_line(line, static_cast<size_t>(length));
     SetLastError(last_error);
 }
 
@@ -1478,6 +1566,10 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
     if (code == EXCEPTION_BREAKPOINT || code == kStatusAssertionFailure) {
         log_breakpoint(*ep->ExceptionRecord);
         if (code == EXCEPTION_BREAKPOINT && continue_assert(ep)) return EXCEPTION_CONTINUE_EXECUTION;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (is_fatal_class(code)) {
+        log_fatal_exception(*ep);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION) {
