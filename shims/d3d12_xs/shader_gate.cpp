@@ -328,6 +328,14 @@ HRESULT BxShaderGate::admit(const char* pso_kind, const char* stage, const D3D12
     return hr;
 }
 
+/* A DXBC container with an ACCC tag and no DXIL chunk that fits. Any ACCC tag counts; only a DXIL
+ * chunk that fits counts as DXIL, so doubt refuses. */
+static bool accc_without_dxil(const uint8_t* bytes, size_t len) {
+    uint32_t size = 0;
+    const bool dxbc = len >= 4 && std::memcmp(bytes, "DXBC", 4) == 0;
+    return dxbc && has_chunk_tag(bytes, len, "ACCC") && !find_chunk(bytes, len, "DXIL", &size);
+}
+
 HRESULT BxShaderGate::decide(const char* pso_kind, const char* stage, const D3D12_SHADER_BYTECODE& in,
                              D3D12_SHADER_BYTECODE& out) {
     const auto* bytes = static_cast<const uint8_t*>(in.pShaderBytecode);
@@ -336,10 +344,7 @@ HRESULT BxShaderGate::decide(const char* pso_kind, const char* stage, const D3D1
     const Bridge* b = bridge();
     if (!b) {
         /* No classifier: still keep ACCC-only containers away from the host (#478 review). */
-        /* Any ACCC tag counts; only a DXIL chunk that fits counts as DXIL, so doubt refuses. */
-        uint32_t size = 0;
-        const bool dxbc = len >= 4 && std::memcmp(bytes, "DXBC", 4) == 0;
-        if (dxbc && has_chunk_tag(bytes, len, "ACCC") && !find_chunk(bytes, len, "DXIL", &size)) {
+        if (accc_without_dxil(bytes, len)) {
             log_gate(pso_kind, stage, len, nullptr, nullptr, "reject_accc_only_unclassified", E_NOTIMPL);
             return E_NOTIMPL;
         }
@@ -348,7 +353,13 @@ HRESULT BxShaderGate::decide(const char* pso_kind, const char* stage, const D3D1
     }
     bx_shader_inspection_t info{};
     if (b->inspect(bytes, len, &info) != BX_SHADER_OK) {
-        /* Not a container the bridge understands; the host keeps its own validation. */
+        /* Not a container the bridge understands. Console code with no DXIL is still refused, as
+         * without a bridge: no PC host can compile it, and a host's converter may fault on it
+         * instead of returning an error (#800). Anything else keeps the host's own validation. */
+        if (accc_without_dxil(bytes, len)) {
+            log_gate(pso_kind, stage, len, nullptr, nullptr, "reject_accc_only_uninspected", E_NOTIMPL);
+            return E_NOTIMPL;
+        }
         log_gate(pso_kind, stage, len, nullptr, nullptr, "pass_uninspected", S_OK);
         return S_OK;
     }

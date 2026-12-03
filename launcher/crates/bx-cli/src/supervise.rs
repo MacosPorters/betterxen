@@ -4,8 +4,11 @@
 //! The `wineserver` is stopped only after a timeout or signal, never after a normal exit,
 //! because it ends every program in that bottle or prefix, not only this run's.
 //!
-//! A stop sends SIGTERM and waits out a grace period before SIGKILL (#823). A guest that exits
-//! on SIGTERM is not killed: SIGKILL of a GPU-stalled guest can leave Wine stuck exiting
+//! A stop first asks: when the guest was given a stop-request file (`BX_STOP_FILE`), that file is
+//! created and the guest gets [`STOP_REQUEST_WAIT`] to end itself. `d3d12_xs` then drains its GPU
+//! queues and ends the process with no GPU work left. Only a guest still live after that gets
+//! signals (#823). A stop then sends SIGTERM and waits out a grace period before SIGKILL. A guest
+//! that exits on SIGTERM is not killed: SIGKILL of a GPU-stalled guest can leave Wine stuck exiting
 //! (`ps` state containing `E`) and holding wired GPU memory until reboot. `bx-cli run` refuses
 //! to start while such a process is already there.
 
@@ -21,6 +24,9 @@ const POLL: Duration = Duration::from_millis(50);
 /// A guest that exits in this window is left alone. Unit tests pass a shorter grace.
 const GRACE: Duration = Duration::from_secs(5);
 const SERVER_WAIT: Duration = Duration::from_secs(15);
+/// How long a guest that was asked to stop (#823) has to end itself before it gets signals.
+/// `d3d12_xs` gives submissions in progress 5 s and its queues 10 s to drain.
+pub const STOP_REQUEST_WAIT: Duration = Duration::from_secs(20);
 
 /// Signals that stop the run: the guest group is terminated and the environment cleaned up.
 /// SIGQUIT (Ctrl-\) is included so it cannot kill `bx-cli` and leave the guest running (#461).
@@ -160,6 +166,29 @@ pub fn supervise(
     supervise_with(command, timeout, signal, take_suspend_request, suspend_self)
 }
 
+/// [`supervise`] for a guest that was given `stop_file` as its stop-request file: a stop creates
+/// that file and waits up to [`STOP_REQUEST_WAIT`] for the guest to end itself before signalling
+/// it (#823).
+pub fn supervise_requesting(
+    command: Command,
+    timeout: Option<Duration>,
+    signal: impl Fn() -> i32,
+    stop_file: &Path,
+) -> std::io::Result<Outcome> {
+    supervise_stopping(
+        command,
+        timeout,
+        signal,
+        take_suspend_request,
+        suspend_self,
+        Stopping {
+            request: Some((stop_file, STOP_REQUEST_WAIT)),
+            grace: GRACE,
+        },
+        |_| {},
+    )
+}
+
 /// [`supervise`] with the suspend request and the self-stop injected, so tests can exercise the
 /// job-control path without stopping the test process. `suspend` is called with the guest
 /// group's id after that group was sent SIGTSTP and returns when the launcher may continue.
@@ -176,12 +205,23 @@ fn supervise_with(
         signal,
         suspend_requested,
         suspend,
-        GRACE,
+        Stopping {
+            request: None,
+            grace: GRACE,
+        },
         |_| {},
     )
 }
 
-/// [`supervise_with`] with the grace period and a hook around each signal sent to the guest
+/// How a stop proceeds: the stop-request file and how long the guest has after it is written,
+/// then the grace period between SIGTERM and SIGKILL.
+#[derive(Clone, Copy)]
+struct Stopping<'a> {
+    request: Option<(&'a Path, Duration)>,
+    grace: Duration,
+}
+
+/// [`supervise_with`] with the stop request, the grace period and a hook around each signal sent to the guest
 /// group, so tests can tell SIGTERM from a later SIGKILL without signalling anyone else.
 fn supervise_stopping(
     mut command: Command,
@@ -189,7 +229,7 @@ fn supervise_stopping(
     signal: impl Fn() -> i32,
     suspend_requested: impl Fn() -> bool,
     mut suspend: impl FnMut(libc::pid_t),
-    grace: Duration,
+    stopping: Stopping<'_>,
     mut observe: impl FnMut(libc::c_int),
 ) -> std::io::Result<Outcome> {
     // A background process group is stopped by SIGTTIN if it reads the terminal, so a terminal
@@ -226,11 +266,35 @@ fn supervise_stopping(
         }
         std::thread::sleep(POLL);
     };
+    // Ask first (#823): a guest that ends itself leaves no GPU work behind, where a signal can
+    // leave it stuck exiting and holding wired GPU memory until reboot.
+    if let Some((stop_file, wait)) = stopping.request {
+        match std::fs::write(stop_file, b"stop\n") {
+            Ok(()) => {
+                let deadline = Instant::now() + wait;
+                while Instant::now() < deadline && group_still_live(&child) {
+                    std::thread::sleep(POLL);
+                }
+                if !group_still_live(&child) {
+                    wait_until(&mut child, Instant::now() + GRACE)?;
+                    return Ok(Outcome::Stopped(stop));
+                }
+                eprintln!(
+                    "bx-cli: the guest did not end itself within {}s of the stop request; signalling it",
+                    wait.as_secs()
+                );
+            }
+            Err(error) => eprintln!(
+                "bx-cli: cannot write the stop request {}: {error}; signalling the guest",
+                stop_file.display()
+            ),
+        }
+    }
     // SIGTERM first. Reap only after the escalate-or-not decision, so a member that outlives
     // the leader is still in this process group if we have to SIGKILL it.
     observe(libc::SIGTERM);
     signal_group(&child, libc::SIGTERM);
-    let deadline = Instant::now() + grace;
+    let deadline = Instant::now() + stopping.grace;
     while Instant::now() < deadline && group_still_live(&child) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -786,6 +850,16 @@ PID PGID STAT COMMAND
         timeout: Duration,
         grace: Duration,
     ) -> (Outcome, Vec<(i32, Instant)>) {
+        noted_requested_stop(script, timeout, None, grace)
+    }
+
+    /// [`noted_stop`] with a stop-request file and how long the guest gets after it is written.
+    fn noted_requested_stop(
+        script: &str,
+        timeout: Duration,
+        request: Option<(&Path, Duration)>,
+        grace: Duration,
+    ) -> (Outcome, Vec<(i32, Instant)>) {
         let mut signals = Vec::new();
         let outcome = supervise_stopping(
             shell(script),
@@ -793,10 +867,62 @@ PID PGID STAT COMMAND
             || 0,
             || false,
             |_| {},
-            grace,
+            Stopping { request, grace },
             |signal| signals.push((signal, Instant::now())),
         )
         .unwrap();
         (outcome, signals)
+    }
+
+    // #823: a guest that ends itself when the stop request appears gets no signal at all.
+    #[test]
+    fn a_guest_that_honours_the_stop_request_is_not_signalled() {
+        let dir = std::env::temp_dir().join(format!("bx-stop-honoured-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("stop");
+        let _ = std::fs::remove_file(&file);
+        let script = format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; exit 0",
+            file.display()
+        );
+        let (outcome, signals) = noted_requested_stop(
+            &script,
+            Duration::from_millis(150),
+            Some((&file, Duration::from_secs(10))),
+            Duration::from_millis(300),
+        );
+        assert!(matches!(outcome, Outcome::Stopped(Stop::TimedOut)));
+        assert!(signals.is_empty(), "{signals:?}");
+        assert!(file.exists(), "the stop request was written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #823: a guest that does not end itself after the stop request is signalled, but only once
+    // the wait for it has passed.
+    #[test]
+    fn a_guest_that_ignores_the_stop_request_is_signalled_after_the_wait() {
+        let dir = std::env::temp_dir().join(format!("bx-stop-ignored-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("stop");
+        let _ = std::fs::remove_file(&file);
+        let wait = Duration::from_millis(400);
+        let started = Instant::now();
+        let (outcome, signals) = noted_requested_stop(
+            "exec sleep 30",
+            Duration::from_millis(150),
+            Some((&file, wait)),
+            Duration::from_millis(300),
+        );
+        assert!(matches!(outcome, Outcome::Stopped(Stop::TimedOut)));
+        assert!(
+            !signals.is_empty() && signals[0].0 == libc::SIGTERM,
+            "{signals:?}"
+        );
+        let first = signals[0].1.saturating_duration_since(started);
+        assert!(
+            first >= Duration::from_millis(150) + wait,
+            "SIGTERM came {first:?} after the start"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
