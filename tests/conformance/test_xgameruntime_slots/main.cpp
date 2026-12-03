@@ -310,6 +310,67 @@ void task_queue_terminate() {
         CHECK(counters.canceled_at_termination == 2);
         close(g_core, queue);
     }
+
+    // A thread-pool callback of the queue terminates it and waits: the termination must not
+    // wait for that callback, which returns only after termination.
+    {
+        struct Inner {
+            Counters counters;
+            TerminateFn terminate;
+            void* queue = nullptr;
+            HRESULT result = E_FAIL;
+            HANDLE returned = nullptr;
+        } inner;
+        inner.terminate = terminate;
+        inner.returned = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        CHECK(inner.returned);
+        CHECK(create(g_core, kThreadPool, kThreadPool, &inner.queue) == S_OK && inner.queue);
+        CHECK(submit_delayed(g_core, inner.queue, kWork, 60000, &inner.counters, &queue_callback) == S_OK);
+        auto from_callback = [](void* context, bool) {
+            auto* in = static_cast<Inner*>(context);
+            in->result = in->terminate(g_core, in->queue, true, &in->counters, &on_terminated);
+            SetEvent(in->returned);
+        };
+        CHECK(submit(g_core, inner.queue, kWork, &inner, +from_callback) == S_OK);
+        CHECK(WaitForSingleObject(inner.returned, 10000) == WAIT_OBJECT_0);
+        CHECK(inner.result == S_OK && inner.counters.terminated == 1 && inner.counters.canceled == 1);
+        close(g_core, inner.queue);
+        CloseHandle(inner.returned);
+    }
+
+    // A composite queue whose ports belong to a queue that was closed: nothing is left to
+    // dispatch there, and a waited termination still ends and calls its callback.
+    {
+        using GetPortFn = HRESULT(WINAPI*)(void*, void*, uint32_t, void**);
+        using CompositeFn = HRESULT(WINAPI*)(void*, void*, void*, void**);
+        Counters counters;
+        void* base = nullptr;
+        CHECK(create(g_core, kThreadPool, kThreadPool, &base) == S_OK && base);
+        void* work_port = nullptr;
+        void* completion_port = nullptr;
+        CHECK(slot<GetPortFn>(g_core, 14)(g_core, base, kWork, &work_port) == S_OK && work_port);
+        CHECK(slot<GetPortFn>(g_core, 14)(g_core, base, kCompletion, &completion_port) == S_OK && completion_port);
+        void* composite = nullptr;
+        CHECK(slot<CompositeFn>(g_core, 13)(g_core, work_port, completion_port, &composite) == S_OK && composite);
+        close(g_core, base);
+        struct Waited {
+            TerminateFn terminate;
+            void* queue;
+            Counters* counters;
+            HRESULT result = E_FAIL;
+        } waited{terminate, composite, &counters};
+        const HANDLE thread = CreateThread(nullptr, 0, [](void* context) -> DWORD {
+            auto* w = static_cast<Waited*>(context);
+            w->result = w->terminate(g_core, w->queue, true, w->counters, &on_terminated);
+            return 0;
+        }, &waited, 0, nullptr);
+        CHECK(thread);
+        CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+        CloseHandle(thread);
+        CHECK(waited.result == S_OK && counters.terminated == 1);
+        CHECK(submit(g_core, composite, kWork, &counters, &queue_callback) == E_ABORT);
+        close(g_core, composite);
+    }
 }
 
 // --- XUser ---

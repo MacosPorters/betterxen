@@ -211,11 +211,13 @@ public:
         }
 
         // Waits until no other callback of this lane is running: on a thread-pool lane the
-        // termination markers run after every earlier callback has returned.
-        void wait_for_other_workers() {
+        // termination markers run after every earlier callback has returned. `blocked` is 1
+        // when a callback of this lane is itself waiting in XTaskQueueTerminate for this
+        // marker: it can only return after the marker, so it is not waited for.
+        void wait_for_other_workers(size_t blocked) {
             std::unique_lock lock(mutex);
             const size_t self = tls_running_lane == this && workers > 0 ? 1 : 0;
-            ready.wait(lock, [&] { return workers <= self; });
+            ready.wait(lock, [&] { return workers <= self + blocked; });
         }
 
         void close(const QueueRef& queue) {
@@ -537,15 +539,26 @@ struct TerminationState {
     void* context;
     void (CALLBACK* callback)(void*);
     HANDLE done;   // set when the termination callback has returned; closed by the waiter
+    // The lane whose callback called XTaskQueueTerminate with wait, if any: that callback is
+    // blocked until termination ends, so the markers do not wait for it.
+    const void* waiting_lane;
+    std::atomic<bool> finished{false};
+
+    size_t blocked_in(const Queue::Lane* lane) const { return waiting_lane == lane ? 1 : 0; }
+    // Runs the termination callback once and releases a waiting caller.
+    void finish() {
+        if (finished.exchange(true)) return;
+        if (callback) callback(context);
+        if (done) SetEvent(done);
+    }
 };
 
 class CompletionMarker final : public Task {
 public:
     explicit CompletionMarker(std::shared_ptr<TerminationState> state) : state_(std::move(state)) { control = true; }
     void run(const QueueRef&) override {
-        state_->completion->wait_for_other_workers();
-        if (state_->callback) state_->callback(state_->context);
-        if (state_->done) SetEvent(state_->done);
+        state_->completion->wait_for_other_workers(state_->blocked_in(state_->completion));
+        state_->finish();
     }
     void cancel(const QueueRef& queue) override { run(queue); }
 
@@ -557,14 +570,10 @@ class WorkMarker final : public Task {
 public:
     explicit WorkMarker(std::shared_ptr<TerminationState> state) : state_(std::move(state)) { control = true; }
     void run(const QueueRef&) override {
-        state_->work->wait_for_other_workers();
+        state_->work->wait_for_other_workers(state_->blocked_in(state_->work));
         auto marker = std::unique_ptr<Task>(new (std::nothrow) CompletionMarker(state_));
-        if (!marker) {   // cannot queue it: end the termination here
-            if (state_->callback) state_->callback(state_->context);
-            if (state_->done) SetEvent(state_->done);
-            return;
-        }
-        state_->completion->push(std::move(marker), true);
+        // If the marker cannot be queued, end the termination here.
+        if (!marker || !state_->completion->push(std::move(marker), true)) state_->finish();
     }
     void cancel(const QueueRef& queue) override { run(queue); }
 
@@ -599,6 +608,7 @@ HRESULT WINAPI bx_xtq_terminate(void* handle, bool wait, void* context, void (CA
     state->context = context;
     state->callback = callback;
     state->done = wait ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    state->waiting_lane = wait ? tls_running_lane : nullptr;
     if (wait && !state->done) return HRESULT_FROM_WIN32(GetLastError());
     auto marker = std::unique_ptr<Task>(new (std::nothrow) WorkMarker(state));
     if (!marker) {
@@ -611,7 +621,9 @@ HRESULT WINAPI bx_xtq_terminate(void* handle, bool wait, void* context, void (CA
         for (auto& lane : queue->lanes) lane.terminate();
     }
     const HANDLE done = state->done;
-    state->work->push(std::move(marker), false);
+    // A port that was closed refuses the marker: there is nothing left to dispatch on it, so
+    // termination ends now (a waiting caller is released).
+    if (!state->work->push(std::move(marker), false)) state->finish();
     if (wait) {
         WaitForSingleObject(done, INFINITE);
         CloseHandle(done);
