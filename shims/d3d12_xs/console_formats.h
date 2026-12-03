@@ -32,6 +32,8 @@
 #ifndef BX_D3D12_XS_CONSOLE_FORMATS_H
 #define BX_D3D12_XS_CONSOLE_FORMATS_H
 
+#include <windows.h>
+#include <d3d12.h>
 #include <dxgiformat.h>
 
 constexpr int kBxFormatR10G10B10_7E3_A2_FLOAT = 116;
@@ -67,24 +69,124 @@ constexpr DXGI_FORMAT bx_host_resource_format(DXGI_FORMAT format) {
 /* Logs the first translation of each console-only format (console_formats.cpp). */
 void bx_note_console_format(DXGI_FORMAT format, const char* where);
 
+/* Xbox-only values in the other fields a resource, heap or queue description carries (#770).
+ *
+ * The console's d3d12_xs.h extends several PC enumerations with values the PC enumerations do not
+ * have, and in two places gives a bit a different meaning from the PC header's:
+ *
+ *   D3D12_TEXTURE_LAYOUT   0x100-0x11F D3D12XBOX_TEXTURE_LAYOUT_SWIZZLE_MODE_*, with a bank rotation
+ *                          in bits 12-15 (D3D12XBOX_BANK_ROTATED_SWIZZLE_MODE). PC: 0-3 only.
+ *   D3D12_RESOURCE_FLAGS   0x1-0x20 as on PC. 0x80 is RAYTRACING_ACCELERATION_STRUCTURE on the
+ *                          console but VIDEO_ENCODE_REFERENCE_ONLY on PC (where the acceleration
+ *                          structure flag is 0x100). 0x100 and 0x200 are FORCE_*_TEXTURE_COMPATIBILITY,
+ *                          and 0x10000-0x4000000, 0x40000000 and 0x80000000 are D3D12XBOX_RESOURCE_FLAG_*.
+ *   D3D12_HEAP_FLAGS       0x2 is D3D12XBOX_HEAP_FLAG_ALLOW_INDIRECT_BUFFERS; PC has no 0x2.
+ *   D3D12_RESOURCE_STATES  PRESENT is 0x100000 on the console and 0 (COMMON) on PC;
+ *                          0x02000000-0x40000000 are D3D12XBOX_RESOURCE_STATE_PRESERVE_*.
+ *   D3D12_COMMAND_QUEUE_FLAGS  bits 24-27 are D3D12XBOX_COMMAND_QUEUE_FLAG_PRIORITY_*.
+ *
+ * None of them has a host meaning this layer can give, so the host gets the PC part only: a console
+ * layout becomes UNKNOWN for a texture and ROW_MAJOR for a buffer, the console resource flags keep
+ * 0x1-0x20 only (an acceleration structure buffer is an ordinary unordered-access buffer on PC),
+ * console PRESENT becomes PC PRESENT, and the other console bits are removed. Each removed bit is
+ * logged the first time it is seen (xbox_bits_for_host). */
+constexpr UINT kBxXboxLayoutFirst = 0x100;
+constexpr UINT kBxPcResourceFlags = 0x3F;   // ALLOW_RENDER_TARGET .. ALLOW_SIMULTANEOUS_ACCESS: same bits on both
+constexpr UINT kBxXboxHeapFlags = 0x2;
+constexpr UINT kBxXboxStatePresent = 0x100000;
+constexpr UINT kBxXboxStatePreserve = 0x7E000000;
+constexpr UINT kBxXboxQueuePriority = 0x0F000000;
+
+constexpr D3D12_TEXTURE_LAYOUT bx_host_layout(D3D12_RESOURCE_DIMENSION dimension, D3D12_TEXTURE_LAYOUT layout) {
+    if (static_cast<UINT>(layout) < kBxXboxLayoutFirst) return layout;
+    return dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+}
+constexpr D3D12_RESOURCE_FLAGS bx_host_resource_flags(D3D12_RESOURCE_FLAGS flags) {
+    return static_cast<D3D12_RESOURCE_FLAGS>(static_cast<UINT>(flags) & kBxPcResourceFlags);
+}
+constexpr D3D12_HEAP_FLAGS bx_host_heap_flags(D3D12_HEAP_FLAGS flags) {
+    return static_cast<D3D12_HEAP_FLAGS>(static_cast<UINT>(flags) & ~kBxXboxHeapFlags);
+}
+constexpr D3D12_RESOURCE_STATES bx_host_state(D3D12_RESOURCE_STATES state) {
+    return static_cast<D3D12_RESOURCE_STATES>(static_cast<UINT>(state) & ~(kBxXboxStatePresent | kBxXboxStatePreserve));
+}
+constexpr D3D12_COMMAND_QUEUE_FLAGS bx_host_queue_flags(D3D12_COMMAND_QUEUE_FLAGS flags) {
+    return static_cast<D3D12_COMMAND_QUEUE_FLAGS>(static_cast<UINT>(flags) & ~kBxXboxQueuePriority);
+}
+
+/* Which field a value came from, for the log. */
+enum class BxXboxField { Layout, ResourceFlags, HeapFlags, State, QueueFlags };
+
+/* Logs the first time each Xbox-only bit (each console layout, for Layout) of `field` is removed
+ * for the host (console_formats.cpp). Does nothing when `before == after`. */
+void bx_note_xbox_bits(BxXboxField field, UINT before, UINT after, const char* where);
+
+/* The logging forms of the translations above: what every entry point passes to the host. */
+inline D3D12_HEAP_FLAGS bx_host_heap_flags(D3D12_HEAP_FLAGS flags, const char* where) {
+    const D3D12_HEAP_FLAGS host = bx_host_heap_flags(flags);
+    bx_note_xbox_bits(BxXboxField::HeapFlags, flags, host, where);
+    return host;
+}
+inline D3D12_RESOURCE_STATES bx_host_state(D3D12_RESOURCE_STATES state, const char* where) {
+    const D3D12_RESOURCE_STATES host = bx_host_state(state);
+    bx_note_xbox_bits(BxXboxField::State, state, host, where);
+    return host;
+}
+inline D3D12_COMMAND_QUEUE_FLAGS bx_host_queue_flags(D3D12_COMMAND_QUEUE_FLAGS flags, const char* where) {
+    const D3D12_COMMAND_QUEUE_FLAGS host = bx_host_queue_flags(flags);
+    bx_note_xbox_bits(BxXboxField::QueueFlags, flags, host, where);
+    return host;
+}
+inline D3D12_RESOURCE_FLAGS bx_host_resource_flags(D3D12_RESOURCE_FLAGS flags, const char* where) {
+    const D3D12_RESOURCE_FLAGS host = bx_host_resource_flags(flags);
+    bx_note_xbox_bits(BxXboxField::ResourceFlags, flags, host, where);
+    return host;
+}
+
+/* True when a resource description (D3D12_RESOURCE_DESC or D3D12_RESOURCE_DESC1) has a console
+ * format, layout or resource flag. */
+template <typename Desc>
+constexpr bool bx_resource_desc_is_xbox(const Desc& desc) {
+    return bx_is_console_only_format(desc.Format) || bx_host_layout(desc.Dimension, desc.Layout) != desc.Layout ||
+           bx_host_resource_flags(desc.Flags) != desc.Flags;
+}
+
+/* Rewrites a resource description as the host must see it: format, layout and flags. */
+template <typename Desc>
+void bx_make_host_resource_desc(Desc& desc, const char* where) {
+    if (bx_is_console_only_format(desc.Format)) {
+        bx_note_console_format(desc.Format, where);
+        desc.Format = bx_host_resource_format(desc.Format);
+    }
+    const D3D12_TEXTURE_LAYOUT layout = bx_host_layout(desc.Dimension, desc.Layout);
+    bx_note_xbox_bits(BxXboxField::Layout, desc.Layout, layout, where);
+    desc.Layout = layout;
+    desc.Flags = bx_host_resource_flags(desc.Flags, where);
+}
+
 /* A structure with a `Format` member (resource description, clear value, view description) as
  * the host must see it. of() returns the caller's pointer unchanged when nothing needs
- * translating, so the common case costs one comparison and no copy. */
+ * translating, so the common case costs one comparison and no copy. of_resource() also removes
+ * the console layout and resource flags of a resource description (see above). */
 template <typename T>
 class BxHostFormat {
 public:
-    const T* of(const T* in, const char* where) { return translate(in, where, false); }
-    /* For D3D12_RESOURCE_DESC and D3D12_RESOURCE_DESC1. */
-    const T* of_resource(const T* in, const char* where) { return translate(in, where, true); }
-
-private:
-    const T* translate(const T* in, const char* where, bool resource) {
+    const T* of(const T* in, const char* where) {
         if (!in || !bx_is_console_only_format(in->Format)) return in;
         bx_note_console_format(in->Format, where);
         value_ = *in;
-        value_.Format = resource ? bx_host_resource_format(in->Format) : bx_host_format(in->Format);
+        value_.Format = bx_host_format(in->Format);
         return &value_;
     }
+    /* For D3D12_RESOURCE_DESC and D3D12_RESOURCE_DESC1. */
+    const T* of_resource(const T* in, const char* where) {
+        if (!in || !bx_resource_desc_is_xbox(*in)) return in;
+        value_ = *in;
+        bx_make_host_resource_desc(value_, where);
+        return &value_;
+    }
+
+private:
     T value_;
 };
 
