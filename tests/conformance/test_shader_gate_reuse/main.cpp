@@ -7,7 +7,7 @@
  * shader is seen for a PSO kind and stage, and reuses it afterwards.
  *
  * Through D3D12XboxCreateDevice the test creates, 300 times each:
- *  - a compute PSO from a real DXC 1.9.2609 SM 6.6 DXIL blob (fill_cs66, from d3dmetal-harness);
+ *  - a compute PSO from a real DXC 1.9.2609 SM 6.6 DXIL blob (fill_cs66, tests/conformance/shaders);
  *    every creation must succeed, and the last pipeline must still run and write all 256
  *    expected words (the reused, prepared DXIL is what the host got);
  *  - a compute PSO from a synthetic ACCC-only container: every creation must return E_NOTIMPL
@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-#include "fill_cs66.h"  // g_fill_cs66, d3dmetal-harness
+#include "fill_cs66.h"  // g_fill_cs66, tests/conformance/shaders
 
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv);
 

@@ -21,7 +21,7 @@
 #include <wchar.h>
 
 #include "bx_shader_bridge.h"
-#include "fill_cs66.h" /* g_fill_cs66: DXC 1.9.2609 output, see d3dmetal-harness */
+#include "fill_cs66.h" /* g_fill_cs66: DXC 1.9.2609 output, tests/conformance/shaders */
 
 /* The Rust side asserts the same layout; agreeing here proves both sides read one struct. */
 _Static_assert(sizeof(bx_shader_kind_t) == 4, "C enum must be 4 bytes");

@@ -34,7 +34,7 @@ target/debug/bx-cli run --prefix /tmp/bx-shader --shims target/bx-shader-bridge 
 `guest/build.sh` writes `bx_shader_bridge.dll` and `check_bridge.exe` to `target/bx-shader-bridge/`. It always builds into, and copies from, `<repo>/target`, whatever `CARGO_TARGET_DIR` says, so it cannot package a stale DLL. It resolves `cargo` and `rustc` through rustup, checks that this `rustc` has `std` for the Windows target, and prints which `rustc` it used. It fails if the Export Address Table holds anything other than the three entry points as direct RVAs (an ordinal-only entry or a forwarder fails it), or if any import is outside the allowlist above.
 
 [`guest/check_bridge.c`](guest/check_bridge.c) is a C guest program built against the frozen header. It checks the struct layout with `_Static_assert`, loads the DLL by full path from its own directory, and sends nine containers through the DLL:
-- a real DXC SM 6.6 compute blob (from [`d3dmetal-harness`](../d3dmetal-harness/README.md));
+- a real DXC SM 6.6 compute blob ([`tests/conformance/shaders/fill_cs66.hlsl`](../../../tests/conformance/shaders/fill_cs66.hlsl));
 - synthetic DXIL pixel SM 6.0 with `RTS0`, once as is and once followed by 16 bytes past its declared size;
 - `ACCC` with an `FSPX` v1 stage section, and `ACCC` with an `FSPX` v0 stub;
 - `DXIL` + `ACCC`;

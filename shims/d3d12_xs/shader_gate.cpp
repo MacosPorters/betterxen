@@ -166,21 +166,6 @@ constexpr uint64_t kAtomic64Typed = 0x400000;
 constexpr uint64_t kAtomic64GroupShared = 0x800000;
 constexpr uint64_t kAtomic64Heap = 0x10000000;
 
-/* The [WaveSize(64)] case on its own (#591). A wider-than-32 wave is refused at PSO creation
- * rather than handed to a host that creates the pipeline and never runs it: the caller then
- * learns from a failed call instead of from a silently absent draw. Lowering 64 lanes to 32 is
- * a semantic transform (reductions, lane indices, 64-bit masks, cross-half permutes, barriers)
- * and is deferred. 64-bit atomics stay warn-only until their detection is complete (#589). */
-bool wave_wider_than_32(const Constraints& c) {
-    return c.has_lanes && c.lanes_min > 32;
-}
-
-/* Measured on D3DMetal (docs/research/d3dmetal-gpu-limits.md): pipelines that require a wave
- * wider than 32 lanes, or 64-bit atomics, are created but never run. */
-bool known_d3dmetal_gap(const Constraints& c) {
-    return wave_wider_than_32(c)
-        || (c.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap));
-}
 const char* kind_name(bx_shader_kind_t kind) {
     switch (kind) {
         case BX_SHADER_DXBC_DXIL: return "dxil";
@@ -375,30 +360,21 @@ HRESULT BxShaderGate::decide(const char* pso_kind, const char* stage, const D3D1
         case BX_SHADER_DXBC_DXIL:
         case BX_SHADER_DXBC_DUAL: {
             /* DXIL that calls console-only operations (functions named "xbox.", dxil_names.h). No PC
-             * host implements them. D3DMetal creates such a pipeline; what it then runs is not
-             * measured. Another host's converter may end the process on one. Each is logged; with
-             * BX_GATE_XBOX_DXIL=refuse it is refused here, so the caller gets the logged null
-             * pipeline instead. The default passes it, as before. */
+             * host implements them: Metal's compiler refuses them ("Undefined symbols: xbox.*")
+             * and the title then ends. Each is refused here and logged, so the caller gets the
+             * logged null pipeline instead. */
             char xbox_name[64] = {};
             if (calls_xbox_operation(bytes, len, xbox_name, sizeof(xbox_name))) {
-                static const bool refuse = [] {
-                    char v[8] = {};
-                    const DWORD n = GetEnvironmentVariableA("BX_GATE_XBOX_DXIL", v, sizeof(v));
-                    return n == 6 && std::memcmp(v, "refuse", 6) == 0;
-                }();
                 static std::atomic<uint64_t> seen{0};
                 const uint64_t n = ++seen;
                 if ((n & (n - 1)) == 0) {
                     char detail[200];
-                    std::snprintf(detail, sizeof(detail), "pso=%s stage=%s calls a console-only DXIL operation (%s): %s; total=%llu",
-                                  pso_kind, stage, xbox_name, refuse ? "refused" : "passed to the host",
-                                  static_cast<unsigned long long>(n));
+                    std::snprintf(detail, sizeof(detail), "pso=%s stage=%s calls a console-only DXIL operation (%s): refused; total=%llu",
+                                  pso_kind, stage, xbox_name, static_cast<unsigned long long>(n));
                     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_xbox_dxil", detail);
                 }
-                if (refuse) {
-                    log_gate(pso_kind, stage, len, &info, &constraints, "reject_xbox_dxil", E_NOTIMPL);
-                    return E_NOTIMPL;
-                }
+                log_gate(pso_kind, stage, len, &info, &constraints, "reject_xbox_dxil", E_NOTIMPL);
+                return E_NOTIMPL;
             }
             if (copy_count_ == kMaxCopies) {
                 log_gate(pso_kind, stage, len, &info, &constraints, "copy_limit", E_UNEXPECTED);
@@ -417,43 +393,15 @@ HRESULT BxShaderGate::decide(const char* pso_kind, const char* stage, const D3D1
             ++copy_count_;
             out.pShaderBytecode = copy;
             out.BytecodeLength = copy_len;
-            /* A wave wider than 32 lanes is refused here (#591): D3DMetal creates such a
-             * pipeline and never runs it, so returning S_OK would leave the caller with a
-             * silent no-op. The stage keeps its copy alive via `gate` until the caller's
-             * PSO call returns. */
-            if (wave_wider_than_32(constraints)) {
-                log_gate(pso_kind, stage, len, &info, &constraints, "reject_wave_wide", E_NOTIMPL);
-                /* Keep the established gap-detail shape: the consumer (#593) strips a trailing
-                 * colon from the last value and treats `atomic64_flags` as always present, so
-                 * `wave_lanes_min` must not be the final field. */
-                char detail[200];
-                std::snprintf(detail, sizeof(detail),
-                              "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: a wave wider "
-                              "than 32 lanes is created but never run on D3DMetal (#453); refused at "
-                              "PSO creation (#591)",
-                              pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
-                              static_cast<unsigned long long>(
-                                  constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
-                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", detail);
-                return E_NOTIMPL;
-            }
+            /* Wave width and 64-bit atomics are recorded in the gate record (wave_lanes=,
+             * atomic64=) and left to the host, which reports what it cannot create. */
             log_gate(pso_kind, stage, len, &info, &constraints, "pass_dxil", S_OK);
-            if (known_d3dmetal_gap(constraints)) {
-                char detail[160];
-                std::snprintf(detail, sizeof(detail),
-                              "pso=%s stage=%s wave_lanes_min=%lu atomic64_flags=0x%llx: D3DMetal creates such "
-                              "pipelines but does not run them (#453)",
-                              pso_kind, stage, static_cast<unsigned long>(constraints.lanes_min),
-                              static_cast<unsigned long long>(
-                                  constraints.flags & (kAtomic64Typed | kAtomic64GroupShared | kAtomic64Heap)));
-                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "shader_d3dmetal_gap", detail);
-            }
             return S_OK;
         }
         default:
             // A container with a DXIL part that the classifier cannot call executable DXIL:
             // the measured case is a header-only program (a `NOBC` payload, no bitcode), which
-            // D3DMetal crashes on in CreatePipelineState instead of failing. Refuse it.
+            // no host can run. Refuse it.
             if (info.dxil_chunk_size != 0) {
                 log_gate(pso_kind, stage, len, &info, &constraints, "reject_unclassified_dxil", E_NOTIMPL);
                 return E_NOTIMPL;

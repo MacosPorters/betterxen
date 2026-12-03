@@ -3,12 +3,12 @@
  *
  * Through D3D12XboxCreateDevice it:
  *  1. creates a compute PSO from a real DXC 1.9.2609 SM 6.6 DXIL blob (fill_cs66, from
- *     d3dmetal-harness), dispatches it and checks all 256 output words on the CPU;
+ *     tests/conformance/shaders), dispatches it and checks all 256 output words on the CPU;
  *  2. submits a synthetic ACCC-only container (BetterXen FSPX v1, compute) to
  *     CreateComputePipelineState and to CreateGraphicsPipelineState and requires E_NOTIMPL
  *     with no object and no call reaching the host device;
  *  3. creates PSOs from the #453 [WaveSize(64)] and 64-bit typed-atomic blobs and requires the
- *     gate to log their constraints;
+ *     gate to pass them to the host and log their constraints;
  *  4. checks the structured `shader_gate` JSONL records, including the field order and
  *     space-free values bx-telemetry's key=value parser relies on (#535).
  *
@@ -37,7 +37,7 @@
 #include <vector>
 
 #include "atomic64_image.h"  // g_atomic64_image_cs, #453
-#include "fill_cs66.h"       // g_fill_cs66, d3dmetal-harness
+#include "fill_cs66.h"       // g_fill_cs66, tests/conformance/shaders
 #include "wave64_lanes.h"    // g_wave64_lanes_cs, #453
 
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv);
@@ -174,7 +174,7 @@ std::string detail_of(const std::string& line) {
 }
 
 /* The structured part of a `shader_gate` detail: everything before the first
- * token that has no `=`. The gap record ends in prose, so it stops there. */
+ * token that has no `=` (with `stop_at_free_text`). */
 std::vector<std::string> structured_tokens(const std::string& detail, bool stop_at_free_text) {
     std::vector<std::string> tokens;
     size_t i = 0;
@@ -452,7 +452,7 @@ void run_no_bridge_child() {
 int main() {
     if (std::wcsstr(GetCommandLineW(), L" --no-bridge")) return no_bridge_main();
 
-    // Self-check of the reference against values computed independently for d3dmetal-harness.
+    // Self-check of the reference against values computed independently of this test.
     check(expected_word(0) == 0x01234567u && expected_word(1) == 0x9f598b46u && expected_word(255) == 0x9a664b32u,
           "expected_word reference values");
 
@@ -598,15 +598,10 @@ int main() {
         if (pso) pso->Release();
     }
 
-    // 3. Constraint-carrying DXIL still passes; its constraints are logged (results not dispatched).
-    // A wave wider than 32 lanes is refused at creation (#591): D3DMetal creates the PSO
-    // and never runs it, so an S_OK here would be a silent no-op. The fixture asserts the
-    // failure rather than only reading the log, because the log alone cannot tell a caller
-    // what happened.
+    // 3. Constraint-carrying DXIL passes the gate; its constraints are logged and the host decides
+    // whether it can create the pipeline (results not dispatched).
     hr = create_compute(device, root_uav, g_wave64_lanes_cs, sizeof(g_wave64_lanes_cs), &pso);
-    check(hr == E_NOTIMPL && !pso,
-          "wave64 PSO is refused at creation: hr=0x%08lx (want E_NOTIMPL) pso=%p", ul(hr),
-          static_cast<void*>(pso));
+    std::printf("wave64 PSO hr=0x%08lx\n", ul(hr));
     if (pso) pso->Release();
     hr = create_compute(device, root_table, g_atomic64_image_cs, sizeof(g_atomic64_image_cs), &pso);
     std::printf("atomic64 typed PSO hr=0x%08lx\n", ul(hr));
@@ -665,31 +660,6 @@ int main() {
         check(values_have_no_space,
               "no key=value in a shader_gate record is split by a space, which is what "
               "parse_key_values(..., false) assumes");
-
-        const std::vector<std::string> gap_lines = log_lines_with(log, "\"event\":\"shader_d3dmetal_gap\"");
-        check(!gap_lines.empty(), "the fixture wrote at least one gap record");
-        bool gap_ok = true;
-        bool gap_values_have_no_space = true;
-        for (const std::string& line : gap_lines) {
-            const std::string detail = detail_of(line);
-            if (detail.find("pso=") == std::string::npos ||
-                detail.find("stage=") == std::string::npos ||
-                detail.find("wave_lanes_min=") == std::string::npos ||
-                detail.find(':') == std::string::npos) {
-                gap_ok = false;
-            }
-            // parse_key_values(..., true) stops at the first token without
-            // '=', so every structured token must be a key=value pair.
-            for (const std::string& token : structured_tokens(detail, true)) {
-                if (token.find('=') == std::string::npos) gap_values_have_no_space = false;
-            }
-        }
-        check(gap_ok,
-              "every gap record carries pso=, stage=, wave_lanes_min= and the colon "
-              "that ends its structured part");
-        check(gap_values_have_no_space,
-              "no key=value in a gap record's structured part is split by a space, which is "
-              "what parse_key_values(..., true) assumes");
     }
 
     char fill_bytes[32];
@@ -708,19 +678,12 @@ int main() {
           "shader_gate record passing the DXIL stream compute shader");
     check(log_has(log, {"\"event\":\"pso_stream\"", "shaders_not_parsed=0"}),
           "pso_stream record says the stream's shaders were parsed");
-    check(log_has(log, {"\"event\":\"shader_gate\"", "decision=reject_wave_wide", "hr=0x80004001"}),
-          "shader_gate record refusing the wave64 stage");
-    // The wave64 stage is now refused before `pass_dxil` is logged (#591), so the record to
-    // assert is the rejection, carrying the same wave constraints the gap was measured on.
-    check(log_has(log, {"\"event\":\"shader_gate\"", "decision=reject_wave_wide", "wave_ops=1",
-                        "wave_lanes=64-64"}),
-          "shader_gate record with WaveSize(64), refused");
-    check(log_has(log, {"\"event\":\"shader_d3dmetal_gap\"", "wave_lanes_min=64"}),
-          "shader_d3dmetal_gap record for WaveSize(64)");
+    check(log_has(log, {"\"event\":\"shader_gate\"", "decision=pass_dxil", "wave_ops=1", "wave_lanes=64-64"}),
+          "shader_gate record with WaveSize(64), passed to the host");
+    check(!log_has(log, {"\"event\":\"shader_gate\"", "decision=reject_wave_wide"}),
+          "no stage is refused for its wave width");
     check(log_has(log, {"\"event\":\"shader_gate\"", "decision=pass_dxil", "int64_ops=1", "atomic64=typed,"}),
           "shader_gate record with 64-bit typed atomics");
-    check(log_has(log, {"\"event\":\"shader_d3dmetal_gap\"", "atomic64_flags=0x400000"}),
-          "shader_d3dmetal_gap record for 64-bit typed atomics");
     check(log_has(log, {"\"event\":\"shader_bridge_missing\"", "not found beside d3d12_xs.dll"}),
           "shader_bridge_missing record from the no-bridge child");
     check(log_has(log, {"\"event\":\"shader_gate\"", "pso=compute", "decision=reject_accc_only_unclassified",

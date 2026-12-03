@@ -29,7 +29,7 @@
 #include <string>
 #include <vector>
 
-#include "fill_cs66.h" // g_fill_cs66, d3dmetal-harness
+#include "fill_cs66.h" // g_fill_cs66, tests/conformance/shaders
 
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID riid, void** ppv);
 extern "C" __declspec(dllimport) HRESULT WINAPI D3D12SerializeVersionedRootSignature(

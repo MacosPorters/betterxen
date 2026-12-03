@@ -101,7 +101,7 @@ print("build.sh: exports %s; imports %s" % (" ".join(sorted(names)), " ".join(im
 '
 
 "$cc" -std=c11 -O2 -Wall -Wextra -Werror -static \
-    -I"$root/abi/include" -I"$crate/../d3dmetal-harness/probe/shaders" \
+    -I"$root/abi/include" -I"$root/tests/conformance/shaders" \
     -o "$out/check_bridge.exe" "$crate/guest/check_bridge.c"
 
 echo "built $dll"

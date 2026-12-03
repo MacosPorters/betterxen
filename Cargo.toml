@@ -3,7 +3,6 @@ members = [
     "launcher/crates/bx-cli",
     "launcher/crates/bx-probe",
     "launcher/crates/bx-telemetry",
-    "shader-transpiler/crates/d3dmetal-harness",
     "shader-transpiler/crates/dxbc-accc",
     "shader-transpiler/crates/gfx10-translate",
 ]
