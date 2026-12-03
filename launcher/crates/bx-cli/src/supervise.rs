@@ -435,6 +435,32 @@ pub fn inspect_stuck_exiting_wine() -> Result<Vec<StuckWine>, String> {
     Ok(stuck_exiting_wine(&ps_snapshot()?))
 }
 
+/// How long a process must stay exiting to count as stuck. A process that ends normally is in
+/// state `E` for a moment too, as the previous run's guest can be when the next run starts; a
+/// stuck one stays there until reboot.
+pub const STUCK_AFTER: Duration = Duration::from_secs(10);
+
+/// The processes of `earlier` that are still exiting in `now`, by pid.
+pub fn still_exiting(earlier: &[StuckWine], now: &[StuckWine]) -> Vec<StuckWine> {
+    earlier
+        .iter()
+        .filter(|process| now.iter().any(|other| other.pid == process.pid))
+        .cloned()
+        .collect()
+}
+
+/// [`inspect_stuck_exiting_wine`], counting only processes still exiting after [`STUCK_AFTER`].
+/// Returns at once when nothing is exiting, and as soon as every exiting process has ended.
+pub fn inspect_lasting_stuck_exiting_wine() -> Result<Vec<StuckWine>, String> {
+    let mut stuck = inspect_stuck_exiting_wine()?;
+    let deadline = Instant::now() + STUCK_AFTER;
+    while !stuck.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        stuck = still_exiting(&stuck, &inspect_stuck_exiting_wine()?);
+    }
+    Ok(stuck)
+}
+
 fn describe_stuck(stuck: &[StuckWine]) -> String {
     stuck
         .iter()
@@ -872,6 +898,20 @@ PID PGID STAT COMMAND
         )
         .unwrap();
         (outcome, signals)
+    }
+
+    // #823 follow-up: a process that leaves state E is not stuck; one that stays is.
+    #[test]
+    fn only_processes_still_exiting_count_as_stuck() {
+        let process = |pid| StuckWine {
+            pid,
+            state: "?Es".to_owned(),
+            command: "(wine)".to_owned(),
+        };
+        let earlier = vec![process(10), process(20)];
+        assert_eq!(still_exiting(&earlier, &[process(20)]), vec![process(20)]);
+        assert!(still_exiting(&earlier, &[]).is_empty());
+        assert!(still_exiting(&earlier, &[process(30)]).is_empty());
     }
 
     // #823: a guest that ends itself when the stop request appears gets no signal at all.
