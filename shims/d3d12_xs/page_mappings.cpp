@@ -113,6 +113,7 @@ public:
 
     HRESULT commit() {
         if (slots_.empty()) return S_OK;
+        for (PVOID slot : slots_) bx_xbox_survey_remap(reinterpret_cast<uintptr_t>(slot));   // diagnostic
         if (!xmem().scatter) {
             log_failure("xmem.dll!XMemMapPhysicalPagesScatter not available");
             return E_NOTIMPL;

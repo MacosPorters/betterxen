@@ -79,6 +79,8 @@ void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_C
 void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
                             ID3D12Resource* owner);
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc);
+/* `host` null with a description marks a null view, resolved as one: the view the host was given
+   instead of one it cannot make (an unordered-access view of a depth-stencil texture). */
 void bx_console_mark_uav(uint64_t title_handle, ID3D12Resource* host, ID3D12Resource* counter,
                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc);
 /* The shim is releasing `resource` (placed_x.cpp, implicit shadows): views marked with it stop

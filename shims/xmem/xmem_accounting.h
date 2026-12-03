@@ -30,6 +30,10 @@ PVOID reserve_placeholder(PVOID address, SIZE_T size, uintptr_t highest);
 size_t map_untouched(uintptr_t begin, size_t size);
 void hook_file_reads();
 
+// Tells the mapping listener (bx_xmem_internal.h) that the memory at [begin, end) is about to be
+// released. For memory xmem.cpp allocated; the page calls tell it themselves.
+void notify_mapping_changed(uintptr_t begin, uintptr_t end);
+
 } // namespace bx_xmem
 
 #endif // BETTERXEN_SHIMS_XMEM_ACCOUNTING_H

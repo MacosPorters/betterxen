@@ -219,6 +219,7 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         if (ok && view.resource) view.resource->AddRef();
         if (ok && view.counter) view.counter->AddRef();
     }
+    if (ok && view.resource) bx_xbox_note_resource_use(view.resource, 4);   // diagnostic; outside g_view_lock
     const D3D12_CPU_DESCRIPTOR_HANDLE host = bx_xbox_host_cpu_handle({static_cast<SIZE_T>(entry)});
     uint64_t total = 0;
     // A view whose resource the shim has released (an implicit shadow the title replaced) resolves
@@ -226,6 +227,7 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
     const bool released = ok && view.kind != ViewKind::Cbv && !view.resource;
     const bool wants_uav = use.kind == BxConsoleUseKind::UavBuf || use.kind == BxConsoleUseKind::UavTex;
     if (ok && use.kind == BxConsoleUseKind::Cb && view.kind == ViewKind::Cbv) {
+        bx_xbox_survey_cbv(view.title_va, true);   // diagnostic (unified-memory survey)
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
         if (constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
             device->CreateConstantBufferView(&copy, host);
@@ -337,7 +339,8 @@ void bx_console_mark_sampler(uint64_t title_handle, const D3D12_SAMPLER_DESC& ho
 
 void bx_console_mark_uav(uint64_t title_handle, ID3D12Resource* host, ID3D12Resource* counter,
                          const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc) {
-    if (!bx_console_shaders_enabled() || !title_handle || !host) return;
+    // No resource with a description is a null view (a depth-stencil texture's, console_formats.cpp).
+    if (!bx_console_shaders_enabled() || !title_handle || (!host && !host_desc)) return;
     View view;
     view.kind = ViewKind::Uav;
     view.resource = host;

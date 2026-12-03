@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <iterator>
@@ -23,6 +24,10 @@ struct Page {
     PageBlock* block;
     bool allocated;
     bool releasing;
+    // Diagnostic (unified-memory measurements): who has touched the page since it was allocated.
+    // 1: written through a span of its own (DirectStorage); 2: first touch by the title;
+    // 4: by d3d12_xs; 8: by another module.
+    unsigned char touched = 0;
 };
 
 // One XMemAllocatePhysicalPages call: a single pagefile-backed section holding all its pages,
@@ -143,6 +148,19 @@ struct RemapExclusive {
     RemapExclusive() { AcquireSRWLockExclusive(&remap_lock); }
     ~RemapExclusive() { ReleaseSRWLockExclusive(&remap_lock); }
 };
+
+// The mapping listener (bx_xmem_internal.h). The page calls collect the ranges they change while
+// they hold memory_lock and tell the listener once that lock is released, still under remap_lock.
+std::atomic<bx_xmem_mapping_listener_t> mapping_listener{nullptr};
+using ChangedRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
+
+void tell_listener(const ChangedRanges& ranges) {
+    const auto listener = mapping_listener.load();
+    if (!listener || ranges.empty()) return;
+    const DWORD error = GetLastError();
+    for (const auto& [begin, end] : ranges) listener(begin, end);
+    SetLastError(error);
+}
 
 using ReservePlaceholder = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG,
                                            MEM_EXTENDED_PARAMETER*, ULONG);
@@ -388,6 +406,57 @@ View* view_at(uintptr_t address) {
 
 LONG lazy_mapped = 0;   // slots mapped on first touch, logged every 4096
 
+// Diagnostic (unified-memory measurements): pages by who touched them. Counted under memory_lock.
+enum : unsigned char { kBySpan = 1, kByTitle = 2, kByD3D = 4, kByOther = 8 };
+struct TouchCounts {
+    LONG span = 0, title = 0, d3d = 0, other = 0;   // pages first touched this way
+    LONG span_then_title = 0, span_then_d3d = 0, span_then_other = 0;
+} touch_counts;
+
+struct ModuleRange {
+    uintptr_t begin = 0, end = 0;
+    bool holds(uintptr_t at) const { return at >= begin && at < end; }
+};
+ModuleRange module_range(const wchar_t* name) {
+    const HMODULE module = GetModuleHandleW(name);
+    if (!module) return {};
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    return {base, base + nt->OptionalHeader.SizeOfImage};
+}
+
+// Which module the faulting instruction lies in. Resolved before memory_lock is taken.
+unsigned char toucher_of(uintptr_t rip) {
+    static ModuleRange title = module_range(nullptr);
+    static ModuleRange d3d{};
+    if (!d3d.end) d3d = module_range(L"d3d12_xs.dll");
+    return title.holds(rip) ? kByTitle : d3d.holds(rip) ? kByD3D : kByOther;
+}
+
+// Records a first touch of `page` by `who`. Called with memory_lock held.
+void note_touch(Page* page, unsigned char who) {
+    if (page->touched & who) return;
+    const bool by_span = (page->touched & kBySpan) != 0;
+    const bool first = (page->touched & ~kBySpan) == 0;
+    page->touched |= who;
+    if (who == kBySpan) {
+        ++touch_counts.span;
+        return;
+    }
+    if (!first) return;   // counted for its first toucher only
+    if (who == kByTitle) {
+        ++touch_counts.title;
+        if (by_span) ++touch_counts.span_then_title;
+    } else if (who == kByD3D) {
+        ++touch_counts.d3d;
+        if (by_span) ++touch_counts.span_then_d3d;
+    } else {
+        ++touch_counts.other;
+        if (by_span) ++touch_counts.span_then_other;
+    }
+}
+
 // First touch of a recorded slot: map it and run the instruction again. Any instruction in the
 // process takes this path, the title's or a shim's. A system call writing into the slot does not
 // fault but fails, so those writers map the slot first: ReadFile through import_hooks.cpp, and
@@ -403,6 +472,8 @@ LONG CALLBACK lazy_fault(PEXCEPTION_POINTERS ep) {
     LONG verdict = EXCEPTION_CONTINUE_SEARCH;
     LONG touched = 0;
     size_t recorded = 0;
+    const unsigned char who = toucher_of(static_cast<uintptr_t>(ep->ContextRecord->Rip));
+    TouchCounts counts{};
     {
         Lock lock;
         recorded = views.size();
@@ -417,13 +488,22 @@ LONG CALLBACK lazy_fault(PEXCEPTION_POINTERS ep) {
             } else if (map_view(view)) {
                 verdict = EXCEPTION_CONTINUE_EXECUTION;
                 touched = InterlockedIncrement(&lazy_mapped);
+                note_touch(view->page, who);
             }
         }
+        counts = touch_counts;
     }
     if (touched % 4096 == 0 && touched) {
         char detail[96];
         std::snprintf(detail, sizeof(detail), "%ld slots mapped on first touch (%zu recorded)", touched, recorded);
         bx_log_emit(BX_LOG_INFO, "xmem", "lazy_map", detail);
+        char who_detail[256];
+        std::snprintf(who_detail, sizeof(who_detail),
+                      "64 KiB pages: written through spans %ld; first touched by the title %ld (%ld of them span-written), "
+                      "by d3d12_xs %ld (%ld span-written), by other modules %ld (%ld span-written)",
+                      counts.span, counts.title, counts.span_then_title, counts.d3d, counts.span_then_d3d, counts.other,
+                      counts.span_then_other);
+        bx_log_emit(BX_LOG_INFO, "xmem", "page_touches", who_detail);
     }
     SetLastError(saved_error);
     return verdict;
@@ -588,6 +668,7 @@ PVOID map_unreserved(SIZE_T count, const ULONG_PTR* tags) {
         SetLastError(error);
         return nullptr;
     }
+    for (View* v = pending; v; v = v->next) note_touch(v->page, kBySpan);
     publish(pending);
     return base;
 }
@@ -814,6 +895,8 @@ extern "C" BOOL WINAPI XMemAllocatePhysicalPages(uint64_t flags, PULONG_PTR num_
 // XMemFreePhysicalPages(NumberOfPages, PageArray). The GDK declares PageArray _In_reads_, so it is
 // never written. Unknown or duplicate tags fail with ERROR_INVALID_PARAMETER without changing
 // live views.
+static BOOL free_pages_locked(ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed);
+
 extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_array) {
     if (xmem_trace_on() && page_array && count) {
         char detail[160];
@@ -827,7 +910,19 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
     }
 
     RemapExclusive remap;
-    Lock lock;
+    ChangedRanges changed;
+    BOOL ok = FALSE;
+    {
+        Lock lock;
+        ok = free_pages_locked(count, page_array, &changed);
+    }
+    tell_listener(changed);
+    return ok;
+}
+
+// The body of XMemFreePhysicalPages, with memory_lock held. Every page slot it unmaps is added to
+// `changed`.
+static BOOL free_pages_locked(ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed) {
     SIZE_T validated = 0;
     for (; validated < count; ++validated) {
         Page* page = find_page(page_array[validated]);
@@ -841,7 +936,11 @@ extern "C" BOOL WINAPI XMemFreePhysicalPages(ULONG_PTR count, PULONG_PTR page_ar
     }
 
     for (auto at = views.begin(); at != views.end();) {
-        if (!drop_pages(at, [](const Page* page, uintptr_t) { return page->releasing; })) {
+        const auto freed = [&](const Page* page, uintptr_t page_at) {
+            if (page->releasing) changed->emplace_back(page_at, page_at + small_page);
+            return page->releasing;
+        };
+        if (!drop_pages(at, freed)) {
             const DWORD error = GetLastError();
             for (SIZE_T i = 0; i < count; ++i) find_page(page_array[i])->releasing = false;
             SetLastError(error);
@@ -878,28 +977,37 @@ extern "C" PVOID WINAPI XMemMapPhysicalPages(PVOID address, ULONG_PTR count, PUL
     }
     if (!have_placeholder_api()) return nullptr;
     RemapExclusive remap;
-    Lock lock;
     auto* base = static_cast<BYTE*>(address);
     const auto begin = reinterpret_cast<uintptr_t>(address);
-    if (address) {
-        if (Reservation* reservation = find_reservation(begin, begin + count * small_page)) {
-            return map_reserved(reservation, base, count, page_array);
+    PVOID result = nullptr;
+    bool changed = false;   // the range may show other memory now, also when the call failed part way
+    {
+        Lock lock;
+        if (address) {
+            if (Reservation* reservation = find_reservation(begin, begin + count * small_page)) {
+                changed = true;
+                result = map_reserved(reservation, base, count, page_array);
+            } else if (!page_array) {
+                changed = true;
+                result = unmap_span(base, count, small_page);
+            } else {
+                SetLastError(ERROR_INVALID_PARAMETER);
+            }
+        } else if (!page_array) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+        } else {
+            result = map_unreserved(count, page_array);
         }
-        if (!page_array) return unmap_span(base, count, small_page);
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return nullptr;
     }
-    if (!page_array) {
-        SetLastError(ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
-    return map_unreserved(count, page_array);
+    if (changed) tell_listener({{begin, begin + count * small_page}});
+    return result;
 }
 
 // XMemMapPhysicalPagesScatter(VirtualAddressArray, NumberOfPages, PageArray): parallel arrays of
 // 64 KB slots in XMEM_MAPPABLE reservations and page tags. A NULL `page_array`, or a 0 tag,
 // unmaps the slot. All entries are checked before any is changed.
 static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array);
+static BOOL scatter_locked(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed);
 
 extern "C" BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR count,
                                                   PULONG_PTR page_array) {
@@ -937,7 +1045,18 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
     }
     if (!have_placeholder_api()) return FALSE;
     RemapExclusive remap;
-    Lock lock;
+    ChangedRanges changed;
+    BOOL ok = FALSE;
+    {
+        Lock lock;
+        ok = scatter_locked(addresses, count, page_array, &changed);
+    }
+    tell_listener(changed);
+    return ok;
+}
+
+// The body of the scatter call, with memory_lock held. Every run it touches is added to `changed`.
+static BOOL scatter_locked(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_array, ChangedRanges* changed) {
     for (ULONG_PTR i = 0; i < count; ++i) {
         const auto slot = reinterpret_cast<uintptr_t>(addresses[i]);
         Reservation* reservation = slot % small_page == 0 ? find_reservation(slot, slot + small_page) : nullptr;
@@ -965,6 +1084,7 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
                     : !(page_array && page_array[j]))) {
             ++j;
         }
+        changed->emplace_back(begin, begin + (j - i) * small_page);
         if (!unmap_range(begin, begin + (j - i) * small_page)) return FALSE;
         if (tag) {
             View* view = map_run(reservation, find_page(tag), j - i, slot, reservation->protect);
@@ -974,6 +1094,22 @@ static BOOL scatter_impl(PVOID* addresses, ULONG_PTR count, PULONG_PTR page_arra
         i = j;
     }
     return TRUE;
+}
+
+namespace bx_xmem {
+
+void notify_mapping_changed(uintptr_t begin, uintptr_t end) {
+    if (end > begin) tell_listener({{begin, end}});
+}
+
+} // namespace bx_xmem
+
+extern "C" void bx_xmem_set_mapping_listener(bx_xmem_mapping_listener_t listener) {
+    mapping_listener.store(listener);
+}
+
+extern "C" uint64_t bx_xmem_map_range(uint64_t va, uint64_t size) {
+    return bx_xmem::map_untouched(static_cast<uintptr_t>(va), static_cast<size_t>(size));
 }
 
 extern "C" void bx_xmem_remap_guard_enter(void) {

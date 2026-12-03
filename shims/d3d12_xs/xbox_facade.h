@@ -70,6 +70,13 @@ const BxXboxIface* bx_xbox_iface_for(REFIID riid);
    and that is logged. */
 void* bx_xbox_wrap(REFIID riid, void* host, HRESULT* failure = nullptr);
 
+/* The interface to ask a host object for when a title names `riid`: the PC interface the Xbox
+   table for `riid` forwards to, or `riid` itself when no table answers it. A title names Xbox
+   interface IDs, some of which no PC interface has (the command lists from
+   ID3D12GraphicsCommandList4 on); D3DMetal answers those, a host that knows only the PC IDs
+   returns E_NOINTERFACE. */
+REFIID bx_xbox_host_riid(REFIID riid);
+
 /* After a (REFIID, void**) creation call: wraps a successful result. */
 HRESULT bx_xbox_wrap_result(HRESULT hr, REFIID riid, void** ppv);
 
@@ -221,6 +228,31 @@ D3D12_GPU_VIRTUAL_ADDRESS bx_xbox_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title);
 /* True, with the host address in *host, when `title` lies in memory this layer has a host buffer
  * for; false (and *host untouched) otherwise. */
 bool bx_xbox_try_host_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, D3D12_GPU_VIRTUAL_ADDRESS* host);
+/* Unified title memory (unified_memory.h). A placed buffer whose host buffer is the title's memory
+   starts `bias` bytes into that host buffer: every call that names the buffer to the host with an
+   offset adds bx_xbox_buffer_bias(host) (0 for every other resource). bx_xbox_unified_buffer says
+   whether `host` is such a buffer and gives the title's address and description of it. */
+uint64_t bx_xbox_buffer_bias(ID3D12Resource* host);
+bool bx_xbox_unified_buffer(ID3D12Resource* host, uint64_t* title_va, D3D12_RESOURCE_DESC* title_desc, uint64_t* bias);
+/* A whole-resource copy between buffers of which one is such a buffer: its host buffer is larger
+   than the title's buffer and starts before it, so the copy is made as a region of the title's
+   size. Returns false when neither is one (the caller then copies as before). */
+bool bx_xbox_copy_unified_buffers(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src);
+/* The host buffer for a view of placed buffer `host` whose elements are `element` bytes, and the
+   view's first element in it (`*first` is moved to it). A view counts whole elements from the
+   start of the buffer it is made on. A placed buffer that is the title's memory serves the view
+   itself when the element size divides its bias. Otherwise the view is made on a buffer kept over
+   the same memory from a start that fits (unified_memory.h, bx_unified_cover), and when there is
+   none on a copy of the title's buffer, as every view was before (counted and logged). `writable`:
+   a shader writes through the view. Any other resource is returned as it is. */
+ID3D12Resource* bx_xbox_buffer_for_view(ID3D12Device* device, ID3D12Resource* host, UINT element, UINT64* first,
+                                        bool writable = false);
+extern "C" {
+/* ID3D12Resource::GetDesc and GetDesc1: such a buffer reports the description the title gave it,
+   not its larger host buffer's. */
+D3D12_RESOURCE_DESC* STDMETHODCALLTYPE bx_xbox_resource_get_desc(void* self, D3D12_RESOURCE_DESC* out);
+D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE bx_xbox_resource_get_desc1(void* self, D3D12_RESOURCE_DESC1* out);
+}
 /* Title memory bound as index or vertex data (placed_x.cpp). Finds the host buffer that holds
  * [title, title + size), creating one for plain title memory that has none, gives its address
  * in *host and records the range on `list` so that it is copied from the title memory when the
@@ -256,6 +288,21 @@ ID3D12Resource* bx_xbox_texture_contents(ID3D12Resource* host, BxTextureUploads*
 /* Before a title's GPU copy or resolve writes `host` (a host resource): a texture whose memory is
    mapped at first use (placed_x.cpp, #782) gets it now, so the write is kept. */
 void bx_xbox_texture_memory_for_write(ID3D12Resource* host);
+/* Diagnostic (unified-memory measurements): the title used host resource `host`. `how`: 1 bound as a
+   render target or depth buffer, 2 named in a barrier, 4 read or written by a translated draw's view,
+   8 source or destination of a copy or resolve. */
+void bx_xbox_note_resource_use(ID3D12Resource* host, unsigned how);
+/* Diagnostic: a render-target or depth view at host descriptor `handle` shows `host`; and that view
+   was bound. */
+void bx_xbox_note_target_view(uint64_t handle, ID3D12Resource* host);
+void bx_xbox_note_target_bound(uint64_t handle);
+/* Diagnostics (unified-memory survey, placed_x.cpp): how buffer views, constant buffers and page
+   remaps would fare if host buffers aliased title memory. `kind`: 0 raw, 1 structured, 2 typed,
+   3 element size unknown. `title_va` is where the view's resource starts in title memory. */
+void bx_xbox_survey_buffer_view(uint64_t title_va, UINT element_bytes, int kind);
+void bx_xbox_survey_resource_view(ID3D12Resource* host, UINT element_bytes, int kind);
+void bx_xbox_survey_cbv(uint64_t title_va, bool at_use);
+void bx_xbox_survey_remap(uint64_t page_va);
 
 /* Logs a host call that failed (`host_call_failed`), so a refusal is never silent. */
 void bx_xbox_log_host_failure(const char* iface, const char* method, HRESULT hr);
@@ -265,6 +312,9 @@ bool bx_xbox_fence_slot(uint64_t address, ID3D12Fence** host);
 void bx_xbox_fence_forget(IUnknown* host);
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_fence_get_gpu_address_x(void* self);
 HRESULT STDMETHODCALLTYPE bx_xbox_fence_signal(void* self, UINT64 value);
+/* ID3D12Heap1::GetProtectedResourceSession. The Xbox heap is hosted on ID3D12Heap, which every
+   host has; the call goes to the host's ID3D12Heap1 when it has one. */
+HRESULT STDMETHODCALLTYPE bx_xbox_heap_get_protected_resource_session(void* self, REFIID riid, void** session);
 HRESULT STDMETHODCALLTYPE bx_xbox_queue_signal(void* self, ID3D12Fence* fence, UINT64 value);
 HRESULT STDMETHODCALLTYPE bx_xbox_queue_wait(void* self, ID3D12Fence* fence, UINT64 value);
 void STDMETHODCALLTYPE bx_xbox_list_wait64_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, D3D12_COMPARISON_FUNC compare,
@@ -393,10 +443,12 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
                                                                     DXGI_FORMAT* castable, REFIID riid, void** ppv);
 
 /* Creates an unordered-access view on the host, or a null view (logged as unimplemented) when the
- * resource is a depth-stencil texture, which the host cannot give one (console_formats.cpp). */
+ * resource is a depth-stencil texture, which the host cannot give one (console_formats.cpp). A
+ * nonzero `mark_handle` (the title's descriptor handle) also leaves the console marker of the view
+ * as made on the host: its host resource and description, with a shared buffer's offset. */
 void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12Resource* counter,
                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE host_dest,
-                             const char* method);
+                             const char* method, uint64_t mark_handle = 0);
 
 /* Entry points that only translate console-only formats before the host call (console_formats.cpp). */
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info(void* self, UINT mask, UINT count,

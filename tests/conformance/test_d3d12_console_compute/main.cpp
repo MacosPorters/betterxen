@@ -18,6 +18,8 @@
  *      and buffer atomics (buffer_atomic_add ... glc) produce bit-exact output on D3DMetal;
  *   6. An untranslatable compute shader is accepted at CreateComputePipelineStateX and skipped at
  *      Dispatch without crashing, logging the refusal reason.
+ *   9. A table UAV of a depth-stencil texture (console-only combination) resolves to the null view
+ *      the host was given, so a translated dispatch through it completes instead of ending the process.
  *   7. Optional BX_CORPUS_DIR mode: when set, loads all 8 compiled corpus compute containers
  *      (fill, groupid, floatmath, branch, loop, lds, atomic, wave), strips any DXIL chunk in memory
  *      so they are ACCC-only, dispatches each through d3d12_xs, and validates every output dword
@@ -1146,6 +1148,46 @@ int main() {
         }
         if (pso8) slot<ReleaseFn>(pso8, kRelease)(pso8);
         if (root8) slot<ReleaseFn>(root8, kRelease)(root8);
+    }
+
+    // Case 9: a table UAV of a depth-stencil texture. The console allows ALLOW_DEPTH_STENCIL with
+    // ALLOW_UNORDERED_ACCESS; the host cannot make that view, and Metal ends the process on it, so
+    // the shim gives the host a null view. The descriptor's console marker must resolve to the same
+    // null view at a translated dispatch: before the fix it resolved to a view of the depth texture,
+    // and the process ended at this dispatch (no PASS line).
+    {
+        D3D12_RESOURCE_DESC depth_desc = tex_desc;
+        depth_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        depth_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        void* depth9 = nullptr;
+        const HRESULT hr9 = slot<CreateCommittedFn>(dev, kDevCreateCommittedResource)(
+            dev, &default_hp, D3D12_HEAP_FLAG_NONE, &depth_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, nullptr,
+            __uuidof(ID3D12Resource), &depth9);
+        if (hr9 == S_OK && depth9) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC depth_uav{};
+            depth_uav.Format = DXGI_FORMAT_R32_FLOAT;
+            depth_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            // Made at slot 4, carried to slot 5 by a title-side memcpy, as the title does.
+            slot<CreateUavFn>(dev, kDevCreateUnorderedAccessView)(dev, depth9, nullptr, &depth_uav,
+                                                                  {heap_start.ptr + 4 * 32});
+            std::memcpy(reinterpret_cast<void*>(heap_start.ptr + 5 * 32),
+                        reinterpret_cast<const void*>(heap_start.ptr + 4 * 32), 32);
+            slot<ResetAllocFn>(allocator, 8)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+            void* heaps9[] = {heap};
+            slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps9);
+            slot<SetObjectFn>(list, kListSetComputeRootSignature)(list, root2);
+            slot<SetTableFn>(list, kListSetComputeRootDescriptorTable)(list, 0, {heap_start.ptr + 5 * 32});
+            slot<SetObjectFn>(list, kListSetPipelineState)(list, pso2);
+            slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
+            CHECK(execute_and_wait(queue, list, fence, fence_val),
+                  "Case 9: a dispatch through a depth-stencil texture's UAV (a null view) completed");
+            slot<ReleaseFn>(depth9, kRelease)(depth9);
+        } else {
+            // A host that refuses the resource cannot reach the view; say so instead of passing silently.
+            std::printf("note: host refused a depth-stencil texture with unordered access (hr=0x%08lx); Case 9 did not run\n",
+                        static_cast<unsigned long>(hr9));
+        }
     }
 
     for (void* obj :

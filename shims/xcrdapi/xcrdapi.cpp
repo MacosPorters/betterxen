@@ -590,8 +590,35 @@ bool dstorage_trace_enabled() {
     return on;
 }
 
+// Diagnostic (unified-memory measurements): bytes delivered, by destination and codec, logged at
+// most every 10 s.
+void count_delivery(const Request& request, HRESULT hr) {
+    static std::atomic<uint64_t> pages_bcpack{0}, pages_zlib{0}, pages_plain{0}, memory_bytes{0}, resource_bytes{0}, requests{0}, next{0};
+    if (FAILED(hr)) return;
+    const bool packed = request.compression == compression_zlib || request.compression == compression_bcpack;
+    const uint64_t out = packed ? request.output_size : request.size;
+    ++requests;
+    if (request.resource) resource_bytes += out;
+    else if (!request.page_array) memory_bytes += out;
+    else if (request.compression == compression_bcpack) pages_bcpack += out;
+    else if (request.compression == compression_zlib) pages_zlib += out;
+    else pages_plain += out;
+    const uint64_t now = GetTickCount64();
+    uint64_t due = next.load();
+    if (now < due || !next.compare_exchange_strong(due, now + 10000)) return;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    char detail[240];
+    std::snprintf(detail, sizeof(detail),
+                  "delivered MiB so far: to physical pages BCPack %.0f, zlib %.0f, uncompressed %.0f; to memory addresses %.0f; "
+                  "to resources %.0f; requests %llu",
+                  pages_bcpack.load() / kMiB, pages_zlib.load() / kMiB, pages_plain.load() / kMiB, memory_bytes.load() / kMiB,
+                  resource_bytes.load() / kMiB, static_cast<unsigned long long>(requests.load()));
+    bx_log_emit(BX_LOG_INFO, "xcrdapi", "dstorage_delivered", detail);
+}
+
 CopyResult fulfill(HANDLE file, const Request& request) {
     const CopyResult result = fulfill_request(file, request);
+    count_delivery(request, result.hr);
     if (!dstorage_trace_enabled() || request.resource) return result;
     static std::atomic<UINT> traced{0};
     if (traced.fetch_add(1) >= 20000) return result;

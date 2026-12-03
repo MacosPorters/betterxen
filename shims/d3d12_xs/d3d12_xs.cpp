@@ -1,4 +1,5 @@
 #include "proxy.h"
+#include "unified_memory.h"
 #include "vmem.h"
 #include "xbox_facade.h"
 
@@ -53,6 +54,29 @@ void log_serialize_failure(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc, HRES
     std::snprintf(detail, sizeof(detail), "hr=0x%08lx %s host_error=%s", static_cast<unsigned long>(hr), shape,
                   message[0] ? message : "(none)");
     bx_log_emit(BX_LOG_WARN, "d3d12_xs", "root_signature_serialize_failed", detail);
+}
+
+// A host that checks shader container hashes, as Windows does, refuses the unsigned DXIL this
+// layer's translator produces. Direct3D 12 defines one way to have such shaders taken: experimental
+// shader models (D3D12ExperimentalShaderModels), enabled before a device exists. D3DMetal takes
+// unsigned shaders either way. Asked once, before the first host device; the answer is logged.
+// BX_D3D12_EXPERIMENTAL=0 skips the call.
+void enable_unsigned_shaders(HMODULE d3d12) {
+    static std::atomic<bool> asked{false};
+    if (asked.exchange(true)) return;
+    char off[4] = {};
+    if (GetEnvironmentVariableA("BX_D3D12_EXPERIMENTAL", off, sizeof(off)) == 1 && off[0] == '0') return;
+    using EnableFn = HRESULT(WINAPI*)(UINT, const IID*, void*, UINT*);
+    auto enable = reinterpret_cast<EnableFn>(reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12EnableExperimentalFeatures")));
+    if (!enable) {
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "experimental_shader_models", "the host has no D3D12EnableExperimentalFeatures");
+        return;
+    }
+    static const GUID shader_models = {0x76f5573e, 0xf13a, 0x40f5, {0xb2, 0x97, 0x81, 0xce, 0x9e, 0x18, 0x93, 0x3f}};
+    const HRESULT hr = enable(1, &shader_models, nullptr, nullptr);
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "D3D12EnableExperimentalFeatures(shader models) hr=0x%08lx", static_cast<unsigned long>(hr));
+    bx_log_emit(BX_LOG_INFO, "d3d12_xs", "experimental_shader_models", detail);
 }
 
 void initialize_trace_flag() {
@@ -119,6 +143,7 @@ HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID r
     }
     HRESULT hr = S_OK;
     if (!host) {
+        enable_unsigned_shaders(d3d12);
         hr = create(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&host));
         if (FAILED(hr) || !host) {
             char detail[96];
@@ -128,6 +153,7 @@ HRESULT WINAPI D3D12XboxCreateDevice(PVOID adapter, const void* params, REFIID r
         }
     }
 
+    bx_unified_init(host);   // can this host wrap title memory in a buffer? (unified_memory.h)
     BxDeviceProxy* proxy = BxDeviceProxy::create(host);
     host->Release();
     if (!proxy) {

@@ -30,6 +30,7 @@
 
 #include "console_pipelines.h"
 #include "title_memory.h"
+#include "unified_memory.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -248,6 +249,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     BxXboxUnwrapArray<ID3D12CommandList> host(lists, count);
     if (!host.ok()) return;
     bx_xbox_placed_note_submission();   // releases implicit shadows replaced long enough ago (#782)
+    bx_unified_note_submission();       // and shared buffers whose memory the title has remapped
     std::vector<std::vector<Write>> ops(count);
     bool any = false;
     {

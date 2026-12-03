@@ -611,9 +611,124 @@ void STDMETHODCALLTYPE bx_xbox_list_copy_resource_x(void* self, ID3D12Resource* 
             bx_log_emit(BX_LOG_WARN, "d3d12_xs", "copy_resource_x", detail);
         }
     }
+    if (bx_xbox_copy_unified_buffers(bx_xbox_host<ID3D12GraphicsCommandList>(self), bx_xbox_unwrap_as<ID3D12Resource>(dst),
+                                     bx_xbox_unwrap_as<ID3D12Resource>(src))) {
+        return;
+    }
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->CopyResource(bx_xbox_unwrap_as<ID3D12Resource>(dst),
                                                                 bx_xbox_unwrap_as<ID3D12Resource>(src));
 }
+
+namespace {
+
+/* Indirect arguments in title memory (#824).
+ *
+ * On the console the GPU reads an ExecuteIndirect's arguments (and its count) from the title's
+ * memory when the command executes. With unified title memory (unified_memory.h) the argument
+ * buffer is that memory, so the contract holds by itself. But a host GPU that reads indirect
+ * arguments straight from a buffer over imported memory was observed not to finish the list
+ * (Mullion, target build: a 16-group dispatch whose arguments read (16, 1, 1) never completed;
+ * the same work as a direct Dispatch did). So the list first copies the argument range, and the
+ * count, into a buffer of this layer's own, on the GPU and in the same list, and the host reads
+ * them from there. The copy executes where the title's command does, so arguments written by
+ * earlier GPU work are the ones read, as on the console.
+ *
+ * The buffer is a ring of 256-byte-aligned slots. A slot is reused after the ring wraps (4 MiB,
+ * 16,384 single dispatches); work that old is assumed finished. */
+std::mutex g_signature_lock;
+std::unordered_map<const void*, UINT> g_signature_strides;   // host command signature -> ByteStride
+
+constexpr uint64_t kIndirectRingBytes = 4ull << 20;
+constexpr uint64_t kIndirectSlotAlign = 256;
+std::mutex g_ring_lock;
+ID3D12Resource* g_ring = nullptr;   // never released: lists recorded against it may still run
+uint64_t g_ring_next = 0;
+
+UINT signature_stride(ID3D12CommandSignature* host) {
+    std::lock_guard<std::mutex> guard(g_signature_lock);
+    auto it = g_signature_strides.find(host);
+    return it == g_signature_strides.end() ? 0 : it->second;
+}
+
+/* A slot of `bytes` in the ring, or false (no device, no ring, or too large for it). */
+bool ring_slot(ID3D12GraphicsCommandList* list, uint64_t bytes, ID3D12Resource** ring, uint64_t* offset) {
+    const uint64_t size = (bytes + kIndirectSlotAlign - 1) & ~(kIndirectSlotAlign - 1);
+    if (!size || size > kIndirectRingBytes / 8) return false;
+    std::lock_guard<std::mutex> guard(g_ring_lock);
+    if (!g_ring) {
+        ID3D12Device* device = nullptr;
+        if (FAILED(list->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&device))) || !device) return false;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = kIndirectRingBytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_ring));
+        device->Release();
+        if (FAILED(hr) || !g_ring) {
+            g_ring = nullptr;
+            bx_xbox_log_host_failure("XboxGraphicsCommandList", "ExecuteIndirect(argument buffer)", hr);
+            return false;
+        }
+    }
+    if (g_ring_next + size > kIndirectRingBytes) g_ring_next = 0;
+    *ring = g_ring;
+    *offset = g_ring_next;
+    g_ring_next += size;
+    return true;
+}
+
+void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = resource;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = after;
+    list->ResourceBarrier(1, &barrier);
+}
+
+/* ExecuteIndirect with its arguments (and count) copied into the ring first, when either lies in
+   a buffer that is title memory. False when it does not apply; the caller then forwards as is. */
+bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSignature* signature, UINT max_commands,
+                                ID3D12Resource* arguments, UINT64 arguments_offset, ID3D12Resource* count, UINT64 count_offset) {
+    if (!arguments || !max_commands) return false;
+    const bool shared = bx_xbox_unified_buffer(arguments, nullptr, nullptr, nullptr) ||
+                        (count && bx_xbox_unified_buffer(count, nullptr, nullptr, nullptr));
+    if (!shared) return false;
+    const UINT stride = signature_stride(signature);
+    if (!stride) return false;
+    const uint64_t bytes = static_cast<uint64_t>(stride) * max_commands;
+    const uint64_t count_at = (bytes + kIndirectSlotAlign - 1) & ~(kIndirectSlotAlign - 1);
+    ID3D12Resource* ring = nullptr;
+    uint64_t base = 0;
+    if (!ring_slot(list, count ? count_at + sizeof(UINT) : bytes, &ring, &base)) return false;
+    // The ring is COMMON between commands: the copies promote it to COPY_DEST.
+    list->CopyBufferRegion(ring, base, arguments, arguments_offset + bx_xbox_buffer_bias(arguments), bytes);
+    if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset + bx_xbox_buffer_bias(count), sizeof(UINT));
+    transition(list, ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    list->ExecuteIndirect(signature, max_commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
+    transition(list, ring, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    static std::atomic<uint64_t> n{0};
+    const uint64_t k = ++n;
+    if ((k & (k - 1)) == 0) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail),
+                      "arguments in title memory (%llu bytes%s) are copied into this layer's buffer before the host reads them; total=%llu",
+                      static_cast<unsigned long long>(bytes), count ? " and a count" : "", static_cast<unsigned long long>(k));
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "indirect_arguments", detail);
+    }
+    return true;
+}
+
+} // namespace
 
 void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSignature* signature, UINT max_commands,
                                                      ID3D12Resource* arguments, UINT64 arguments_offset,
@@ -621,8 +736,15 @@ void STDMETHODCALLTYPE bx_xbox_list_execute_indirect(void* self, ID3D12CommandSi
     BX_D3D_TRACE("XboxGraphicsCommandList", "ExecuteIndirect");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
     if (list_skips(list, "ExecuteIndirect", true, true)) return;
-    list->ExecuteIndirect(bx_xbox_unwrap_as(signature), max_commands, bx_xbox_unwrap_as(arguments), arguments_offset,
-                          bx_xbox_unwrap_as(count), count_offset);
+    ID3D12Resource* host_arguments = bx_xbox_unwrap_as(arguments);
+    ID3D12Resource* host_count = bx_xbox_unwrap_as(count);
+    ID3D12CommandSignature* host_signature = bx_xbox_unwrap_as(signature);
+    if (execute_indirect_from_ring(list, host_signature, max_commands, host_arguments, arguments_offset, host_count, count_offset)) {
+        return;
+    }
+    list->ExecuteIndirect(bx_xbox_unwrap_as(signature), max_commands, host_arguments,
+                          arguments_offset + bx_xbox_buffer_bias(host_arguments), host_count,
+                          count_offset + bx_xbox_buffer_bias(host_count));
 }
 
 } // extern "C"
@@ -673,6 +795,10 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(voi
     std::snprintf(detail, sizeof(detail), "stride=%u args=[%s] root_signature=%d hr=0x%08lx%s", desc->ByteStride, types,
                   root ? 1 : 0, static_cast<unsigned long>(hr), console_only ? " (console argument types)" : "");
     bx_log_emit(FAILED(hr) ? BX_LOG_WARN : BX_LOG_INFO, "d3d12_xs", "command_signature", detail);
+    if (SUCCEEDED(hr) && *ppv) {
+        std::lock_guard<std::mutex> guard(g_signature_lock);
+        g_signature_strides[*ppv] = desc->ByteStride;   // a title makes a handful; never erased
+    }
     return SUCCEEDED(hr) ? bx_xbox_wrap_result(hr, riid, ppv) : hr;
 }
 

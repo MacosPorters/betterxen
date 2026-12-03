@@ -49,16 +49,36 @@ void bx_note_console_format(DXGI_FORMAT format, const char* where) {
  * unimplemented, so the gap is visible in every run report instead of ending the process. */
 void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12Resource* counter,
                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE host_dest,
-                             const char* method) {
+                             const char* method, uint64_t mark_handle) {
     BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> translated;
     desc = translated.of(desc, method);
+    // A buffer that is the title's own memory starts some bytes into its host buffer
+    // (xbox_facade.h, bx_xbox_buffer_for_view); so does a counter kept in one.
+    D3D12_UNORDERED_ACCESS_VIEW_DESC biased{};
+    if (desc && host && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT element = raw ? 4
+                             : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride
+                                                                : bx_texture_element_bytes(desc->Format, &block);
+        biased = *desc;
+        host = bx_xbox_buffer_for_view(device, host, block ? 0 : element, &biased.Buffer.FirstElement, true);
+        biased.Buffer.CounterOffsetInBytes += bx_xbox_buffer_bias(counter);
+        desc = &biased;
+    }
     if (host && (host->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
         BX_STUB_LOG("d3d12_xs.dll", "CreateUnorderedAccessView(depth-stencil resource)");
         // A null view needs a description; without one the descriptor is left as it was.
         if (desc) device->CreateUnorderedAccessView(nullptr, nullptr, desc, host_dest);
+        // The console marker is the same null view: resolving it at submission must not make the
+        // view the host cannot have (Metal ends the process on it).
+        if (mark_handle && desc) bx_console_mark_uav(mark_handle, nullptr, nullptr, desc);
         return;
     }
     device->CreateUnorderedAccessView(host, counter, desc, host_dest);
+    // Translated shaders find the view through its marker (console_descriptors.cpp), with the host
+    // resource and description the view was made with.
+    if (mark_handle) bx_console_mark_uav(mark_handle, host, counter, desc);
 }
 
 namespace {
@@ -227,6 +247,17 @@ void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID
     BxHostFormat<D3D12_SHADER_RESOURCE_VIEW_DESC> host;
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc = host.of(desc, "CreateShaderResourceView");
+    D3D12_SHADER_RESOURCE_VIEW_DESC biased{};
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {   // the survey call is a diagnostic
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT e = raw ? 4 : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : bx_texture_element_bytes(desc->Format, &block);
+        bx_xbox_survey_resource_view(host_resource, block ? 0 : e, raw ? 0 : desc->Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+        // A buffer that is the title's own memory starts some bytes into its host buffer.
+        biased = *host_desc;
+        host_resource = bx_xbox_buffer_for_view(bx_xbox_host<ID3D12Device>(self), host_resource, block ? 0 : e, &biased.Buffer.FirstElement);
+        host_desc = &biased;
+    }
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     bx_console_mark_srv(dest.ptr, host_resource, host_desc);
 }
@@ -235,13 +266,16 @@ void STDMETHODCALLTYPE bx_xbox_device_create_unordered_access_view(void* self, I
                                                                    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                                    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     BX_D3D_TRACE("XboxDevice", "CreateUnorderedAccessView");
-    ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
-    ID3D12Resource* host_counter = bx_xbox_unwrap_as<ID3D12Resource>(counter);
-    BxHostFormat<D3D12_UNORDERED_ACCESS_VIEW_DESC> host_fmt;
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* host_desc = host_fmt.of(desc, "CreateUnorderedAccessView");
-    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), host_resource, host_counter, desc,
-                            bx_xbox_host_cpu_handle(dest), "CreateUnorderedAccessView");
-    bx_console_mark_uav(dest.ptr, host_resource, host_counter, host_desc);
+    if (desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {   // diagnostic (unified-memory survey)
+        const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+        bool block = false;
+        const UINT e = raw ? 4 : desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : bx_texture_element_bytes(desc->Format, &block);
+        bx_xbox_survey_resource_view(bx_xbox_unwrap_as<ID3D12Resource>(resource), block ? 0 : e,
+                                     raw ? 0 : desc->Buffer.StructureByteStride ? 1 : (e && !block) ? 2 : 3);
+    }
+    bx_xbox_create_host_uav(bx_xbox_host<ID3D12Device>(self), bx_xbox_unwrap_as<ID3D12Resource>(resource),
+                            bx_xbox_unwrap_as<ID3D12Resource>(counter), desc, bx_xbox_host_cpu_handle(dest),
+                            "CreateUnorderedAccessView", dest.ptr);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D12Resource* resource,
@@ -252,6 +286,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_RENDER_TARGET_VIEW_DESC* host_desc = host.of(desc, "CreateRenderTargetView");
     bx_xbox_host<ID3D12Device>(self)->CreateRenderTargetView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_xbox_note_target_view(bx_xbox_host_cpu_handle(dest).ptr, host_resource);
     bx_console_rtv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
 }
 
@@ -263,6 +298,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_depth_stencil_view(void* self, ID3D
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_DEPTH_STENCIL_VIEW_DESC* host_desc = host.of(desc, "CreateDepthStencilView");
     bx_xbox_host<ID3D12Device>(self)->CreateDepthStencilView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
+    bx_xbox_note_target_view(bx_xbox_host_cpu_handle(dest).ptr, host_resource);
     bx_console_dsv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));
 }
 
