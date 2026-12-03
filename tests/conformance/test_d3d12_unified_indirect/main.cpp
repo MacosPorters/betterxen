@@ -11,12 +11,21 @@
  * from a buffer over imported memory never finished, though they held (16, 1, 1). Without a fix
  * this test's first submission does not complete within 10 s.
  *
+ * BX_INDIRECT_COPY=0 turns the shim's copy off, so the host reads the arguments where they are: run
+ * that way, this test measures the host itself, and case 3 shows whether it sees such a write.
+ *
  * Checked, with expected values computed here (fill_cs66: word i = f(i), the documented kernel):
  *   1. arguments (3, 1, 1) written by the CPU into title memory after the buffer was placed: the
  *      dispatch writes exactly words 0..191 and leaves 192..255 as they were;
  *   2. arguments (2, 1, 1) copied into the same buffer by the GPU earlier in the same list: the
  *      dispatch writes exactly words 0..127;
- *   3. the shim logs that it read the arguments through a buffer of its own.
+ *   3. arguments (2, 1, 1) copied by the GPU through a second buffer the title placed at the same
+ *      address (its own host buffer over the same pages), then an aliasing barrier to the argument
+ *      buffer: the dispatch writes exactly words 0..127. A write through one host buffer must be
+ *      seen by an indirect read through another over the same memory; on the title, arguments are
+ *      written by earlier GPU work, which may reach the memory through another host buffer than
+ *      the one the indirect read names (#824);
+ *   4. the shim logs that it read the arguments through a buffer of its own.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 11 CreateComputePipelineState, 16 CreateRootSignature, 27 CreateCommittedResource, 36 CreateFence,
@@ -316,13 +325,15 @@ int main() {
     const D3D12_RESOURCE_DESC staging = buffer_desc(kWords * 8);   // initial words, then GPU-side arguments
     void* out1 = nullptr;
     void* out2 = nullptr;
+    void* out3 = nullptr;
     void* upload = nullptr;
     void* readback = nullptr;
     committed(g.dev, &default_heap, D3D12_HEAP_FLAG_NONE, &out_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), &out1);
     committed(g.dev, &default_heap, D3D12_HEAP_FLAG_NONE, &out_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), &out2);
+    committed(g.dev, &default_heap, D3D12_HEAP_FLAG_NONE, &out_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), &out3);
     committed(g.dev, &upload_heap, D3D12_HEAP_FLAG_NONE, &staging, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &upload);
     committed(g.dev, &readback_heap, D3D12_HEAP_FLAG_NONE, &small, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), &readback);
-    if (!g.queue || !g.allocator || !g.list || !g.fence || !root || !pso || !signature || !out1 || !out2 || !upload || !readback) {
+    if (!g.queue || !g.allocator || !g.list || !g.fence || !root || !pso || !signature || !out1 || !out2 || !out3 || !upload || !readback) {
         std::fprintf(stderr, "FAIL: test_d3d12_unified_indirect: setup (root %p pso %p signature %p)\n", root, pso, signature);
         return 1;
     }
@@ -404,7 +415,30 @@ int main() {
     std::memcpy(now, args_at + 64, sizeof(now));
     CHECK(now[0] == 2 && now[1] == 1 && now[2] == 1, "title memory holds the GPU's arguments (%u, %u, %u)", now[0], now[1], now[2]);
 
-    // 3. How the shim read them.
+    // 3. Arguments copied by the GPU through another buffer placed at the same address.
+    void* alias = nullptr;
+    hr = slot<CreatePlacedXFn>(g.dev, kDevCreatePlacedResourceX)(g.dev, reinterpret_cast<uintptr_t>(buffer_at), &args_desc,
+                                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), &alias);
+    CHECK(hr == S_OK && alias, "CreatePlacedResourceX of a second buffer at the same address hr=0x%08lx", static_cast<unsigned long>(hr));
+    if (alias) {
+        std::memcpy(args_at + 128, cpu_args, sizeof(cpu_args));   // what the CPU last wrote there: 3 groups
+        slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, out3, 0, upload, 0, kWords * 4);
+        slot<CopyRegionFn>(g.list, kListCopyBufferRegion)(g.list, alias, region + 128, upload, kWords * 4, 12);
+        g.barrier(alias, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        D3D12_RESOURCE_BARRIER aliasing{};
+        aliasing.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        aliasing.Aliasing.pResourceBefore = static_cast<ID3D12Resource*>(alias);
+        aliasing.Aliasing.pResourceAfter = static_cast<ID3D12Resource*>(args);
+        slot<BarrierFn>(g.list, kListResourceBarrier)(g.list, 1, &aliasing);
+        g.barrier(out3, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        dispatch(out3, region + 128);
+        g.barrier(out3, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        CHECK(g.run(), "the indirect dispatch with arguments written through an aliasing buffer completed within 10 s");
+        CHECK(read_words(g, out3, readback, words) && mismatches(words, 128) == 0,
+              "the aliasing buffer's arguments were read: 2 groups ran, words 0..127 written (%u wrong)", mismatches(words, 128));
+    }
+
+    // 4. How the shim read them.
     const std::string log = read_log();
     if (!log.empty()) {
         CHECK(log.find("the host buffer is the title's memory") != std::string::npos, "the argument buffer is the title's memory");
@@ -414,7 +448,7 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
-    for (void* object : {args, readback, upload, out2, out1, signature, pso, root, g.fence, g.list, g.allocator, g.queue, g.dev}) {
+    for (void* object : {alias, args, readback, upload, out3, out2, out1, signature, pso, root, g.fence, g.list, g.allocator, g.queue, g.dev}) {
         if (object) slot<ReleaseFn>(object, kRelease)(object);
     }
     std::printf("%s: test_d3d12_unified_indirect (%d of %d checks passed)\n", g_failed ? "FAIL" : "PASS", g_checks - g_failed, g_checks);
