@@ -1630,3 +1630,36 @@ fn mad_u24_perm_bitset1_and_not() {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
 }
+
+/// In a compute group of several waves (run in lockstep), `s_and_saveexec_b64` at a block one wave
+/// has branched past must not write that wave's saved mask or SCC (RDNA 2 ISA S_AND_SAVEEXEC_B64:
+/// D = EXEC, EXEC = S0 & EXEC, SCC = EXEC != 0, for the wave that executes it). The GPU behaviour
+/// is checked by test_d3d12_console_wave_masks. Encodings from llvm-mc (gfx1030, +wavefrontsize64).
+#[test]
+fn compute_saveexec_writes_only_the_waves_at_its_block() {
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Uav,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    // s_mov_b64 s[12:13], exec; v_cmp_gt_u32 vcc, 64, v0; s_and_saveexec_b64 s[10:11], vcc;
+    // s_cbranch_execz 3; v_cmp_gt_u32 vcc, 32, v0; s_and_saveexec_b64 s[12:13], vcc;
+    // s_or_b64 exec, exec, s[12:13]; s_or_b64 exec, exec, s[10:11]; s_mov_b64 exec, s[12:13]; ...
+    let cs = decode(&words(
+        "be8c047e 7d8800c0 be8a246a bf880003 7d8800a0 be8c246a 88fe0c7e 88fe0a7e befe040c be800304 \
+         be810305 be8203c1 be8303ff 31014fac 34020082 4a040081 e0701000 80000201 bf810000",
+    ))
+    .unwrap();
+    let t =
+        translate_compute_rooted(&cs, [128, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(
+        h.contains("{ bool old_exec = exec; bool bx_ne = exec && vcc; bool bx_sc = bx_any64(bx_ne, bx_gi); if (bx_run) { exec = bx_ne; m12 = old_exec; scc = bx_sc; } }"),
+        "{h}"
+    );
+    assert!(!h.contains("  m12 = old_exec;"), "{h}");
+}
