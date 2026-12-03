@@ -29,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -177,7 +178,8 @@ std::array<const void*, N> make_default_vtbl() {
 // BetterXen's offline refusal for a feature with no host counterpart (app capture, speech
 // output). The documentation names no specific code for these.
 constexpr HRESULT kOfflineNotSupported = static_cast<HRESULT>(0x80070032L);   // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
-// Public XGameErr.h: XLaunchUri found no app to handle the URI.
+// Public XGameErr.h: E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER. XLaunchUri returns it when no app
+// handles the URI; XStoreAcquireLicenseForPackageAsync when the package is not installed.
 constexpr HRESULT kNoPackageIdentifier = static_cast<HRESULT>(0x89245208L);
 
 // Logs the first call of each function only: titles poll some of these every frame.
@@ -1150,8 +1152,9 @@ HRESULT WINAPI game_get_xbox_title_id(void*, uint32_t* title_id) {
 }
 
 // XLaunchNewGame page: the current process always ends, even when the new game cannot be
-// started. A relative exePath is taken relative to the running executable's directory. The
-// new process is started with the same bottle and gets "exePath args" as its command line.
+// started. exePath is absolute or relative to the current directory, so it is passed to
+// CreateProcess as given. The new process gets "exePath args" as its command line. It runs
+// outside the launcher's supervision (no timeout or trace of its own).
 void WINAPI game_launch_new_game(void*, const char* exe_path, const char* args, void*) {
     char detail[400];
     std::snprintf(detail, sizeof(detail), "exe=%.160s args=%.160s", exe_path ? exe_path : "(null)",
@@ -1159,30 +1162,16 @@ void WINAPI game_launch_new_game(void*, const char* exe_path, const char* args, 
     bx_log_emit(BX_LOG_INFO, "xgameruntime", "XLaunchNewGame", detail);
     bool started = false;
     if (exe_path && *exe_path) {
-        char path[MAX_PATH * 2] = {};
-        const bool absolute = exe_path[0] == '\\' || exe_path[0] == '/' || (exe_path[0] && exe_path[1] == ':');
-        if (!absolute) {
-            const DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
-            char* slash = n ? std::strrchr(path, '\\') : nullptr;
-            if (slash) slash[1] = '\0';
-            else path[0] = '\0';
-        }
-        if (std::strlen(path) + std::strlen(exe_path) < sizeof(path)) {
-            std::strcat(path, exe_path);
-            char command[MAX_PATH * 2 + 1024];
-            const int length = std::snprintf(command, sizeof(command), "\"%s\"%s%s", path, args && *args ? " " : "",
-                                             args ? args : "");
-            if (length > 0 && static_cast<size_t>(length) < sizeof(command)) {
-                STARTUPINFOA startup{};
-                startup.cb = sizeof(startup);
-                PROCESS_INFORMATION process{};
-                started = CreateProcessA(path, command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
-                                         &process) != FALSE;
-                if (started) {
-                    CloseHandle(process.hThread);
-                    CloseHandle(process.hProcess);
-                }
-            }
+        std::string command = std::string("\"") + exe_path + "\"";
+        if (args && *args) command += std::string(" ") + args;
+        STARTUPINFOA startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        started = CreateProcessA(exe_path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                                 &process) != FALSE;
+        if (started) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
         }
     }
     bx_log_emit(started ? BX_LOG_INFO : BX_LOG_WARN, "xgameruntime", "XLaunchNewGame",

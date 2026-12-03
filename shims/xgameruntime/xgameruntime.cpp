@@ -342,6 +342,7 @@ void complete_provider_call(const std::shared_ptr<ProviderCall>& call, HRESULT r
     if (result == E_PENDING) return;
     std::unique_ptr<CompletionTask> completion;
     bool cleanup_now = false;
+    QueueRef queue;
     {
         std::lock_guard lock(state_mutex);
         if (call->completed) return;
@@ -356,9 +357,15 @@ void complete_provider_call(const std::shared_ptr<ProviderCall>& call, HRESULT r
             if (completion) completion->sequence = state.sequence;
             write_state(call->data.async, state);
         }
+        // Without a payload nothing is left to read: the block state alone answers
+        // XAsyncGetStatus and XAsyncGetResult, so the call is not kept (a title need not call
+        // XAsyncGetResult for such a call, and may free the block).
+        if (cleanup_now) provider_calls.erase(call->sequence);
+        // The queue is only needed to queue the completion; do not keep it alive past that.
+        queue = std::move(call->queue);
     }
     if (cleanup_now) call->provider(kProviderCleanup, &call->data);
-    if (completion) submit(call->queue, Port::completion, std::move(completion), true);
+    if (completion) submit(queue, Port::completion, std::move(completion), true);
 }
 
 void cancel_provider_call(const std::shared_ptr<ProviderCall>& call) {
@@ -724,9 +731,9 @@ HRESULT WINAPI XAsyncGetResultSize(AsyncBlock* block, size_t* size) {
                 break;
             }
             case Operation::provider: {
+                // A call without payload is forgotten when it completes (size 0).
                 const auto found = provider_calls.find(state.sequence);
-                if (found == provider_calls.end()) return illegal_method_call;
-                *size = provider_required_size(*found->second);
+                *size = found == provider_calls.end() ? 0 : provider_required_size(*found->second);
                 break;
             }
         }
@@ -818,16 +825,18 @@ HRESULT WINAPI XAsyncBegin(AsyncBlock* block, void* context, const void* identit
 HRESULT WINAPI XAsyncSchedule(AsyncBlock* block, uint32_t delay_ms) {
     if (!block) return E_INVALIDARG;
     std::shared_ptr<ProviderCall> call;
+    QueueRef queue;
     {
         std::lock_guard lock(state_mutex);
         call = find_provider_call(block);
         if (!call) return E_INVALIDARG;
         if (call->completed) return illegal_method_call;
+        queue = call->queue;
     }
     auto task = std::unique_ptr<Task>(new (std::nothrow) ProviderWorkTask(call));
     if (!task) return E_OUTOFMEMORY;
     task->due_ms = delay_ms == 0 ? 0 : GetTickCount64() + delay_ms;
-    return submit(call->queue, Port::work, std::move(task)) ? S_OK : E_ABORT;
+    return submit(queue, Port::work, std::move(task)) ? S_OK : E_ABORT;
 }
 
 void WINAPI XAsyncComplete(AsyncBlock* block, HRESULT result, size_t required) {
@@ -852,7 +861,11 @@ HRESULT WINAPI XAsyncGetResult(AsyncBlock* block, const void* identity, size_t s
         if (state.status == E_PENDING) return E_PENDING;
         if (state.operation != Operation::provider || state.result_consumed) return illegal_method_call;
         const auto found = provider_calls.find(state.sequence);
-        if (found == provider_calls.end()) return illegal_method_call;
+        if (found == provider_calls.end()) {
+            // Completed without payload, so the call was released at completion. (The identity
+            // check needs the call, so it applies only to calls with a payload.)
+            return FAILED(state.status) ? state.status : kNotSupported;
+        }
         call = found->second;
         // An identity given to XAsyncBegin must be given again here.
         if (call->identity && call->identity != identity) return E_INVALIDARG;

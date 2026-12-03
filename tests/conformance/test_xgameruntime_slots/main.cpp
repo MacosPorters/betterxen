@@ -12,8 +12,10 @@
 //   the provider completes with E_ABORT; XAsyncGetResult needs the identity given to
 //   XAsyncBegin (E_INVALIDARG otherwise), returns E_NOT_SUPPORTED for a call without payload,
 //   and delivers the payload through GetResult; Cleanup ends every call.
-// - XTaskQueueTerminate runs every pending callback of both ports with canceled = true, then
-//   the termination callback; later submissions fail with E_ABORT.
+// - XTaskQueueTerminate dispatches every pending callback of both ports, work port first,
+//   with canceled = true, and then invokes the termination callback from the completion thread
+//   (for a manual completion port: the thread that calls XTaskQueueDispatch); later
+//   submissions fail with E_ABORT; with wait it returns after termination is complete.
 // - XUserFindUserByLocalId returns HRESULT_FROM_WIN32(ERROR_NOT_FOUND) for an unknown local id;
 //   a found user is a new handle that is closed on its own.
 // - XStoreAcquireLicenseForPackageAsync returns E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER when the
@@ -22,7 +24,8 @@
 // - XNetworkingQueryPreferredLocalUdpMultiplayerPort defaults to 3074; the security
 //   information holds only WinHTTP TLS protocol flags and thumbprintCount thumbprints;
 //   registering for connectivity hint changes sends one initial notification.
-// - XLaunchNewGame always ends the calling process and starts the named executable.
+// - XLaunchNewGame always ends the calling process and starts the named executable, whose
+//   path is absolute or relative to the current directory.
 // - XGameSaveEnumerateBlobInfo(ByName) reports the submitted blobs (with the prefix) and
 //   their sizes, and stops when the callback returns false.
 // - XAppCapture metadata keeps being accepted; XAppBroadcastIsAppBroadcasting is false when
@@ -215,6 +218,8 @@ struct Counters {
     std::atomic<int> canceled{0};
     std::atomic<int> ran{0};
     std::atomic<int> terminated{0};
+    std::atomic<int> canceled_at_termination{-1};
+    DWORD termination_thread = 0;
     HANDLE done = nullptr;
 };
 void CALLBACK queue_callback(void* context, bool canceled) {
@@ -223,6 +228,8 @@ void CALLBACK queue_callback(void* context, bool canceled) {
 }
 void CALLBACK on_terminated(void* context) {
     auto* counters = static_cast<Counters*>(context);
+    counters->canceled_at_termination = counters->canceled.load();
+    counters->termination_thread = GetCurrentThreadId();
     ++counters->terminated;
     if (counters->done) SetEvent(counters->done);
 }
@@ -241,7 +248,11 @@ void task_queue_terminate() {
     enum : uint32_t { kManual = 0, kThreadPool = 1 };
     enum : uint32_t { kWork = 0, kCompletion = 1 };
 
-    // Manual queue, waited: nothing was dispatched, so every callback runs canceled.
+    using DispatchFn = bool(WINAPI*)(void*, void*, uint32_t, uint32_t);
+    auto dispatch = slot<DispatchFn>(g_core, 16);
+
+    // Manual queue, not waited: the canceled callbacks and the termination callback are
+    // dispatched by the title's own XTaskQueueDispatch calls, the completion port last.
     {
         Counters counters;
         void* queue = nullptr;
@@ -249,15 +260,25 @@ void task_queue_terminate() {
         CHECK(submit(g_core, queue, kWork, &counters, &queue_callback) == S_OK);
         CHECK(submit(g_core, queue, kWork, &counters, &queue_callback) == S_OK);
         CHECK(submit_delayed(g_core, queue, kCompletion, 60000, &counters, &queue_callback) == S_OK);
-        CHECK(terminate(g_core, queue, true, &counters, &on_terminated) == S_OK);
-        CHECK(counters.canceled == 3 && counters.ran == 0 && counters.terminated == 1);
+        CHECK(terminate(g_core, queue, false, &counters, &on_terminated) == S_OK);
+        CHECK(counters.canceled == 0 && counters.ran == 0 && counters.terminated == 0);
         CHECK(submit(g_core, queue, kWork, &counters, &queue_callback) == E_ABORT);
         CHECK(submit(g_core, queue, kCompletion, &counters, &queue_callback) == E_ABORT);
-        CHECK(counters.canceled == 3 && counters.ran == 0);
+        int work_dispatched = 0;
+        while (dispatch(g_core, queue, kWork, 0)) ++work_dispatched;
+        CHECK(work_dispatched >= 2 && counters.canceled == 2 && counters.terminated == 0);
+        int completion_dispatched = 0;
+        while (dispatch(g_core, queue, kCompletion, 0)) ++completion_dispatched;
+        CHECK(completion_dispatched >= 2);
+        CHECK(counters.canceled == 3 && counters.ran == 0 && counters.terminated == 1);
+        CHECK(counters.canceled_at_termination == 3);
+        CHECK(counters.termination_thread == GetCurrentThreadId());
+        CHECK(!dispatch(g_core, queue, kWork, 0) && !dispatch(g_core, queue, kCompletion, 0));
         close(g_core, queue);
     }
 
-    // Thread-pool queue, not waited: a callback delayed by a minute is canceled at once.
+    // Thread-pool queue, not waited: a callback delayed by a minute is canceled at once, and
+    // the termination callback follows it on a pool thread.
     {
         Counters counters;
         counters.done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -270,9 +291,24 @@ void task_queue_terminate() {
         CHECK(WaitForSingleObject(counters.done, 10000) == WAIT_OBJECT_0);
         CHECK(GetTickCount64() - start < 10000);
         CHECK(counters.canceled == 1 && counters.ran == 0 && counters.terminated == 1);
+        CHECK(counters.canceled_at_termination == 1);
+        CHECK(counters.termination_thread != GetCurrentThreadId());
         CHECK(submit(g_core, queue, kWork, &counters, &queue_callback) == E_ABORT);
         close(g_core, queue);
         CloseHandle(counters.done);
+    }
+
+    // Thread-pool queue, waited: termination is complete when the call returns.
+    {
+        Counters counters;
+        void* queue = nullptr;
+        CHECK(create(g_core, kThreadPool, kThreadPool, &queue) == S_OK && queue);
+        CHECK(submit_delayed(g_core, queue, kWork, 60000, &counters, &queue_callback) == S_OK);
+        CHECK(submit_delayed(g_core, queue, kCompletion, 60000, &counters, &queue_callback) == S_OK);
+        CHECK(terminate(g_core, queue, true, &counters, &on_terminated) == S_OK);
+        CHECK(counters.canceled == 2 && counters.ran == 0 && counters.terminated == 1);
+        CHECK(counters.canceled_at_termination == 2);
+        close(g_core, queue);
     }
 }
 
@@ -633,26 +669,35 @@ std::string module_path() {
     return path;
 }
 
-int launch_child(const char* marker) {
+// The child runs from the temporary folder and names a copy of this executable that sits in a
+// subfolder of it, by a path relative to the current directory. Resolved against the running
+// executable's folder instead, the same path names no file.
+int launch_child(const char* folder, const char* relative, const char* marker) {
     CHECK(XGameRuntimeInitialize() == S_OK);
     void* api = query(kGameClsid, kGameIid);
-    // A relative path names a file next to the running executable.
-    const std::string path = module_path();
-    const std::string name = path.substr(path.find_last_of('\\') + 1);
+    CHECK(SetCurrentDirectoryA(folder));
     const std::string args = std::string("--relaunched ") + marker;
-    slot<void(WINAPI*)(void*, const char*, const char*, void*)>(api, 4)(api, name.c_str(), args.c_str(), nullptr);
+    slot<void(WINAPI*)(void*, const char*, const char*, void*)>(api, 4)(api, relative, args.c_str(), nullptr);
     return 99;   // XLaunchNewGame never returns
 }
 
 void launch_new_game() {
     char temp[MAX_PATH];
     CHECK(GetTempPathA(MAX_PATH, temp) > 0);
-    char marker[MAX_PATH];
-    std::snprintf(marker, sizeof(marker), "%sbx_launch_%lu.txt", temp, GetCurrentProcessId());
-    DeleteFileA(marker);
-
+    const std::string folder = temp;
+    char sub[64];
+    std::snprintf(sub, sizeof(sub), "bx_launch_%lu", GetCurrentProcessId());
+    const std::string relative = std::string(sub) + "\\relaunch.exe";
+    const std::string copy = folder + relative;
+    const std::string marker = folder + sub + ".marker";
+    CreateDirectoryA((folder + sub).c_str(), nullptr);
+    DeleteFileA(marker.c_str());
     const std::string self = module_path();
-    std::string command = "\"" + self + "\" --launch-child " + marker;
+    CHECK(CopyFileA(self.c_str(), copy.c_str(), FALSE));
+
+    // No trailing backslash before a closing quote, which would escape it.
+    const std::string folder_arg = folder.substr(0, folder.find_last_not_of('\\') + 1);
+    std::string command = "\"" + self + "\" --launch-child \"" + folder_arg + "\" \"" + relative + "\" \"" + marker + "\"";
     STARTUPINFOA startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION child{};
@@ -665,11 +710,13 @@ void launch_new_game() {
 
     bool relaunched = false;
     for (int i = 0; i < 600 && !relaunched; ++i) {
-        relaunched = GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES;
+        relaunched = GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES;
         if (!relaunched) Sleep(100);
     }
     CHECK(relaunched);
-    DeleteFileA(marker);
+    DeleteFileA(marker.c_str());
+    for (int i = 0; i < 50 && !DeleteFileA(copy.c_str()); ++i) Sleep(100);   // the copy may still be exiting
+    RemoveDirectoryA((folder + sub).c_str());
 }
 
 } // namespace
@@ -681,7 +728,7 @@ int main(int argc, char** argv) {
         CloseHandle(file);
         return 0;
     }
-    if (argc == 3 && std::strcmp(argv[1], "--launch-child") == 0) return launch_child(argv[2]);
+    if (argc == 5 && std::strcmp(argv[1], "--launch-child") == 0) return launch_child(argv[2], argv[3], argv[4]);
 
     CHECK(XGameRuntimeInitialize() == S_OK);
     g_core = query(kCore, kCore);

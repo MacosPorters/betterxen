@@ -22,12 +22,12 @@ remains unsupported.
 ### Added
 - **xgameruntime answers the runtime slots the title calls that still hit the generic stub (#775 part 2).**
   - What it fixed: these calls returned `E_NOTIMPL` from a generic slot, including slots that return `void` or `bool` or fill outputs. A title run logged `XGameSaveEnumerateBlobInfoByName` and `XStoreAcquireLicenseForDurablesAsync` at boot.
-  - Core: `XAsyncBegin`, `XAsyncSchedule`, `XAsyncComplete` and `XAsyncGetResult` (the async provider model: Begin, DoWork, GetResult, Cancel and Cleanup, with `XAsyncCancel` and `XAsyncGetResultSize`); `XTaskQueueTerminate` (pending callbacks run canceled, later submissions fail with `E_ABORT`, then the termination callback).
+  - Core: `XAsyncBegin`, `XAsyncSchedule`, `XAsyncComplete` and `XAsyncGetResult` (the async provider model: Begin, DoWork, GetResult, Cancel and Cleanup, with `XAsyncCancel` and `XAsyncGetResultSize`); `XTaskQueueTerminate` (pending callbacks are dispatched canceled through their ports, the termination callback runs on the completion port's thread, later submissions fail with `E_ABORT`). A provider call without payload is released when it completes.
   - XUser: `XUserFindUserByLocalId` and `XUserFindUserById`. `XUserGetLocalId` now gives the same local id for every handle of the offline user.
   - XStore: associated and entitled product queries are empty queries that can be enumerated, paged and closed; a package license is refused with `E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER` (no content package is installed); durable licenses, consumables and the collections id complete with `E_GAMESTORE_NETWORK_ERROR`; `XStoreIsLicenseValid` and `XStoreCloseLicenseHandle`. The IXStore table grows to 84 slots (the console library calls up to slot 83).
   - XGameUi: the profile card and text entry complete with `E_ABORT` (no system UI); the exported `Async` functions now take the documented argument order.
   - XNetworking: the preferred UDP port (3074, sync and async), security information for a URL (TLS 1.2/1.3, no thumbprints), `XNetworkingVerifyServerCertificate`, and connectivity hint registration with its initial notification.
-  - XGame: `XLaunchNewGame` starts the named executable and ends the process.
+  - XGame: `XLaunchNewGame` starts the named executable (absolute or relative to the current directory) and ends the process; the new process runs outside `bx-cli run` supervision.
   - XGameSave: `XGameSaveEnumerateBlobInfo` and `XGameSaveEnumerateBlobInfoByName`.
   - A fifth app-capture key serves `XAppBroadcast*` (not broadcasting, disabled by the system) and `XAppCaptureMetadata*` / metadata-purged registration (accepted and dropped).
   - Test: `test_xgameruntime_slots`.
