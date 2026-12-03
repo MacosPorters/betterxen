@@ -1,0 +1,2 @@
+add_executable(test_xgameruntime_families main.cpp)
+target_link_libraries(test_xgameruntime_families PRIVATE xgameruntime kernel32)
