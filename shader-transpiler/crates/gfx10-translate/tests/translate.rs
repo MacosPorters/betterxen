@@ -1486,7 +1486,10 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
     for expected in [
         "while (++bx_iter < 65536u)",
         "uint bx_cur = bx_group_min(blk, bx_gi);",
-        "{ uint bx_sw = bx_readlane64(v0, ((bx_gi & 32u) | ((((bx_gi & 31u) & 31u) | 0u) ^ 0u)), bx_gi); if (exec) { v0 = bx_sw; } }",
+        // ds_swizzle_b32 v2, v0 offset:0x801f: offset[15] set is the quad mode (RDNA 2 ISA), lane k
+        // of each quad reading lane offset[2k+1:2k]: 3, 3, 1, 0. An inactive source reads 0.
+        "uint bx_sl = (((bx_gi & 63u) & ~3u) | ((0x1fu >> (((bx_gi & 63u) & 3u) << 1)) & 3u));",
+        "if (exec) { v2 = bx_sv ? bx_sw : 0u; }",
         "uint2 bx_qb = bx_ballot64(exec, bx_gi);",
         "if (bx_run) { m10 = ((bx_qw >> (bx_ql & 28u)) & 0xfu) != 0u; scc = (bx_qb.x | bx_qb.y) != 0u; }",
         "if (!bx_run) { exec = false; }",
@@ -1498,6 +1501,48 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
+}
+
+/// `ds_swizzle_b32` in a pixel shader (RDNA 2 ISA, "DS_SWIZZLE_B32 Details"). The destination is
+/// the instruction's vdst and the source its address VGPR. Quad mode (offset[15] set) reads
+/// within each group of 4 lanes, which in a pixel shader is the 2x2 quad: a broadcast of lane k is
+/// `QuadReadLaneAt(v, k)`; a per-lane pattern picks among the four. The 32-lane mask mode reads
+/// with `WaveReadLaneAt`. Under a changed `exec` the write follows `exec` and an inactive source
+/// reads 0. Encodings from llvm-mc (gfx1030).
+#[test]
+fn pixel_ds_swizzle_reads_the_lane_the_offset_names() {
+    let tail = "f800180f 01010101 bf810000";
+    // ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,1,1,1)
+    let h = pixel_hlsl(&format!("d8d48055 01000000 {tail}"));
+    assert!(h.contains("v1 = QuadReadLaneAt(v0, 1u);"), "{h}");
+    // ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,3,2,1,0)
+    let h = pixel_hlsl(&format!("d8d4801b 01000000 {tail}"));
+    assert!(
+        h.contains("v1 = uint4(QuadReadLaneAt(v0, 0u), QuadReadLaneAt(v0, 1u), QuadReadLaneAt(v0, 2u), QuadReadLaneAt(v0, 3u))[(0x1bu >> ((WaveGetLaneIndex() & 3u) << 1)) & 3u];"),
+        "{h}"
+    );
+    // ds_swizzle_b32 v1, v0 offset:swizzle(SWAP,16): xor 0x10, or 0, and 0x1f.
+    let h = pixel_hlsl(&format!("d8d4401f 01000000 {tail}"));
+    assert!(
+        h.contains("v1 = WaveReadLaneAt(v0, ((WaveGetLaneIndex() & ~31u) | (((WaveGetLaneIndex() & 31u) | 0u) ^ 16u)));"),
+        "{h}"
+    );
+    // v_cmpx_lt_f32_e32 0, v0; then the broadcast: computed for every lane, written where exec.
+    let h = pixel_hlsl(&format!("7c220080 d8d48055 01000000 {tail}"));
+    assert!(
+        h.contains("{ uint bx_sw = QuadReadLaneAt(v0, 1u); bool bx_sv = QuadReadLaneAt((exec ? 1u : 0u), 1u) != 0u; if (exec) { v1 = bx_sv ? bx_sw : 0u; } }"),
+        "{h}"
+    );
+    assert!(
+        !h.contains("if (exec) {\n                { uint bx_sw"),
+        "{h}"
+    );
+    // ds_swizzle_b32 v1, v0 offset:swizzle(FFT,0): not translated.
+    assert!(
+        refusal(Stage::Pixel, &format!("d8d4e000 01000000 {tail}"))
+            .unwrap()
+            .contains("FFT and rotate")
+    );
 }
 
 /// A mesh shader of the project's own in the form the console compiler gives every mesh shader
