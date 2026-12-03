@@ -943,11 +943,19 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                 (format, opcode, len, literal_fields) = (Format::Ds, op, 2, vec![]);
                 mods.offset = bits(w, 0, 16);
                 mods.gds = bits(w, 17, 1) != 0;
-                if name.contains("read") || name.contains("rtn") || name.contains("load") {
+                // ds_swizzle_b32 and ds_(b)permute_b32 return data too (vdst, addr[, data0]).
+                if name.contains("read")
+                    || name.contains("rtn")
+                    || name.contains("load")
+                    || name.contains("swizzle")
+                    || name.contains("permute")
+                {
                     ops.push(vgpr(bits(w1, 24, 8), data_count(name)));
                 }
                 ops.push(vgpr(bits(w1, 0, 8), 1));
-                if name.contains("write2") {
+                if name.contains("swizzle") {
+                    // The source is the address VGPR; data0 is not read.
+                } else if name.contains("write2") {
                     let elem = if name.contains("_b64") { 2 } else { 1 };
                     ops.push(vgpr(bits(w1, 8, 8), elem));
                     ops.push(vgpr(bits(w1, 16, 8), elem));
