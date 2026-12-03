@@ -21,7 +21,11 @@
  *   2. bytes written at W + 20 MiB, and later bytes written at W + 200 after a submission, are what
  *      GPU copies out of W read;
  *   3. a GPU copy into D at 512 KiB shows in D's memory with no further Map;
- *   4. the shim logs each of the three buffers as shared (`committed_unified ... total=3`), none as
+ *   4. a fourth buffer X (UPLOAD, 64 KiB) released by the title: its memory is not freed while its
+ *      host buffer may still be in use, and is freed (once) after kFlush = 70 later submissions,
+ *      more than the shim's 64-submission margin (`committed_unified_freed`, naming X's address);
+ *      a fifth buffer Y made after that, written and copied by the GPU, reads back exactly;
+ *   5. the shim logs each of the five buffers as shared (`committed_unified ... total=5`), none as
  *      copied, and no mapped-buffer sync (there is nothing to copy).
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
@@ -295,13 +299,54 @@ int main() {
     CHECK(wrong(D + kAt512, kPage, 1) == 0, "the GPU's write shows in D's memory at 512 KiB (%llu of 4096 bytes differ)",
           static_cast<unsigned long long>(wrong(D + kAt512, kPage, 1)));
 
-    // 4. What the shim says it did.
+    // 4. A shared committed buffer released, its memory freed later, and a new one made after that.
+    const D3D12_RESOURCE_DESC small_desc = buffer_desc(kSmall);
+    void* x = nullptr;
+    committed(g.dev, &upload_heap, D3D12_HEAP_FLAG_NONE, &small_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource),
+              &x);
+    CHECK(x != nullptr, "X created");
+    const unsigned long long x_va = x ? static_cast<unsigned long long>(slot<GetVaFn>(x, kResGetGpuVirtualAddress)(x)) : 0ull;
+    char x_needle[64];
+    std::snprintf(x_needle, sizeof(x_needle), "title_va=0x%llx)", x_va);
+    if (x) slot<ReleaseFn>(x, kRelease)(x);
+    CHECK(g.run(), "a submission after X's release completes");
+    const std::string soon = read_log();
+    CHECK(soon.find("\"committed_unified_freed\"") == std::string::npos, "X's memory is not freed right after its release");
+    constexpr int kFlush = 70;
+    bool flushed = true;
+    for (int i = 0; i < kFlush; ++i) flushed = g.run() && flushed;
+    CHECK(flushed, "%d further submissions complete", kFlush);
+    const std::string later = read_log();
+    const std::string tail = later.substr(soon.size() <= later.size() ? soon.size() : 0);
+    size_t freed_lines = 0;
+    for (size_t pos = tail.find("\"committed_unified_freed\""); pos != std::string::npos;
+         pos = tail.find("\"committed_unified_freed\"", pos + 1)) {
+        ++freed_lines;
+    }
+    CHECK(freed_lines == 1 && tail.find(x_needle) != std::string::npos,
+          "X's memory is freed once, after its host buffer (%zu lines; looked for %s)", freed_lines, x_needle);
+    void* y = nullptr;
+    committed(g.dev, &upload_heap, D3D12_HEAP_FLAG_NONE, &small_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource),
+              &y);
+    void* yp = nullptr;
+    CHECK(y && slot<MapFn>(y, kResMap)(y, 0, &nothing, &yp) == S_OK && yp, "Y created and mapped after X's memory was freed");
+    if (yp) {
+        fill(static_cast<uint8_t*>(yp), kPage, 3);
+        g.copy(r, 2 * kPage, y, 0, kPage);
+        CHECK(g.run(), "the copy out of Y completes");
+        CHECK(wrong(R + 2 * kPage, kPage, 3) == 0, "the GPU reads what the title wrote into Y (%llu of 4096 bytes differ)",
+              static_cast<unsigned long long>(wrong(R + 2 * kPage, kPage, 3)));
+        slot<UnmapFn>(y, kResUnmap)(y, 0, &nothing);
+    }
+    if (y) slot<ReleaseFn>(y, kRelease)(y);
+
+    // 5. What the shim says it did.
     const std::string log = read_log();
     if (!log.empty()) {
         const std::string mine = log.substr(before.size() <= log.size() ? before.size() : 0);
         CHECK(mine.find("the host can wrap title memory in a buffer") != std::string::npos, "the shim found the host able to wrap memory");
         const long long shared = highest(mine, "committed_unified", "total=");
-        CHECK(shared == 3, "the three committed buffers are shared with the title (committed_unified total=%lld)", shared);
+        CHECK(shared == 5, "the five committed buffers are shared with the title (committed_unified total=%lld)", shared);
         CHECK(mine.find("is copied, not shared") == std::string::npos, "none of them fell back to a copy");
         CHECK(mine.find("\"title_memory_sync\"") == std::string::npos, "no mapped buffer copy is synced (nothing to copy)");
     } else {

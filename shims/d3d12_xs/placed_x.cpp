@@ -307,6 +307,12 @@ std::unordered_set<const void*> g_mapped_hosts;        // shadows with outstandi
  * Map with a null read range no longer overwrites what the title wrote through its pointer).
  * Pages the CPU did not write are left alone, so GPU results in them are not overwritten either.
  * One hash per page: 8 bytes per 4 KiB of mapped buffer.
+ *
+ * Known limits (a copy cannot do better without a second copy of the memory; shared memory has none
+ * of them): a page is compared with what was last copied, not with the host, so a CPU write that
+ * puts back the bytes last copied after the GPU changed the host's page is not sent; and a page
+ * written by both the CPU and the GPU between two syncs goes to the host whole, so the CPU's page
+ * wins over the GPU's bytes in it (also at a Map read back).
  */
 constexpr uint64_t kSyncPage = 4096;
 std::unordered_map<const void*, std::vector<uint64_t>> g_page_hashes;   // host -> a hash per page; under g_lock
@@ -1197,6 +1203,13 @@ bool own_queue_wait_locked() {
     const bool waited = done && SUCCEEDED(g_own_fence->SetEventOnCompletion(g_own_value, done)) &&
                         WaitForSingleObject(done, 2000) == WAIT_OBJECT_0;
     if (done) CloseHandle(done);
+    if (!waited) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 4) {
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "texture_memory",
+                        "this layer's queue did not finish a tile mapping within 2 s; continuing without waiting");
+        }
+    }
     return waited;
 }
 
@@ -1911,7 +1924,7 @@ bool bx_xbox_title_memory_share(const D3D12_RESOURCE_DESC& desc, uint64_t title_
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || !title_va || !bx_unified_enabled()) return false;
     ShareContext context{Shadow{nullptr, title_va, desc.Width, true, desc, attributes}, riid};
     context.record.unified = true;
-    context.record.host_bytes = desc.Width;
+    context.record.host_bytes = 0;   // the title's memory: no host memory of its own (report_host_memory)
     const bool shared = bx_unified_buffer(
         title_va, desc.Width, desc.Flags,
         [](void* raw, ID3D12Resource* host, uint64_t bias) {
@@ -2388,6 +2401,48 @@ void bx_xbox_note_resource_use(ID3D12Resource* host, unsigned how) {
 }
 
 namespace {
+/* Shared committed buffers released by the title, whose memory is freed later (bx_xbox_placed_forget). */
+struct SharedFree {
+    ID3D12Resource* host;   // referenced: released here, before the memory is freed
+    uint64_t title_va;
+    ULONGLONG attributes;
+    uint64_t submission;
+};
+std::mutex g_shared_free_lock;
+std::vector<SharedFree> g_shared_frees;
+std::atomic<uint64_t> g_shared_freed{0};
+
+void free_shared_committed() {
+    const uint64_t now = g_submissions.load();
+    std::vector<SharedFree> due;
+    {
+        std::lock_guard<std::mutex> guard(g_shared_free_lock);
+        for (size_t i = 0; i < g_shared_frees.size();) {
+            if (g_shared_frees[i].submission + kReleaseAfter <= now) {
+                due.push_back(g_shared_frees[i]);
+                g_shared_frees[i] = g_shared_frees.back();
+                g_shared_frees.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+    for (const SharedFree& f : due) {
+        f.host->Release();   // the host buffer goes first, then the memory it was
+        XMemFree(reinterpret_cast<void*>(f.title_va), f.attributes);
+        const uint64_t n = ++g_shared_freed;
+        if (log_every() || (n & (n - 1)) == 0) {
+            char detail[200];
+            std::snprintf(detail, sizeof(detail),
+                          "memory of a released shared committed buffer (title_va=0x%llx) freed after its host buffer, %llu "
+                          "submissions later; total=%llu",
+                          static_cast<unsigned long long>(f.title_va), static_cast<unsigned long long>(kReleaseAfter),
+                          static_cast<unsigned long long>(n));
+            bx_log_emit(BX_LOG_INFO, "d3d12_xs", "committed_unified_freed", detail);
+        }
+    }
+}
+
 std::mutex g_target_lock;
 std::unordered_map<uint64_t, ID3D12Resource*> g_target_views;   // host descriptor -> the resource its view shows (not referenced)
 } // namespace
@@ -2410,6 +2465,7 @@ void bx_xbox_note_target_bound(uint64_t handle) {
 
 void bx_xbox_placed_note_submission() {
     ++g_submissions;
+    free_shared_committed();
     release_unmapped_heaps();
     retire_freed_copies();
     sweep_implicit();
@@ -2435,7 +2491,16 @@ void bx_xbox_placed_forget(IUnknown* host) {
         }
     }
     release_texture_memory(host);
-    if (gone.title_attributes) XMemFree(reinterpret_cast<void*>(gone.title_va), gone.title_attributes);
+    if (gone.title_attributes && gone.unified) {
+        // The host buffer is this memory: it is freed only once the host buffer is released and
+        // kReleaseAfter submissions have passed, so neither this layer nor the host can still
+        // touch it when xmem hands it out again (free_shared_committed).
+        gone.host->AddRef();
+        std::lock_guard<std::mutex> guard(g_shared_free_lock);
+        g_shared_frees.push_back({gone.host, gone.title_va, gone.title_attributes, g_submissions.load()});
+    } else if (gone.title_attributes) {
+        XMemFree(reinterpret_cast<void*>(gone.title_va), gone.title_attributes);
+    }
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_resource_get_gpu_virtual_address(void* self) {
@@ -2546,7 +2611,8 @@ std::vector<uint64_t>& record_page_hashes_locked(const Shadow& s) {
  * host (a Map's read range). The hashes are recorded again. Returns the bytes sent to the host.
  * g_lock held.
  */
-uint64_t sync_pages_locked(const Shadow& s, std::vector<uint64_t>& hashes, uint64_t begin, uint64_t end, bool read_back) {
+uint64_t sync_pages_locked(const Shadow& s, std::vector<uint64_t>& hashes, uint64_t begin, uint64_t end, bool read_back,
+                           uint64_t* pages = nullptr) {
     const uint64_t width = synced_width(s);
     if (end > width) end = width;
     if (!s.buffer || s.unified || end <= begin) return 0;
@@ -2567,12 +2633,18 @@ uint64_t sync_pages_locked(const Shadow& s, std::vector<uint64_t>& hashes, uint6
             lo_written = page_lo < lo_written ? page_lo : lo_written;
             hi_written = page_hi > hi_written ? page_hi : hi_written;
             hashes[p] = now;
-            ++g_sync_pages;
+            if (pages) ++*pages;
         } else if (read_back) {
+            // The hash is taken over what the page holds once the host's bytes are in, built in a
+            // local copy first: a CPU write by another thread after the copy into title memory
+            // then still differs from the recorded hash and is sent at the next sync.
             const uint64_t lo = begin > page_lo ? begin : page_lo, hi = end < page_hi ? end : page_hi;
+            uint8_t page[kSyncPage];
+            std::memcpy(page, title + page_lo, bytes);
+            std::memcpy(page + (lo - page_lo), host + lo, static_cast<size_t>(hi - lo));
+            hashes[p] = page_hash(page, bytes);
             std::memcpy(title + lo, host + lo, static_cast<size_t>(hi - lo));
             from_host += hi - lo;
-            hashes[p] = page_hash(title + page_lo, bytes);
         } else {
             g_sync_kept += bytes;
         }
@@ -2688,7 +2760,9 @@ void bx_xbox_sync_mapped_buffers() {
             auto known = g_page_hashes.find(s.host);
             std::vector<uint64_t>& hashes = known != g_page_hashes.end() ? known->second : record_page_hashes_locked(s);
             const uint64_t width = synced_width(s);
-            sent += sync_pages_locked(s, hashes, 0, width, false);
+            uint64_t pages = 0;
+            sent += sync_pages_locked(s, hashes, 0, width, false, &pages);
+            g_sync_pages += pages;
             scanned += width;
             ++buffers;
             uint64_t largest = g_sync_largest.load();
