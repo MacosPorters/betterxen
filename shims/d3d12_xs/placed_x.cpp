@@ -51,6 +51,7 @@ struct Shadow {
     ULONGLONG title_attributes;    // non-zero: title_va came from XMemAlloc and is freed with the resource
     int mapped = 0;                // outstanding Map calls on title memory (buffers)
     bool implicit = false;         // made for a view of placed memory (implicit_shadow); owned by this table
+    bool bound = false;            // made for title memory bound by address (bx_xbox_bind_title_memory); owned by this table
     bool simultaneous = false;     // texture made with D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
     uint64_t span = 0;             // implicit: the bytes of title memory the resource covers
     bool reserved = false;         // texture made as a reserved resource: memory mapped at first use
@@ -1035,13 +1036,104 @@ void sweep_implicit() {
         size_t live = 0;
         {
             std::lock_guard<std::mutex> guard(g_lock);
-            for (size_t i = 0; i < g_count; ++i) live += g_shadows[i].implicit ? 1 : 0;
+            for (size_t i = 0; i < g_count; ++i) live += g_shadows[i].implicit || g_shadows[i].bound ? 1 : 0;
         }
         char detail[160];
         std::snprintf(detail, sizeof(detail), "live=%zu retired=%llu released=%llu pending=%zu", live,
                       static_cast<unsigned long long>(g_implicit_retired_total.load()), static_cast<unsigned long long>(after),
                       pending);
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "implicit_shadows", detail);
+    }
+}
+
+/*
+ * Copies of title memory the title has freed (#782). A host buffer this layer made as a copy of
+ * title memory that no resource object of the title's owns (a view's implicit shadow of buffer
+ * memory, or the buffer for memory bound by address) used to be kept until a view replaced it, or
+ * for the rest of the process. Once the title frees or unmaps that memory nothing can use the
+ * copy again. xmem tells the mapping listener (bx_xmem_internal.h) of every such change; the
+ * listener may not call xmem, so the range is only recorded here. At the next submission each such
+ * copy over a recorded range whose memory is no longer all present is retired, and released
+ * kReleaseAfter submissions later, as a replaced implicit shadow is. Memory remapped to other pages
+ * stays present and its copies are kept (a bound range is still refreshed from it at every
+ * submission). Texture shadows are left alone: their contents are read from title memory again at
+ * translated draws, and a title may map pages under a texture view again later.
+ */
+std::mutex g_changed_lock;
+std::vector<std::pair<uint64_t, uint64_t>> g_changed;   // ranges whose mapping changed since the last check
+constexpr size_t kChangedMax = 4096;                     // more are merged into one bounding range
+std::atomic<uint64_t> g_freed_retired_total{0};
+
+void note_mapping_changed(uint64_t begin, uint64_t end) {
+    if (end <= begin) return;
+    std::lock_guard<std::mutex> guard(g_changed_lock);
+    if (g_changed.size() < kChangedMax) {
+        g_changed.emplace_back(begin, end);
+        return;
+    }
+    uint64_t lo = begin, hi = end;
+    for (const auto& r : g_changed) {
+        lo = r.first < lo ? r.first : lo;
+        hi = r.second > hi ? r.second : hi;
+    }
+    g_changed.assign(1, {lo, hi});
+}
+
+void retire_freed_copies() {
+    std::vector<std::pair<uint64_t, uint64_t>> changed;
+    {
+        std::lock_guard<std::mutex> guard(g_changed_lock);
+        changed.swap(g_changed);
+    }
+    if (changed.empty()) return;
+    struct Candidate {
+        const void* host;
+        uint64_t va, size;
+    };
+    std::vector<Candidate> candidates;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (const auto& r : changed) {
+            for_candidates_locked(r.first, r.second, [&](size_t i) {
+                const Shadow& s = g_shadows[i];
+                if (s.buffer && !s.unified && (s.implicit || s.bound) && s.title_va < r.second && r.first < s.title_va + s.size) {
+                    candidates.push_back({s.host, s.title_va, s.size});
+                }
+                return false;
+            });
+        }
+    }
+    // Checked without g_lock: the check asks xmem about pages it has not touched yet.
+    std::vector<const void*> freed;
+    for (const Candidate& c : candidates) {
+        if (!readable(reinterpret_cast<const void*>(c.va), c.size)) freed.push_back(c.host);
+    }
+    if (freed.empty()) return;
+    std::vector<Shadow> gone;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (const void* host : freed) {
+            const size_t i = find_host_locked(host);   // SIZE_MAX: listed twice, or replaced meanwhile
+            if (i == SIZE_MAX) continue;
+            gone.push_back(g_shadows[i]);
+            remove_at_locked(i);
+        }
+    }
+    if (gone.empty()) return;
+    retire_implicit(gone);
+    const uint64_t before = g_freed_retired_total.fetch_add(gone.size()), after = before + gone.size();
+    // Logged at the first retirement and whenever the total passes a power of two (every time with
+    // BX_PLACED_LOG_EVERY=1).
+    if (log_every() || before == 0 || (after ^ before) > before) {
+        uint64_t bytes = 0;
+        for (const Shadow& s : gone) bytes += s.size;
+        char detail[200];
+        std::snprintf(detail, sizeof(detail),
+                      "host copies of title memory the title freed are retired: %zu now (%llu bytes), total=%llu; released %llu "
+                      "submissions later",
+                      gone.size(), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(after),
+                      static_cast<unsigned long long>(kReleaseAfter));
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "title_memory_freed", detail);
     }
 }
 
@@ -1301,6 +1393,7 @@ extern "C" D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE bx_xbox_resource_get_desc1(vo
 }
 
 void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
+    note_mapping_changed(begin, end);   // copies of memory the title frees are released (retire_freed_copies)
     static std::atomic<uint64_t> total{0};
     size_t hit = 0;
     uint64_t first_va = 0, first_size = 0;
@@ -1340,9 +1433,8 @@ void bx_xbox_placed_mapping_changed(uint64_t begin, uint64_t end) {
  *
  * On the console a GPU virtual address is the title's own address and the GPU reads the memory
  * when the commands execute. A title therefore binds index and vertex data that it keeps in
- * plain memory, with no Direct3D resource, and may still be writing it after it has recorded the
  * draw. Here such a range gets a CPU-writable host buffer of its own (once: later ranges inside
- * it reuse it; like the other implicit shadows it lives for the rest of the process), and every
+ * it reuse it; it is released once the title frees the memory, retire_freed_copies), and every
  * range bound on a list is copied from the title memory to its host buffer when that list is
  * submitted. A range inside a buffer this layer already has is refreshed the same way.
  */
@@ -1408,6 +1500,11 @@ bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUA
         const HRESULT hr = make_shadow(device, title, desc, "host buffer for bound title memory", made, &resource, false);
         device->Release();
         if (FAILED(hr) || !resource) return false;
+        {
+            std::lock_guard<std::mutex> guard(g_lock);
+            const size_t i = find_host_locked(resource);
+            if (i != SIZE_MAX) g_shadows[i].bound = true;
+        }
         *host = resource->GetGPUVirtualAddress();
     }
     std::lock_guard<std::mutex> guard(g_bound_lock);
@@ -1948,6 +2045,7 @@ void bx_xbox_note_target_bound(uint64_t handle) {
 
 void bx_xbox_placed_note_submission() {
     ++g_submissions;
+    retire_freed_copies();
     sweep_implicit();
     report_host_memory();
 }
@@ -2112,6 +2210,7 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_resource_unmap(void* self, UINT subres
 /*
  * Before a submission, buffers the title keeps mapped (persistent maps) are copied from title
  * memory to their host resources, up to 16 MB each; larger ones are logged once and not copied.
+ * A buffer shared with the title (unified_memory.h) has no copy and is skipped.
  */
 void bx_xbox_sync_mapped_buffers() {
     constexpr uint64_t kLimit = 16ull << 20;
@@ -2120,7 +2219,7 @@ void bx_xbox_sync_mapped_buffers() {
         const size_t i = find_host_locked(h);
         if (i == SIZE_MAX) continue;
         const Shadow& s = g_shadows[i];
-        if (!s.mapped || !s.buffer) continue;
+        if (!s.mapped || !s.buffer || s.unified) continue;   // a shared buffer is the title's memory: nothing to copy
         if (s.size > kLimit) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1) < 4) {
