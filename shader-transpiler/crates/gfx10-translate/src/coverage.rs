@@ -4,12 +4,13 @@
 //! `*_CS.*` or `*_MS.*` (other files are skipped). A `*_AS.*` container whose `DXIL` part is a
 //! mesh shader (program kind 13) counts as one: earlier dumps named mesh shaders `AS`, from the PC
 //! SDK's stream subobject numbers (#813). Every shader is decoded and translated on its own; the first
-//! reason it is refused counts as its blocker. The ranked list says which instruction or feature
+//! reason it is refused counts as its blocker, and a shader counts as translated only when its HLSL
+//! is built. The ranked list says which instruction or feature
 //! to add next. Shaders come from a collaborator's own runs and stay on their machine.
 
 use crate::container::{code_words, dxil_program_kind};
 use crate::decode::decode;
-use crate::translate::{Stage, Translator};
+use crate::translate::{Stage, Translator, build_cs, build_ps, build_vs};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -80,12 +81,18 @@ pub fn stage_blocker(blob: &[u8], stage: Stage) -> Option<String> {
     if let Err(e) = t.run(&insts) {
         return Some(blocker_key(&e.0));
     }
-    if stage == Stage::Mesh
-        && let Err(e) = crate::translate::build_ms(&t)
-    {
-        return Some(blocker_key(&e.0));
-    }
-    None
+    // Counted as translated only when the stage's HLSL is produced: a pixel shader's inputs are
+    // taken from the attributes it reads.
+    let built = match stage {
+        Stage::Vertex => build_vs(&t).map(|_| ()),
+        Stage::Pixel => {
+            let params: Vec<String> = t.attrs.iter().map(|a| format!("param{a}")).collect();
+            build_ps(&t, &params).map(|_| ())
+        }
+        Stage::Compute => build_cs(&t).map(|_| ()),
+        Stage::Mesh => crate::translate::build_ms(&t).map(|_| ()),
+    };
+    built.err().map(|e| blocker_key(&format!("build: {}", e.0)))
 }
 
 pub fn scan(dir: &Path) -> io::Result<Coverage> {
