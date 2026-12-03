@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <map>
+#include <mutex>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -57,6 +60,8 @@ HMODULE microsoft_xg() {
     return module;
 }
 
+std::atomic<uint64_t> g_computers_created{0};
+
 CreateTextureComputerFn create_computer() {
     static const CreateTextureComputerFn fn = [] {
         HMODULE xg = microsoft_xg();
@@ -66,9 +71,55 @@ CreateTextureComputerFn create_computer() {
     return fn;
 }
 
+/*
+ * Texture computers by description. A computer depends only on the description, and the shim asks
+ * for the same few descriptions over and over (the size of every placed view, every texture-contents
+ * check), so each is created once and kept: up to kCacheMax, then all are released and the cache
+ * starts again. A description XG refused is remembered too. Computers are used under g_cache_lock.
+ */
+using DescKey = std::tuple<int, uint64_t, uint64_t, UINT, UINT, UINT, int, UINT, UINT, UINT, UINT>;
+struct Cached {
+    XgComputer* computer;   // null when XG refused the description (hr)
+    HRESULT hr;
+};
+constexpr size_t kCacheMax = 1024;
+std::mutex g_cache_lock;
+std::map<DescKey, Cached> g_cache;
+
+DescKey key_of(const D3D12_RESOURCE_DESC& d) {
+    return DescKey{static_cast<int>(d.Dimension), d.Alignment, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels,
+                   static_cast<int>(d.Format), d.SampleDesc.Count, d.SampleDesc.Quality, static_cast<UINT>(d.Layout),
+                   static_cast<UINT>(d.Flags)};
+}
+
+/* The computer for `desc`, created on first use. g_cache_lock held. */
+Cached computer_locked(CreateTextureComputerFn create, const D3D12_RESOURCE_DESC& desc) {
+    const DescKey key = key_of(desc);
+    auto it = g_cache.find(key);
+    if (it != g_cache.end()) return it->second;
+    if (g_cache.size() >= kCacheMax) {
+        for (auto& entry : g_cache) {
+            if (entry.second.computer) entry.second.computer->vtbl->Release(entry.second.computer);
+        }
+        g_cache.clear();
+    }
+    Cached made{nullptr, E_FAIL};
+    made.hr = create(&desc, &made.computer);
+    if (SUCCEEDED(made.hr) && made.computer) {
+        ++g_computers_created;
+    } else {
+        if (SUCCEEDED(made.hr)) made.hr = E_FAIL;
+        made.computer = nullptr;
+    }
+    g_cache.emplace(key, made);
+    return made;
+}
+
 } // namespace
 
 bool bx_gdk_xg_available() { return create_computer() != nullptr; }
+
+uint64_t bx_gdk_xg_computers_created() { return g_computers_created.load(); }
 
 bool bx_is_console_texture_layout(const D3D12_RESOURCE_DESC& desc) {
     return desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
@@ -83,9 +134,11 @@ bool bx_is_console_default_texture(const D3D12_RESOURCE_DESC& desc) {
 bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint64_t* alignment) {
     const CreateTextureComputerFn create = create_computer();
     if (!create || !(bx_is_console_texture_layout(desc) || bx_is_console_default_texture(desc))) return false;
-    XgComputer* computer = nullptr;
-    const HRESULT hr = create(&desc, &computer);
-    if (FAILED(hr) || !computer) {
+    std::lock_guard<std::mutex> guard(g_cache_lock);
+    const Cached cached = computer_locked(create, desc);
+    XgComputer* computer = cached.computer;
+    const HRESULT hr = cached.hr;
+    if (!computer) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 8) {
             char detail[160];
@@ -98,7 +151,6 @@ bool bx_gdk_xg_layout_size(const D3D12_RESOURCE_DESC& desc, uint64_t* size, uint
     }
     *size = computer->vtbl->GetResourceSizeBytes(computer);
     *alignment = computer->vtbl->GetResourceBaseAlignmentBytes(computer);
-    computer->vtbl->Release(computer);
     return true;
 }
 
@@ -147,15 +199,16 @@ HRESULT bx_gdk_xg_detile(const D3D12_RESOURCE_DESC& desc, const void* tiled, uin
         desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count > 1) {
         return E_NOTIMPL;
     }
-    XgComputer* computer = nullptr;
-    HRESULT hr = create(&desc, &computer);
-    if (FAILED(hr) || !computer) return FAILED(hr) ? hr : E_FAIL;
+    std::lock_guard<std::mutex> guard(g_cache_lock);
+    const Cached cached = computer_locked(create, desc);
+    XgComputer* computer = cached.computer;
+    if (!computer) return cached.hr;
+    HRESULT hr = S_OK;
     for (UINT sub = 0; sub < count && SUCCEEDED(hr); ++sub) {
         const UINT pitch = footprints[sub].Footprint.RowPitch;
         hr = computer->vtbl->CopyFromSubresource(computer, base + footprints[sub].Offset, 0, sub, 0, tiled, pitch, pitch * rows[sub]);
         if (SUCCEEDED(hr)) ++*subresources;
     }
-    computer->vtbl->Release(computer);
     return hr;
 }
 
