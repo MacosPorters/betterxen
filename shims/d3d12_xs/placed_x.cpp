@@ -1527,6 +1527,19 @@ size_t buffer_holding_locked(uint64_t va, uint64_t size) {
 
 } // namespace
 
+bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D3D12_GPU_VIRTUAL_ADDRESS* host) {
+    if (!title || !size) return false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = buffer_holding_locked(title, size);
+        if (i != SIZE_MAX && g_shadows[i].unified) {
+            *host = g_shadows[i].host->GetGPUVirtualAddress() + g_shadows[i].host_bias + (title - g_shadows[i].title_va);
+            return true;
+        }
+    }
+    return bx_unified_gpu_va(title, size, host);
+}
+
 bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size,
                                D3D12_GPU_VIRTUAL_ADDRESS* host) {
     if (!list || !title || !size || size > kMaxBoundBytes) return false;

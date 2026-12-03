@@ -17,8 +17,20 @@
  *    A wait the worker cannot satisfy within 10 s is released anyway (logged), as is a GPU fence
  *    that does not complete; a host queue never stays blocked for good.
  *
- * Accepted difference: a host command list cannot be split once recorded, so inside one list a
- * write is stored at the list's end, and a wait is placed at the list's start when no write was
+ * Writes into unified title memory (ADR 0011) are recorded in the list instead: when the address
+ * has a host buffer that is the title's memory (a placed buffer or a cover, unified_memory.h), the
+ * write is recorded there and then with WriteBufferImmediate, which the PC contract runs in order
+ * with the list's other work, and the CPU stores nothing. A 64-bit value is two 32-bit writes, low
+ * half first (a reader that compares a rising counter sees it late, never early). Both top- and
+ * bottom-of-pipe writes use the DEFAULT mode: a marker mode may be written later or not at all
+ * (the PC documentation leaves markers to the layer), and a write after the work in front of it
+ * is what a reader of a top-of-pipe value accepts too. Not recorded in the list, and stored by
+ * the CPU as below: a fence slot (its host fence is signalled with the store), a write recorded
+ * after a wait in the same list (it must wait for the wait), an address without such a buffer,
+ * and every write when unified memory is off or BX_GPU_WRITES_IN_LIST=0.
+ *
+ * Accepted difference for CPU-stored writes: a host command list cannot be split once recorded,
+ * so inside one list such a write is stored at the list's end, and a wait is placed at the list's start when no write was
  * recorded before it in that list, or at the list's end (after that list's writes are stored) when
  * one was. A write is never seen before the work in front of it. A wait recorded after a write
  * stays after it: a two-queue handshake, where one list writes then waits for the other queue
@@ -49,6 +61,7 @@ struct Write {
     uint64_t value;
     bool wide;
     bool wait = false;                  // Wait*BitValueX: value is the reference
+    bool in_list = false;               // a write recorded in the host list: only its place is kept
     D3D12_COMPARISON_FUNC compare = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
     uint64_t mask = ~0ull;
 };
@@ -83,7 +96,49 @@ void record(void* self, const Write& op) {
     entry->writes.push_back(op);
 }
 
-void record(void* self, uint64_t address, uint64_t value, bool wide) { record(self, Write{address, value, wide}); }
+// Whether writes may be recorded in the list (BX_GPU_WRITES_IN_LIST=0 turns it off).
+bool in_list_wanted() {
+    static const bool wanted = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_GPU_WRITES_IN_LIST", v, sizeof(v)) == 1 && v[0] == '0');
+    }();
+    return wanted;
+}
+
+// Records the write in `list` itself when its address is unified title memory (see the top of the
+// file). False when it is to be stored by the CPU instead.
+bool write_in_list(ID3D12GraphicsCommandList* list, uint64_t address, uint64_t value, bool wide) {
+    if (!in_list_wanted() || !bx_unified_enabled() || (address & 3) || bx_xbox_fence_slot(address, nullptr)) return false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        if (ListWrites* entry = find_locked(list)) {
+            for (const Write& w : entry->writes) {
+                if (w.wait) return false;   // a write after a wait in this list waits for it
+            }
+        }
+    }
+    const UINT bytes = wide ? 8 : 4;
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (!bx_xbox_title_memory_gpu_va(address, bytes, &host)) return false;
+    ID3D12GraphicsCommandList2* list2 = nullptr;
+    if (FAILED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&list2))) || !list2) return false;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{host, static_cast<UINT>(value)}, {host + 4, static_cast<UINT>(value >> 32)}};
+    list2->WriteBufferImmediate(wide ? 2 : 1, params, nullptr);
+    list2->Release();
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "gpu_value_writes",
+                    "Write*BitValue*X into unified title memory are recorded in the command list (WriteBufferImmediate), "
+                    "in order with its work; BX_GPU_WRITES_IN_LIST=0 stores them by the CPU after the list");
+    }
+    return true;
+}
+
+void record(void* self, uint64_t address, uint64_t value, bool wide) {
+    Write op{address, value, wide};
+    op.in_list = write_in_list(bx_xbox_host<ID3D12GraphicsCommandList>(self), address, value, wide);
+    record(self, op);
+}
 
 bool satisfied(const Write& w) {
     const uint64_t raw = w.wide ? reinterpret_cast<const std::atomic<uint64_t>*>(w.address)->load()
@@ -261,7 +316,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
         for (UINT i = 0; i < count; ++i) {
             if (ListWrites* entry = find_locked(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host.data()[i])))) {
                 ops[i] = entry->writes;
-                any = any || !ops[i].empty();
+                for (const Write& w : ops[i]) any = any || w.wait || !w.in_list;   // in-list writes need nothing here
             }
         }
     }
@@ -285,12 +340,18 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     UINT start = 0;
     for (UINT i = 0; i < count; ++i) {
         // In recording order: waits before the list's first write go in front of the list; the
-        // writes and any later waits go after it, the writes first.
-        bool has_pre_wait = false, has_write = false, has_post_wait = false;
+        // writes and any later waits go after it, the writes first. A write recorded in the list
+        // counts for the place of the waits after it, and is not stored.
+        bool has_pre_wait = false, has_write = false, has_cpu_write = false, has_post_wait = false;
         for (const Write& w : ops[i]) {
-            if (!w.wait) has_write = true;
-            else if (has_write) has_post_wait = true;
-            else has_pre_wait = true;
+            if (!w.wait) {
+                has_write = true;
+                has_cpu_write = has_cpu_write || !w.in_list;
+            } else if (has_write) {
+                has_post_wait = true;
+            } else {
+                has_pre_wait = true;
+            }
         }
         if (has_pre_wait) {
             if (i > start) queue->ExecuteCommandLists(i - start, host.data() + start);
@@ -300,7 +361,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
                 enqueue_wait(s, w);
             }
         }
-        if (has_write) {
+        if (has_cpu_write || has_post_wait) {
             queue->ExecuteCommandLists(i + 1 - start, host.data() + start);
             start = i + 1;
             // The writes up to the list's first later wait are stored when the GPU has finished
@@ -314,7 +375,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
             for (const Write& w : ops[i]) {
                 if (!w.wait) {
                     seen_write = true;
-                    item.writes.push_back(w);
+                    if (!w.in_list) item.writes.push_back(w);
                 } else if (seen_write) {
                     if (!item.writes.empty()) s->push(std::move(item));
                     item = QueueState::Item{};
