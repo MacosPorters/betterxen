@@ -15,8 +15,10 @@
  *   2. once the submissions in progress have returned, each host queue this layer has submitted
  *      to gets a fence signal, and the thread waits for all of them, at most kDrainLimit;
  *   3. if every queue drained, it logs that and ends the process with kStopExitCode, with no GPU
- *      work left. If one did not, the GPU is stalled: it logs which, and leaves the stop to
- *      bx-cli, since exiting would leave the same stuck process a kill does.
+ *      work left. If one did not, the GPU is stalled: it creates BX_STOP_FILE + kStallSuffix,
+ *      logs which, and leaves the stop to bx-cli, since exiting would leave the same stuck
+ *      process a kill does. On that file bx-cli waits longer (`--stall-grace`, 60 s) before any
+ *      signal, so the title's own hang watchdog can end the process first.
  *
  * Without BX_STOP_FILE nothing here runs, and a submission costs one relaxed atomic load.
  */
@@ -25,6 +27,9 @@
 
 /* Exit code of a process ended by a drained stop request: 128 + SIGTERM, as for a stopped run. */
 constexpr unsigned kStopExitCode = 143;
+
+/* Appended to BX_STOP_FILE to name the file that tells bx-cli the GPU is stalled. */
+constexpr const char kStallSuffix[] = ".stalled";
 
 /* Called with each host queue before work is submitted to it. Returns false once a stop was
  * requested: the caller then does not submit. Remembers the queue (one reference) for the drain.

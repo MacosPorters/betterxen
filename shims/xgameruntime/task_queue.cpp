@@ -1,6 +1,7 @@
 #include "task_queue.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -9,6 +10,14 @@
 #include <unordered_map>
 
 namespace bx::gdk {
+
+class Queue;
+
+namespace {
+// The lane whose task this thread is running, so XTaskQueueTerminate(wait) called from inside
+// one of the queue's own callbacks does not wait for itself.
+thread_local const void* tls_running_lane = nullptr;
+}
 
 class Queue : public std::enable_shared_from_this<Queue> {
 public:
@@ -25,6 +34,8 @@ public:
         size_t workers = 0;
         bool serial_running = false;
         bool closed = false;
+        // XTaskQueueTerminate: pending callbacks were canceled and new ones are refused (#775).
+        bool terminated = false;
         // Delayed callbacks wait here, by due time, and enter the FIFO when due (#775). In the
         // GDK the delay elapses before the callback is submitted, so a callback submitted later
         // without a delay runs first; holding a delayed task at the FIFO's head instead blocked
@@ -59,6 +70,12 @@ public:
 
         bool push(std::unique_ptr<Task> task, bool is_completion) {
             std::unique_lock lock(mutex);
+            if (terminated && !task->control) {
+                if (!is_completion) return false;
+                // The completion of work canceled by the termination: dispatched, canceled.
+                task->canceled = true;
+            }
+            if (terminated) task->due_ms = 0;
             if (closed && !is_completion) return false;
             if (mode == DispatchMode::immediate || (closed && mode == DispatchMode::manual)) {
                 // No lane storage on these paths, so the submitting thread waits out
@@ -66,7 +83,7 @@ public:
                 const uint64_t due_ms = task->due_ms;
                 lock.unlock();
                 wait_until(due_ms);
-                task->run(owner->shared_from_this());
+                task->execute(owner->shared_from_this());
                 return true;
             }
             if (task->due_ms != 0 && GetTickCount64() < task->due_ms && !closed) {
@@ -174,6 +191,35 @@ public:
             return task;
         }
 
+        // XTaskQueueTerminate for this port (#775): new submissions are refused, and every
+        // pending callback, delayed ones at once, stays queued to be dispatched as usual (by
+        // the thread pool, or by XTaskQueueDispatch on a manual port) with canceled = true.
+        void terminate() {
+            std::lock_guard lock(mutex);
+            terminated = true;
+            for (Task* task = first.get(); task; task = task->next.get()) task->canceled = true;
+            while (!delayed.empty()) {
+                auto task = std::move(delayed.begin()->second);
+                delayed.erase(delayed.begin());
+                task->due_ms = 0;
+                task->canceled = true;
+                enqueue_locked(std::move(task));
+            }
+            arm_timer_locked();
+            timer_owner.reset();
+            ready.notify_all();
+        }
+
+        // Waits until no other callback of this lane is running: on a thread-pool lane the
+        // termination markers run after every earlier callback has returned. `blocked` is 1
+        // when a callback of this lane is itself waiting in XTaskQueueTerminate for this
+        // marker: it can only return after the marker, so it is not waited for.
+        void wait_for_other_workers(size_t blocked) {
+            std::unique_lock lock(mutex);
+            const size_t self = tls_running_lane == this && workers > 0 ? 1 : 0;
+            ready.wait(lock, [&] { return workers <= self + blocked; });
+        }
+
         void close(const QueueRef& queue) {
             std::unique_lock lock(mutex);
             // Delayed tasks join the FIFO, so closing drains or cancels them as it does the rest.
@@ -195,7 +241,8 @@ public:
         bool dispatch(uint32_t timeout) {
             if (mode == DispatchMode::immediate) return false;
             std::unique_lock lock(mutex);
-            const auto has_task = [this] { return closed || (due() && !serial_running); };
+            // A terminated port with nothing left to dispatch has no more work.
+            const auto has_task = [this] { return closed || (terminated && !first) || (due() && !serial_running); };
             if (timeout == INFINITE) {
                 while (!has_task()) {
                     if (first && !serial_running) {
@@ -215,11 +262,14 @@ public:
                     ready.wait_until(lock, wake);
                 }
             }
-            if (closed) return false;
+            if (closed || !first) return false;
             auto task = pop();
             if (mode == DispatchMode::serialized) serial_running = true;
             lock.unlock();
-            task->run(owner->shared_from_this());
+            const void* outer = tls_running_lane;
+            tls_running_lane = this;
+            task->execute(owner->shared_from_this());
+            tls_running_lane = outer;
             if (mode == DispatchMode::serialized) {
                 lock.lock();
                 serial_running = false;
@@ -247,18 +297,25 @@ public:
                 const bool serial = lane.mode == DispatchMode::serialized;
                 lane.serial_running = serial;
                 lock.unlock();
-                task->run(queue);
+                const void* outer = tls_running_lane;
+                tls_running_lane = &lane;
+                task->execute(queue);
+                tls_running_lane = outer;
                 lock.lock();
                 lane.serial_running = false;
                 if (!serial) break;
             }
             if (--lane.workers == 0) lane.worker_owner.reset();
+            lane.ready.notify_all();   // XTaskQueueTerminate waits for running workers
         }
     };
 
     Queue(DispatchMode work, DispatchMode completion) : lanes{{this, work}, {this, completion}} {}
 
     Lane lanes[2];
+    // Set by XTaskQueueTerminate. A composite queue forwards to other queues' lanes, so its own
+    // termination is recorded here and checked before forwarding.
+    std::atomic<bool> terminated{false};
     // A composite queue (XTaskQueueCreateComposite) has no lanes of its own in use: each port
     // forwards to a port of another queue.
     QueueRef forward[2];
@@ -330,6 +387,7 @@ QueueRef acquire_queue(void* handle) {
 }
 
 bool submit(const QueueRef& queue, Port port, std::unique_ptr<Task> task, bool is_completion) {
+    if (queue->terminated.load() && !is_completion && !task->control) return false;
     QueueRef target = queue;
     resolve_lane(target, port);
     return target->lanes[static_cast<uint32_t>(port)].push(std::move(task), is_completion);
@@ -455,12 +513,122 @@ HRESULT WINAPI XTaskQueueSubmitDelayedCallback(void* handle, Port port, uint32_t
     if (!handle || port > Port::completion || !callback) return E_INVALIDARG;
     const auto queue = acquire_queue(handle);
     if (!queue) return E_HANDLE;
+    // XTaskQueueTerminate page: submitting to a terminated queue fails with E_ABORT.
+    if (queue->terminated.load()) return E_ABORT;
     auto task = std::unique_ptr<Task>(new (std::nothrow) CallbackTask(callback, context));
     if (!task) return E_OUTOFMEMORY;
     // delay_ms == 0 is due now, which is the common case and matches the old
     // immediate-submit behaviour. A nonzero delay is a GetTickCount64 deadline.
     task->due_ms = delay_ms == 0 ? 0 : GetTickCount64() + delay_ms;
-    return submit(queue, port, std::move(task)) ? S_OK : E_HANDLE;
+    if (submit(queue, port, std::move(task))) return S_OK;
+    return queue->terminated.load() ? E_ABORT : E_HANDLE;
+}
+
+namespace {
+
+// XTaskQueueTerminate (#775). Contract: the public XTaskQueue.h header and the
+// XTaskQueueTerminate page. Pending callbacks of both ports are dispatched with canceled = true,
+// the work port's first. A marker queued behind the work port's callbacks then queues a second
+// marker behind the completion port's ones, and that one calls the termination callback, so it
+// runs on the completion port's thread: a thread-pool thread, or the title's own thread that
+// calls XTaskQueueDispatch for a manual port.
+struct TerminationState {
+    QueueRef queue;
+    Queue::Lane* work;
+    Queue::Lane* completion;
+    void* context;
+    void (CALLBACK* callback)(void*);
+    HANDLE done;   // set when the termination callback has returned; closed by the waiter
+    // The lane whose callback called XTaskQueueTerminate with wait, if any: that callback is
+    // blocked until termination ends, so the markers do not wait for it.
+    const void* waiting_lane;
+    std::atomic<bool> finished{false};
+
+    size_t blocked_in(const Queue::Lane* lane) const { return waiting_lane == lane ? 1 : 0; }
+    // Runs the termination callback once and releases a waiting caller.
+    void finish() {
+        if (finished.exchange(true)) return;
+        if (callback) callback(context);
+        if (done) SetEvent(done);
+    }
+};
+
+class CompletionMarker final : public Task {
+public:
+    explicit CompletionMarker(std::shared_ptr<TerminationState> state) : state_(std::move(state)) { control = true; }
+    void run(const QueueRef&) override {
+        state_->completion->wait_for_other_workers(state_->blocked_in(state_->completion));
+        state_->finish();
+    }
+    void cancel(const QueueRef& queue) override { run(queue); }
+
+private:
+    std::shared_ptr<TerminationState> state_;
+};
+
+class WorkMarker final : public Task {
+public:
+    explicit WorkMarker(std::shared_ptr<TerminationState> state) : state_(std::move(state)) { control = true; }
+    void run(const QueueRef&) override {
+        state_->work->wait_for_other_workers(state_->blocked_in(state_->work));
+        auto marker = std::unique_ptr<Task>(new (std::nothrow) CompletionMarker(state_));
+        // If the marker cannot be queued, end the termination here.
+        if (!marker || !state_->completion->push(std::move(marker), true)) state_->finish();
+    }
+    void cancel(const QueueRef& queue) override { run(queue); }
+
+private:
+    std::shared_ptr<TerminationState> state_;
+};
+
+} // namespace
+
+// Not exported: reached through IXGameRuntimeCore slot 22. The handle stays open until
+// XTaskQueueCloseHandle. With wait, this returns after the termination callback has run, so
+// on a manual port another thread has to dispatch (the page warns that waiting on the thread
+// that dispatches can deadlock). A composite queue refuses new submissions and runs its markers
+// through the ports it forwards to; it does not terminate those queues.
+HRESULT WINAPI bx_xtq_terminate(void* handle, bool wait, void* context, void (CALLBACK* callback)(void*)) {
+    if (!handle) return E_INVALIDARG;
+    auto queue = acquire_queue(handle);
+    if (!queue) return E_HANDLE;
+    std::shared_ptr<TerminationState> state;
+    try {
+        state = std::make_shared<TerminationState>();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    QueueRef work_queue = queue, completion_queue = queue;
+    Port work_port = Port::work, completion_port = Port::completion;
+    resolve_lane(work_queue, work_port);
+    resolve_lane(completion_queue, completion_port);
+    state->queue = queue;
+    state->work = &work_queue->lanes[static_cast<uint32_t>(work_port)];
+    state->completion = &completion_queue->lanes[static_cast<uint32_t>(completion_port)];
+    state->context = context;
+    state->callback = callback;
+    state->done = wait ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    state->waiting_lane = wait ? tls_running_lane : nullptr;
+    if (wait && !state->done) return HRESULT_FROM_WIN32(GetLastError());
+    auto marker = std::unique_ptr<Task>(new (std::nothrow) WorkMarker(state));
+    if (!marker) {
+        if (state->done) CloseHandle(state->done);
+        return E_OUTOFMEMORY;
+    }
+    queue->terminated.store(true);
+    // A composite queue only forwards: its own lanes hold nothing to cancel.
+    if (!queue->forward[0] && !queue->forward[1]) {
+        for (auto& lane : queue->lanes) lane.terminate();
+    }
+    const HANDLE done = state->done;
+    // A port that was closed refuses the marker: there is nothing left to dispatch on it, so
+    // termination ends now (a waiting caller is released).
+    if (!state->work->push(std::move(marker), false)) state->finish();
+    if (wait) {
+        WaitForSingleObject(done, INFINITE);
+        CloseHandle(done);
+    }
+    return S_OK;
 }
 
 bool WINAPI XTaskQueueGetCurrentProcessTaskQueue(void** out) {
