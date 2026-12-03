@@ -24,7 +24,9 @@
  * bx_host_resource_format is therefore used for resource descriptions and bx_host_format for
  * everything else.
  *
- * Known limits. The texel size differs, so a host resource of a substituted format cannot take
+ * Known limits. A substituted vertex-input format can be wider than the console one (an element
+ * keeps its offset and the stride its size, so the host reads that element wrongly: better than an
+ * abort, logged as console_format). The texel size differs, so a host resource of a substituted format cannot take
  * the title's raw texel bytes (part of uploading placed texture contents, which is separate
  * work), the sizes GetResourceAllocationInfo and GetCopyableFootprints report are the host
  * format's, and GetDesc on such a resource reports the host format.

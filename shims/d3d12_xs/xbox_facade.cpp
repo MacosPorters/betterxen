@@ -386,6 +386,17 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
                                   static_cast<unsigned>(barriers[i].Transition.StateAfter), static_cast<unsigned long long>(k));
                     bx_log_emit(BX_LOG_INFO, "d3d12_xs", "xbox_transition_dropped", detail);
                 }
+                // UAV -> UAV with Xbox bits: the title may rely on it to order its unordered-access
+                // writes, so a UAV barrier on the resource takes its place (the begin half of a
+                // split pair is dropped; its end half carries the barrier).
+                if ((b.Transition.StateAfter & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) &&
+                    !(b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) {
+                    ID3D12Resource* resource = b.Transition.pResource;
+                    b = D3D12_RESOURCE_BARRIER{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    b.UAV.pResource = resource;
+                    break;
+                }
                 continue;
             }
             break;
