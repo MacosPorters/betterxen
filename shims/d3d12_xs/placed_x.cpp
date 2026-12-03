@@ -115,6 +115,42 @@ bool lazy_textures_enabled() {
     return on;
 }
 
+/* Whether a reserved texture of `format` is safe on the host: it reports tiled-resource support
+ * (D3D12_FORMAT_SUPPORT2_TILED), and it is not one of the formats Mullion reports as tiled although
+ * the driver cannot tile them. Measured on Mullion (Apple M5, macOS 27.2): a reserved texture of
+ * B8G8R8X8_UNORM/_TYPELESS/_UNORM_SRGB or B4G4R4A4_UNORM sends GetResourceTiling (and, for a 2D
+ * array, creation) into the driver's sparse tile-size query, which divides by zero and ends the
+ * process (exit status 148); R32_FLOAT_X8X24_TYPELESS and R24_UNORM_X8_TYPELESS are reported as not
+ * tiled but still accepted. Such textures stay committed. Cached per format. */
+bool host_tiles(ID3D12Device* device, DXGI_FORMAT format) {
+    static std::mutex lock;
+    static std::unordered_map<UINT, bool> known;
+    std::lock_guard<std::mutex> guard(lock);
+    const auto it = known.find(static_cast<UINT>(format));
+    if (it != known.end()) return it->second;
+    bool tiled = false;
+    switch (format) {
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+        break;   // reported as tiled, but the driver cannot tile them (above)
+    default: {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+        tiled = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+                (support.Support2 & D3D12_FORMAT_SUPPORT2_TILED) != 0;
+    }
+    }
+    known.emplace(static_cast<UINT>(format), tiled);
+    if (!tiled) {
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "format %u is not tiled on the host: its textures are committed, not reserved",
+                      static_cast<unsigned>(format));
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "texture_memory", detail);
+    }
+    return tiled;
+}
+
 struct TextureMemory {
     ID3D12Heap* heap = nullptr;   // null until mapped
     uint64_t bytes = 0;
@@ -423,7 +459,8 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     // only when BX_LAZY_WRITTEN_TEXTURES allows it.
     const bool written = !buffer && (static_cast<UINT>(host_desc.Flags) & kGpuWrites) != 0;
     if ((simultaneous || (written && lazy_written_textures_enabled())) && lazy_textures_enabled() &&
-        host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && host_desc.SampleDesc.Count <= 1) {
+        host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && host_desc.SampleDesc.Count <= 1 &&
+        host_tiles(device, host_desc.Format)) {
         const UINT subs = (host_desc.MipLevels ? host_desc.MipLevels : 1) * (host_desc.DepthOrArraySize ? host_desc.DepthOrArraySize : 1);
         UINT64 packed_bytes = 0;
         device->GetCopyableFootprints(&host_desc, 0, subs, 0, nullptr, nullptr, nullptr, &packed_bytes);
