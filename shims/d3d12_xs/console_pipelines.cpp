@@ -99,6 +99,19 @@ bool env_is_one(const char* name) {
     return n == 1 && value[0] == '1';
 }
 
+/* BX_TEXTURE_ARRAYS=0 turns descriptor indexing (#855) off: no texture-array ranges are added to
+ * widened root signatures, and a pipeline whose shaders read textures at computed table entries
+ * is not drawn (logged), as before #855. On unless set to 0; for attributing a run (AGENTS.md
+ * Section 10). */
+bool texture_arrays_enabled() {
+    static const bool on = [] {
+        char value[4] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_TEXTURE_ARRAYS", value, sizeof(value));
+        return !(n == 1 && value[0] == '0');
+    }();
+    return on;
+}
+
 void log(bx_log_level_t level, const char* event, const char* fmt, ...) {
     char detail[700];
     va_list args;
@@ -460,6 +473,7 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
                 }
                 // Texture arrays over the whole table, last in it (descriptor indexing).
                 for (UINT space : {kArraySpace2d, kArraySpace2dArray}) {
+                    if (!texture_arrays_enabled()) break;
                     D3D12_DESCRIPTOR_RANGE1 r{};
                     r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                     r.NumDescriptors = UINT_MAX;
@@ -866,9 +880,13 @@ void parse_use_line(const std::string& line, const RootLayout* root, std::vector
 }
 
 /* A `USE TEXARR <root parameter> <dim>` line: a texture array over the table. True when `line` was one. */
-bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root) {
+bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
     unsigned param = 0, dim = 0;
     if (std::sscanf(line.c_str(), "USE TEXARR %u %u", &param, &dim) != 2) return false;
+    if (!texture_arrays_enabled()) {
+        if (why.empty()) why = "it reads textures at computed table entries, which BX_TEXTURE_ARRAYS=0 turns off";
+        return true;
+    }
     UINT span = root && param < root->table_entries.size() ? root->table_entries[param] : UINT_MAX;
     if (span > kArrayEntries) {
         static std::atomic<uint64_t> capped{0};
@@ -962,7 +980,7 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get())) {
+            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
@@ -1035,7 +1053,7 @@ void prepare_compute(BxConsolePipeline* p) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
-            if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get())) {
+            if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
