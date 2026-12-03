@@ -391,6 +391,18 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_signature(void* self, co
                                                                   ID3D12RootSignature* root, REFIID riid, void** ppv);
 /* True when count aligned descriptors of the given stride fit in a title heap. */
 bool bx_xbox_title_descriptors(uint64_t address, UINT count, UINT stride = 32);
+/* The ring of host descriptors past the title's in the shader-visible CBV/SRV/UAV heap that holds
+   title descriptor `address` (descriptor indexing, console_descriptors.cpp). */
+struct BxDescriptorRing {
+    ID3D12DescriptorHeap* heap;   // host heap, not referenced
+    UINT title_count;             // descriptors the title sees
+    UINT size;                    // descriptors in the ring, which starts at index title_count
+    SIZE_T host_cpu;              // the host heap's start
+    UINT64 host_gpu;
+    UINT increment;
+};
+/* False when `address` is in no such heap or its heap has no ring. */
+bool bx_xbox_descriptor_ring(uint64_t address, BxDescriptorRing* out);
 /* descriptor_heaps.cpp: root buffers. An address in plain title memory gets a host buffer when
    translated console shaders are enabled; otherwise it is translated as before. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
@@ -566,6 +578,9 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
 UINT STDMETHODCALLTYPE bx_xbox_device_get_descriptor_handle_increment_size(void* self, D3D12_DESCRIPTOR_HEAP_TYPE type);
 D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_cpu_start(void* self);
 D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_gpu_start(void* self);
+/* The title's description of a heap: the host heap may hold descriptors past the title's (an array
+   ring), which the title never sees. */
+D3D12_DESCRIPTOR_HEAP_DESC* STDMETHODCALLTYPE bx_xbox_heap_get_desc(void* self, D3D12_DESCRIPTOR_HEAP_DESC* out);
 void STDMETHODCALLTYPE bx_xbox_device_copy_descriptors_simple(void* self, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                                              D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type);
 void STDMETHODCALLTYPE bx_xbox_device_create_constant_buffer_view(void* self, const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,

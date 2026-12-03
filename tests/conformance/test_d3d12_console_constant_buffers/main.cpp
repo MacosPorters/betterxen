@@ -3,7 +3,7 @@
  * (console_descriptors.cpp). Built twice:
  *
  *   test_d3d12_console_constant_ring      BX_UNIFIED_MEMORY=0 (set here): constant buffers are
- *                                         copied into the shim's constant ring at submission;
+ *                                         copied into the shim's upload ring at submission;
  *   test_d3d12_console_constant_in_place  unified title memory on: constant buffers at 256-byte-
  *                                         aligned addresses are read in place, nothing is copied.
  *                                         Skips on a host that cannot wrap memory in a buffer.
@@ -27,8 +27,12 @@
  *   1. every row is orange at three columns (each draw drew where its own constants say);
  *   2. the title_copy_bytes record of the first submission: constant_copy is 300 * 64 KiB through
  *      the ring, and 0 in place;
- *   3. the ring variant: no "constant ring is full" line; the in-place variant: the shim says it
+ *   3. the ring variant: no refused copy in the upload ring, the second submission copies again and
+ *      reuses the ring (it never grows to 8 buffers); the in-place variant: the shim says it
  *      reads constant buffers in place.
+ *   4. the same list submitted again after the title changed the constants (odd draws move their
+ *      quad off the target): even rows orange, odd rows the clear colour, so every draw of the
+ *      second submission read the second submission's constants.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 14 CreateDescriptorHeap, 16 CreateRootSignature, 17 CreateConstantBufferView, 20 CreateRenderTargetView,
@@ -577,6 +581,10 @@ int main() {
     src.pResource = static_cast<ID3D12Resource*>(target);
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
+    D3D12_RESOURCE_BARRIER back = to_copy;   // the state the list starts from, so it can run again (case 4)
+    back.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    back.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    slot<BarrierFn>(list, kListResourceBarrier)(list, 1, &back);
     CHECK(slot<CloseFn>(list, kListClose)(list) == S_OK, "list Close");
 
     void* lists[] = {list};
@@ -592,7 +600,7 @@ int main() {
     hr = slot<MapFn>(readback, kResMap)(readback, 0, nullptr, &result);
     CHECK(hr == S_OK && result, "readback Map hr=0x%08lx", static_cast<unsigned long>(hr));
     if (!result) return 1;
-    const auto* pixels = static_cast<const uint8_t*>(result);
+    const uint8_t* pixels = static_cast<const uint8_t*>(result);
     unsigned wrong_rows = 0, first_wrong = kDraws, last_wrong = 0;
     for (UINT y = 0; y < kHeight; ++y) {
         bool row_ok = true;
@@ -613,6 +621,36 @@ int main() {
     CHECK(wrong_rows == 0, "each of %u draws paints the row its own constants name: %u row(s) are not orange (rows %u..%u)", kDraws,
           wrong_rows, first_wrong, last_wrong);
 
+    // 4. The same list again, after the title changed the constants: odd draws now put their quad
+    // below the target. Even rows orange, odd rows the clear colour; a draw that read the first
+    // submission's constants (a ring buffer reused too early, or a stale copy) paints an odd row.
+    for (UINT i = 1; i < kDraws; i += 2) {
+        float* c = reinterpret_cast<float*>(base + static_cast<size_t>(i) * kConstantBytes);
+        c[3] = -4.0f;
+    }
+    slot<ExecuteFn>(queue, kQueueExecuteCommandLists)(queue, 1, lists);
+    CHECK(slot<QueueSignalFn>(queue, kQueueSignal)(queue, fence, 2) == S_OK, "second queue Signal");
+    done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(slot<FenceEventFn>(fence, kFenceSetEventOnCompletion)(fence, 2, done) == S_OK, "second fence event");
+    CHECK(WaitForSingleObject(done, 30000) == WAIT_OBJECT_0, "the second submission completes");
+    CloseHandle(done);
+    // Map again: with BX_UNIFIED_MEMORY=0 the readback buffer's title memory is filled at Map.
+    hr = slot<MapFn>(readback, kResMap)(readback, 0, nullptr, &result);
+    CHECK(hr == S_OK && result, "second readback Map hr=0x%08lx", static_cast<unsigned long>(hr));
+    if (!result) return 1;
+    pixels = static_cast<const uint8_t*>(result);
+    unsigned wrong_second = 0;
+    for (UINT y = 0; y < kHeight; ++y) {
+        const uint8_t* q = pixels + static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(kWidth / 2) * 4;
+        const bool orange = q[0] > 250 && std::abs(q[1] - 128) <= 3 && q[2] < 5;
+        const bool clear = q[0] < 5 && q[1] > 250 && q[2] < 5;
+        if ((y % 2 == 0) ? !orange : !clear) {
+            if (wrong_second < 3) std::fprintf(stderr, "  second submission, row %u: r=%d g=%d b=%d\n", y, q[0], q[1], q[2]);
+            ++wrong_second;
+        }
+    }
+    CHECK(wrong_second == 0, "the second submission reads its own constants: %u row(s) wrong", wrong_second);
+
     // 2, 3. The log.
     const std::string log = read_log();
     if (!log.empty()) {
@@ -624,7 +662,13 @@ int main() {
 #else
         CHECK(copied == static_cast<long long>(kDraws * kConstantBytes), "the ring copied every constant buffer (constant_copy=%lld, want %llu)",
               copied, static_cast<unsigned long long>(kDraws * kConstantBytes));
-        CHECK(mine.find("constant ring is full") == std::string::npos, "the ring was never full");
+        CHECK(mine.find("a copy of") == std::string::npos || mine.find("is not made") == std::string::npos, "the upload ring never refused a copy");
+        const long long copied2 = counter(mine, 2, "constant_copy");
+        CHECK(copied2 == 2 * static_cast<long long>(kDraws * kConstantBytes), "the second submission copied every constant buffer again (%lld)",
+              copied2);
+        // 300 x 64 KiB is five 4 MiB buffers; the second submission reuses them once the first
+        // has finished, so the ring never reaches eight.
+        CHECK(mine.find("grew to 8 buffers") == std::string::npos, "the second submission reuses the ring's buffers");
 #endif
         CHECK(mine.find("the host refused the translated pipeline") == std::string::npos, "the host accepts the translated pipeline");
     } else {

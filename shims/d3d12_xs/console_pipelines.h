@@ -77,19 +77,34 @@ bool bx_console_pipeline_info(BxConsolePipeline* pipeline, ID3D12Device** device
    pipeline is translated. */
 bool bx_console_pipeline_formats(BxConsolePipeline* pipeline, const BxConsoleUse** formats, size_t* count, UINT* param);
 
-/* Texture arrays a translated pipeline reads at computed table entries (descriptor indexing, `USE
-   TEXARR <root parameter> <dim>` lines): `param` is the root parameter and `entry` how many entries
-   of its table to resolve at submission (`kind` is unused). False before the pipeline is ready. */
-bool bx_console_pipeline_arrays(BxConsolePipeline* pipeline, const BxConsoleUse** arrays, size_t* count);
+/* A table a translated pipeline reads at computed entries (descriptor indexing: `USE TEXARR <root
+   parameter> <dim>` and `USE BUFARR <root parameter>` lines). Each draw or dispatch reads it through
+   an array slice of `span` + 1 host entries (console_descriptors.cpp), bound to root parameter
+   `host_param`, which widen() appended for the table. */
+struct BxConsoleArray {
+    UINT param;        // the title's root parameter of the table
+    UINT span;         // entries of the table the slice holds (at most kArrayEntries)
+    UINT host_param;   // the host root parameter of the slice
+    bool textures;     // read as textures
+    bool buffers;      // read as buffers
+};
+/* The tables a translated pipeline reads at computed entries. False before the pipeline is ready. */
+bool bx_console_pipeline_arrays(BxConsolePipeline* pipeline, const BxConsoleArray** arrays, size_t* count);
+/* Host descriptors a shader-visible CBV/SRV/UAV heap gets past the title's, for array slices: 0 when
+   console shaders or descriptor indexing (BX_TEXTURE_ARRAYS=0) are off. */
+UINT bx_console_array_ring_size();
+/* The heap with this host object is being released: its array slices are forgotten. */
+void bx_console_forget_array_ring(const void* host_heap);
 
 /* console_descriptors.cpp: descriptors the title copies itself. `title_handle` is the title's
    descriptor handle (an address in its descriptor memory). */
 void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc);
 /* As bx_console_mark_cbv, for a constant view whose host fallback lies in `owner`, a resource the
    shim may release early (bx_console_forget_resource). `typed`: the buffer view the title made, when
-   the constant view stands for one (its format is what typed buffer loads unpack, #822). */
+   the constant view stands for one (its format is what typed buffer loads unpack, #822). `bytes`: the
+   buffer view's size, which may exceed the constant view's 64 KiB (array slices read all of it). */
 void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
-                            ID3D12Resource* owner, const D3D12_SHADER_RESOURCE_VIEW_DESC* typed = nullptr);
+                            ID3D12Resource* owner, const D3D12_SHADER_RESOURCE_VIEW_DESC* typed = nullptr, uint64_t bytes = 0);
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc);
 /* `host` null with a description marks a null view, resolved as one: the view the host was given
    instead of one it cannot make (an unordered-access view of a depth-stencil texture). */
@@ -122,6 +137,6 @@ void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
    contents copied for those views are uploaded by a list of the shim's own, executed on `queue`
    first. */
 void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count);
-/* After the submission's lists have gone to `queue` (gpu_writes.cpp): the constant ring buffers that
-   bx_console_submit copied into on this thread are reused once `queue` has finished them. */
+/* The lists of the submission bx_console_submit prepared were all given to the host queue: the upload
+   ring's copies for it are fenced from here. Call on every path after bx_console_submit. */
 void bx_console_submitted(ID3D12CommandQueue* queue);
