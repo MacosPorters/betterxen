@@ -75,6 +75,7 @@ const HOST_ENV_ALLOWLIST: &[&str] = &[
 const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
     "BX_CONSOLE_SHADERS",
     "BX_SHADER_CACHE",
+    "BX_LOG_EXITS",
     "BX_VEH_AV_CONTEXT",
     "BX_VEH_AV_ALL",
     "BX_VEH_WATCH",

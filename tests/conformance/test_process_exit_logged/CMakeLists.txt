@@ -1,0 +1,3 @@
+add_executable(test_process_exit_logged main.cpp)
+target_include_directories(test_process_exit_logged PRIVATE "${BX_ABI_INCLUDE_DIR}")
+target_link_libraries(test_process_exit_logged PRIVATE bx_runtime_veh kernel32)
