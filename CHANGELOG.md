@@ -20,6 +20,17 @@ remains unsupported.
 - **D3DMetal leftovers in docs and comments (ADR 0012).** The Wave 1 backlog names Mullion as the layer under `D3D12XboxCreateDevice` and marks the D3DMetal isolation harness item retired. Comments in `d3d12_xs` (descriptor table width, GPU value writes) and two conformance tests no longer describe D3DMetal as the current host; `test_d3d12_console_table_samplers` says its unchecked case was measured on D3DMetal only. No behaviour changes.
 
 ### Added
+- **xgameruntime answers the runtime slots the title calls that still hit the generic stub (#775 part 2).**
+  - What it fixed: these calls returned `E_NOTIMPL` from a generic slot, including slots that return `void` or `bool` or fill outputs. A title run logged `XGameSaveEnumerateBlobInfoByName` and `XStoreAcquireLicenseForDurablesAsync` at boot.
+  - Core: `XAsyncBegin`, `XAsyncSchedule`, `XAsyncComplete` and `XAsyncGetResult` (the async provider model: Begin, DoWork, GetResult, Cancel and Cleanup, with `XAsyncCancel` and `XAsyncGetResultSize`); `XTaskQueueTerminate` (pending callbacks run canceled, later submissions fail with `E_ABORT`, then the termination callback).
+  - XUser: `XUserFindUserByLocalId` and `XUserFindUserById`. `XUserGetLocalId` now gives the same local id for every handle of the offline user.
+  - XStore: associated and entitled product queries are empty queries that can be enumerated, paged and closed; a package license is refused with `E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER` (no content package is installed); durable licenses, consumables and the collections id complete with `E_GAMESTORE_NETWORK_ERROR`; `XStoreIsLicenseValid` and `XStoreCloseLicenseHandle`. The IXStore table grows to 84 slots (the console library calls up to slot 83).
+  - XGameUi: the profile card and text entry complete with `E_ABORT` (no system UI); the exported `Async` functions now take the documented argument order.
+  - XNetworking: the preferred UDP port (3074, sync and async), security information for a URL (TLS 1.2/1.3, no thumbprints), `XNetworkingVerifyServerCertificate`, and connectivity hint registration with its initial notification.
+  - XGame: `XLaunchNewGame` starts the named executable and ends the process.
+  - XGameSave: `XGameSaveEnumerateBlobInfo` and `XGameSaveEnumerateBlobInfoByName`.
+  - A fifth app-capture key serves `XAppBroadcast*` (not broadcasting, disabled by the system) and `XAppCaptureMetadata*` / metadata-purged registration (accepted and dropped).
+  - Test: `test_xgameruntime_slots`.
 - **Console mesh-shader pipelines with no pixel shader (depth-only passes) are translated and drawn.**
   - What it fixed: the shim refused them as "a mesh shader without a pixel shader". In a title run that refused at least 2,048 pipelines and skipped at least 131,072 `DispatchMesh` calls.
   - `gfx10-translate`: `translate_mesh_pair_rooted` takes `Option<&[Inst]>` for the pixel shader.

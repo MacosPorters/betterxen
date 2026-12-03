@@ -14,7 +14,8 @@
  *
  * The accessibility, launcher, app capture and game event keys and slot orders (#775) are from
  * the authorized console runtime library, which shows which key and slot each public function
- * uses; the function contracts are the public GDK headers.
+ * uses; the function contracts are the public GDK headers. The same holds for the slots and
+ * the app-capture metadata key added for #775 part 2.
  */
 #include "com_dispatch.h"
 
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -68,14 +70,15 @@ HRESULT WINAPI XStoreCreateContext(void*, void**);
 void WINAPI XStoreCloseContextHandle(void*);
 HRESULT WINAPI XStoreQueryGameLicenseAsync(void*, void*);
 HRESULT WINAPI XStoreQueryGameLicenseResult(void*, void*);
-HRESULT WINAPI XStoreAcquireLicenseForPackageAsync(void*, const char*, void*);
-HRESULT WINAPI XStoreAcquireLicenseForPackageResult(void*, void**);
-HRESULT WINAPI XStoreAcquireLicenseForDurablesAsync(void*, const char*, void*);
-HRESULT WINAPI XStoreAcquireLicenseForDurablesResult(void*, void**);
-HRESULT WINAPI XStoreQueryEntitledProductsAsync(void*, uint32_t, uint32_t, void*);
-HRESULT WINAPI XStoreQueryEntitledProductsResult(void*, void**);
-HRESULT WINAPI XStoreQueryAssociatedProductsAsync(void*, uint32_t, uint32_t, void*);
-HRESULT WINAPI XStoreQueryAssociatedProductsResult(void*, void**);
+bool WINAPI bx_xstore_is_context(void*);
+HRESULT WINAPI bx_xuser_get_local_id(void*, uint64_t*);
+HRESULT WINAPI bx_xuser_find(bool, uint64_t, void**);
+
+HRESULT WINAPI XAsyncBegin(void*, void*, const void*, const char*, void*);
+HRESULT WINAPI XAsyncSchedule(void*, uint32_t);
+void WINAPI XAsyncComplete(void*, HRESULT, size_t);
+HRESULT WINAPI XAsyncGetResult(void*, const void*, size_t, void*, size_t*);
+HRESULT WINAPI bx_xtq_terminate(void*, bool, void*, void (CALLBACK*)(void*));
 
 HRESULT WINAPI XSystemGetConsoleId(size_t, char*, size_t*);
 uint32_t WINAPI XSystemGetDeviceType();
@@ -85,10 +88,6 @@ HRESULT WINAPI XPersistentLocalStorageGetPathSize(size_t*);
 HRESULT WINAPI XPersistentLocalStorageGetPath(size_t, char*, size_t*);
 HRESULT WINAPI XPersistentLocalStorageGetSpaceInfo(void*);
 
-HRESULT WINAPI XGameUiShowPlayerProfileCardAsync(void*, uint64_t, void*);
-HRESULT WINAPI XGameUiShowTextEntryAsync(const char*, const char*, const char*, uint32_t, uint32_t, void*);
-HRESULT WINAPI XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync(void*);
-HRESULT WINAPI XNetworkingQuerySecurityInformationForUrlAsync(const char*, void*);
 } // extern "C"
 
 namespace bx::gdk {
@@ -173,6 +172,57 @@ std::array<const void*, N> make_default_vtbl() {
     return make_default_vtbl_impl<N>(std::make_index_sequence<N>{});
 }
 
+// --- Offline helpers shared by the families below ---
+
+// BetterXen's offline refusal for a feature with no host counterpart (app capture, speech
+// output). The documentation names no specific code for these.
+constexpr HRESULT kOfflineNotSupported = static_cast<HRESULT>(0x80070032L);   // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+// Public XGameErr.h: XLaunchUri found no app to handle the URI.
+constexpr HRESULT kNoPackageIdentifier = static_cast<HRESULT>(0x89245208L);
+
+// Logs the first call of each function only: titles poll some of these every frame.
+#define BX_LOG_ONCE(event, detail) \
+    do { \
+        static std::atomic<bool> logged_once{false}; \
+        if (!logged_once.exchange(true)) bx_log_emit(BX_LOG_INFO, "xgameruntime", event, detail); \
+    } while (false)
+
+// Handles this runtime gives out (speech synthesizers, display timeout deferrals). Each is a
+// distinct heap address, so a handle of one kind is never valid as the other.
+struct OfflineHandle {
+    uint32_t kind;
+};
+constexpr uint32_t kSpeechSynthesizerKind = 0x53504348u;   // "SPCH"
+constexpr uint32_t kTimeoutDeferralKind = 0x44464552u;     // "DFER"
+std::mutex offline_handles_mutex;
+std::unordered_set<OfflineHandle*> offline_handles;
+
+void* open_offline_handle(uint32_t kind) {
+    auto* handle = new (std::nothrow) OfflineHandle{kind};
+    if (!handle) return nullptr;
+    try {
+        std::lock_guard lock(offline_handles_mutex);
+        offline_handles.insert(handle);
+    } catch (const std::bad_alloc&) {
+        delete handle;
+        return nullptr;
+    }
+    return handle;
+}
+bool is_offline_handle(void* handle, uint32_t kind) {
+    std::lock_guard lock(offline_handles_mutex);
+    const auto it = offline_handles.find(static_cast<OfflineHandle*>(handle));
+    return it != offline_handles.end() && (*it)->kind == kind;
+}
+bool close_offline_handle(void* handle, uint32_t kind) {
+    std::lock_guard lock(offline_handles_mutex);
+    const auto it = offline_handles.find(static_cast<OfflineHandle*>(handle));
+    if (it == offline_handles.end() || (*it)->kind != kind) return false;
+    delete *it;
+    offline_handles.erase(it);
+    return true;
+}
+
 // --- Core (XAsync + XTaskQueue + XThread) ---
 
 thread_local bool tls_time_sensitive = false;
@@ -250,6 +300,24 @@ HRESULT WINAPI core_runtime_guard_hook(void*, uint32_t, void*) {
 bool WINAPI core_thread_is_time_sensitive(void*) {
     return tls_time_sensitive;
 }
+// XAsyncProvider.h (xgameruntime.cpp) and XTaskQueueTerminate (task_queue.cpp), #775.
+HRESULT WINAPI core_async_begin(void*, void* async, void* context, const void* identity, const char* name,
+                                void* provider) {
+    return XAsyncBegin(async, context, identity, name, provider);
+}
+HRESULT WINAPI core_async_schedule(void*, void* async, uint32_t delay_ms) {
+    return XAsyncSchedule(async, delay_ms);
+}
+void WINAPI core_async_complete(void*, void* async, HRESULT result, size_t required) {
+    XAsyncComplete(async, result, required);
+}
+HRESULT WINAPI core_async_get_result(void*, void* async, const void* identity, size_t size, void* buffer,
+                                     size_t* used) {
+    return XAsyncGetResult(async, identity, size, buffer, used);
+}
+HRESULT WINAPI core_tq_terminate(void*, void* queue, bool wait, void* context, void (CALLBACK* callback)(void*)) {
+    return bx_xtq_terminate(queue, wait, context, callback);
+}
 
 const std::array<const void*, 36> kCoreVtbl = [] {
     auto v = make_default_vtbl<36>();
@@ -257,6 +325,10 @@ const std::array<const void*, 36> kCoreVtbl = [] {
     v[4] = reinterpret_cast<const void*>(&core_async_get_result_size);
     v[5] = reinterpret_cast<const void*>(&core_async_cancel);
     v[6] = reinterpret_cast<const void*>(&core_async_run);
+    v[7] = reinterpret_cast<const void*>(&core_async_begin);
+    v[9] = reinterpret_cast<const void*>(&core_async_schedule);
+    v[10] = reinterpret_cast<const void*>(&core_async_complete);
+    v[11] = reinterpret_cast<const void*>(&core_async_get_result);
     v[12] = reinterpret_cast<const void*>(&core_tq_create);
     v[13] = reinterpret_cast<const void*>(&core_tq_create_composite);
     v[14] = reinterpret_cast<const void*>(&core_tq_get_port);
@@ -265,6 +337,7 @@ const std::array<const void*, 36> kCoreVtbl = [] {
     v[17] = reinterpret_cast<const void*>(&core_tq_close);
     v[18] = reinterpret_cast<const void*>(&core_tq_submit);
     v[19] = reinterpret_cast<const void*>(&core_tq_submit_delayed);
+    v[22] = reinterpret_cast<const void*>(&core_tq_terminate);
     v[25] = reinterpret_cast<const void*>(&core_tq_get_process);
     v[27] = reinterpret_cast<const void*>(&core_thread_set_time_sensitive);
     v[28] = reinterpret_cast<const void*>(&core_thread_verify_not_time_sensitive);
@@ -496,11 +569,15 @@ HRESULT WINAPI user_add_async(void*, uint32_t opts, void* async) {
 HRESULT WINAPI user_add_result(void*, void* async, void** out) {
     return XUserAddResult(async, out);
 }
+// XUserLocalId is a struct of one uint64_t, so it is passed and returned as one.
 HRESULT WINAPI user_get_local_id(void*, void* user, uint64_t* local_id) {
-    if (!local_id) return E_POINTER;
-    if (!user) return E_INVALIDARG;
-    *local_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(user));
-    return S_OK;
+    return bx_xuser_get_local_id(user, local_id);
+}
+HRESULT WINAPI user_find_by_local_id(void*, uint64_t local_id, void** out) {
+    return bx_xuser_find(true, local_id, out);
+}
+HRESULT WINAPI user_find_by_id(void*, uint64_t id, void** out) {
+    return bx_xuser_find(false, id, out);
 }
 HRESULT WINAPI user_get_id(void*, void* user, uint64_t* id) {
     return XUserGetId(user, id);
@@ -572,7 +649,9 @@ const std::array<const void*, 64> kUserVtbl = [] {
     v[7] = reinterpret_cast<const void*>(&user_add_async);
     v[8] = reinterpret_cast<const void*>(&user_add_result);
     v[9] = reinterpret_cast<const void*>(&user_get_local_id);
+    v[10] = reinterpret_cast<const void*>(&user_find_by_local_id);
     v[11] = reinterpret_cast<const void*>(&user_get_id);
+    v[12] = reinterpret_cast<const void*>(&user_find_by_id);
     v[13] = reinterpret_cast<const void*>(&user_get_is_guest);
     v[14] = reinterpret_cast<const void*>(&user_get_state);
     v[19] = reinterpret_cast<const void*>(&user_get_age_group);
@@ -595,7 +674,92 @@ const std::array<const void*, 8> kUserGamertagVtbl = [] {
 }();
 ComSingleton kUserGamertagObj{kUserGamertagVtbl.data(), &kUserGamertagIid, "IXUserGamertag"};
 
+// --- Offline async results (#775) ---
+// Each offline Async call below starts an XAsyncBlock operation that completes on the block's
+// queue with a fixed status; its Result call reads that status (and, on success, the result).
+
+class OfflineOp final : public AsyncOp {
+public:
+    OfflineOp(uint32_t kind, HRESULT status, size_t size) : kind_(kind), status_(status), size_(size) {}
+    uint32_t kind() const override { return kind_; }
+    HRESULT execute() override { return status_; }
+    size_t result_size() const override { return size_; }
+
+private:
+    uint32_t kind_;
+    HRESULT status_;
+    size_t size_;
+};
+
+HRESULT begin_offline(void* async, uint32_t kind, HRESULT status, size_t size = 0) {
+    return begin_async_op(async, std::unique_ptr<AsyncOp>(new (std::nothrow) OfflineOp(kind, status, size)));
+}
+
+// The status of a finished call, for the ResultSize functions of calls that never succeed.
+HRESULT offline_status(void* async) {
+    size_t size = 0;
+    const HRESULT hr = XAsyncGetResultSize(async, &size);
+    return FAILED(hr) ? hr : kIllegalMethodCall;
+}
+
+enum : uint32_t {
+    kAssociatedProductsOp = 0x42587701,
+    kEntitledProductsOp,
+    kNextPageOp,
+    kPackageLicenseOp,
+    kDurablesLicenseOp,
+    kConsumableBalanceOp,
+    kConsumableFulfillmentOp,
+    kCollectionsIdOp,
+    kProfileCardOp,
+    kTextEntryOp,
+    kUdpPortOp,
+    kSecurityInfoOp,
+};
+
+// Registration tokens for change notifications that never fire offline.
+class TokenSet {
+public:
+    HRESULT add(uint64_t* token) {
+        if (!token) return E_POINTER;
+        std::lock_guard lock(mutex_);
+        try {
+            live_.insert(next_);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        *token = next_++;
+        return S_OK;
+    }
+    bool remove(uint64_t token) {
+        std::lock_guard lock(mutex_);
+        return live_.erase(token) > 0;
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_set<uint64_t> live_;
+    uint64_t next_ = 1;
+};
+
 // --- XStore ---
+// Offline there is no store service. Product queries are empty (no add-ons or other products
+// can be listed), a package license cannot be acquired because no content package is installed
+// (E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER, the code the XStoreAcquireLicenseForPackageAsync page
+// gives), and calls that need the service complete with E_GAMESTORE_NETWORK_ERROR: the
+// XStoreAcquireLicenseForDurablesAsync page says the first acquisition of a license is a
+// service call, and consumables and collections ids are service data.
+
+// XGameErr.h: E_GAMESTORE_NETWORK_ERROR, "The game failed to communicate with the store network".
+constexpr HRESULT kStoreNetworkError = static_cast<HRESULT>(0x89245301L);
+// BetterXen's answer for a next page of a query that has none (the pages name no code).
+constexpr HRESULT kNoMorePages = HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS);
+constexpr uint32_t kProductQueryKind = 0x50524F44u;   // "PROD"
+
+// Public XStoreConsumableResult.
+struct XStoreConsumableResultLayout {
+    uint32_t quantity;
+};
 
 HRESULT WINAPI store_create_ctx(void*, void* user, void** out) {
     return XStoreCreateContext(user, out);
@@ -603,23 +767,83 @@ HRESULT WINAPI store_create_ctx(void*, void* user, void** out) {
 void WINAPI store_close_ctx(void*, void* ctx) {
     XStoreCloseContextHandle(ctx);
 }
-HRESULT WINAPI store_assoc_async(void*, void* ctx, uint32_t pf, uint32_t max_items, void* async) {
-    return XStoreQueryAssociatedProductsAsync(ctx, pf, max_items, async);
+HRESULT start_store_call(void* ctx, void* async, uint32_t kind, HRESULT status) {
+    if (!bx_xstore_is_context(ctx)) return kRuntimeInvalidHandle;
+    return begin_offline(async, kind, status);
 }
-HRESULT WINAPI store_assoc_result(void*, void* async, void** out) {
-    return XStoreQueryAssociatedProductsResult(async, out);
+HRESULT finish_products_query(void* async, uint32_t kind, void** query) {
+    if (!query) return E_POINTER;
+    *query = nullptr;
+    return consume_async_op(async, kind, [&](AsyncOp&) {
+        *query = open_offline_handle(kProductQueryKind);
+        return *query ? S_OK : E_OUTOFMEMORY;
+    });
 }
-HRESULT WINAPI store_entitled_async(void*, void* ctx, uint32_t pf, uint32_t max_items, void* async) {
-    return XStoreQueryEntitledProductsAsync(ctx, pf, max_items, async);
+HRESULT WINAPI store_assoc_async(void*, void* ctx, uint32_t, uint32_t, void* async) {
+    BX_LOG_ONCE("XStoreQueryAssociatedProductsAsync", "offline: empty product query");
+    return start_store_call(ctx, async, kAssociatedProductsOp, S_OK);
 }
-HRESULT WINAPI store_entitled_result(void*, void* async, void** out) {
-    return XStoreQueryEntitledProductsResult(async, out);
+HRESULT WINAPI store_assoc_result(void*, void* async, void** query) {
+    return finish_products_query(async, kAssociatedProductsOp, query);
 }
-HRESULT WINAPI store_pkg_lic_async(void*, void* ctx, const char* id, void* async) {
-    return XStoreAcquireLicenseForPackageAsync(ctx, id, async);
+HRESULT WINAPI store_entitled_async(void*, void* ctx, uint32_t, uint32_t, void* async) {
+    BX_LOG_ONCE("XStoreQueryEntitledProductsAsync", "offline: empty product query");
+    return start_store_call(ctx, async, kEntitledProductsOp, S_OK);
 }
-HRESULT WINAPI store_pkg_lic_result(void*, void* async, void** out) {
-    return XStoreAcquireLicenseForPackageResult(async, out);
+HRESULT WINAPI store_entitled_result(void*, void* async, void** query) {
+    return finish_products_query(async, kEntitledProductsOp, query);
+}
+using ProductQueryCallback = bool (CALLBACK*)(const void* product, void* context);
+// No products: the callback is never called.
+HRESULT WINAPI store_enumerate_query(void*, void* query, void*, ProductQueryCallback callback) {
+    if (!callback || !is_offline_handle(query, kProductQueryKind)) return E_INVALIDARG;
+    return S_OK;
+}
+bool WINAPI store_query_has_more_pages(void*, void*) {
+    return false;
+}
+HRESULT WINAPI store_query_next_page_async(void*, void* query, void* async) {
+    if (!async || !is_offline_handle(query, kProductQueryKind)) return E_INVALIDARG;
+    BX_LOG_ONCE("XStoreProductsQueryNextPageAsync", "refused: the query has no more pages");
+    return kNoMorePages;
+}
+HRESULT WINAPI store_query_next_page_result(void*, void* async, void** query) {
+    return finish_products_query(async, kNextPageOp, query);
+}
+void WINAPI store_close_query(void*, void* query) {
+    close_offline_handle(query, kProductQueryKind);
+}
+HRESULT WINAPI store_pkg_lic_async(void*, void* ctx, const char* package, void* async) {
+    if (!bx_xstore_is_context(ctx)) return kRuntimeInvalidHandle;
+    if (!package || !async) return E_INVALIDARG;
+    char detail[192];
+    std::snprintf(detail, sizeof(detail), "refused: package not installed id=%.150s", package);
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XStoreAcquireLicenseForPackageAsync", detail);
+    return kNoPackageIdentifier;
+}
+// No license handle is ever handed out, so nothing can be read, valid or closed.
+HRESULT WINAPI store_pkg_lic_result(void*, void* async, void** license) {
+    if (!license) return E_POINTER;
+    *license = nullptr;
+    return consume_async_op(async, kPackageLicenseOp, [](AsyncOp&) { return S_OK; });
+}
+HRESULT WINAPI store_dur_lic_async(void*, void* ctx, const char* store_id, void* async) {
+    if (!store_id) return E_INVALIDARG;
+    char detail[192];
+    std::snprintf(detail, sizeof(detail), "offline: completes with E_GAMESTORE_NETWORK_ERROR id=%.120s", store_id);
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XStoreAcquireLicenseForDurablesAsync", detail);
+    return start_store_call(ctx, async, kDurablesLicenseOp, kStoreNetworkError);
+}
+HRESULT WINAPI store_dur_lic_result(void*, void* async, void** license) {
+    if (!license) return E_POINTER;
+    *license = nullptr;
+    return consume_async_op(async, kDurablesLicenseOp, [](AsyncOp&) { return S_OK; });
+}
+bool WINAPI store_is_license_valid(void*, void*) {
+    return false;
+}
+void WINAPI store_close_license(void*, void*) {
+    BX_LOG_ONCE("XStoreCloseLicenseHandle", "no license handle was handed out");
 }
 HRESULT WINAPI store_game_lic_async(void*, void* ctx, void* async) {
     return XStoreQueryGameLicenseAsync(ctx, async);
@@ -627,35 +851,82 @@ HRESULT WINAPI store_game_lic_async(void*, void* ctx, void* async) {
 HRESULT WINAPI store_game_lic_result(void*, void* async, void* out) {
     return XStoreQueryGameLicenseResult(async, out);
 }
-HRESULT WINAPI store_dur_lic_async(void*, void* ctx, const char* id, void* async) {
-    return XStoreAcquireLicenseForDurablesAsync(ctx, id, async);
+HRESULT WINAPI store_consumable_async(void*, void* ctx, const char* store_id, void* async) {
+    if (!store_id) return E_INVALIDARG;
+    BX_LOG_ONCE("XStoreQueryConsumableBalanceRemainingAsync", "offline: completes with E_GAMESTORE_NETWORK_ERROR");
+    return start_store_call(ctx, async, kConsumableBalanceOp, kStoreNetworkError);
 }
-HRESULT WINAPI store_dur_lic_result(void*, void* async, void** out) {
-    return XStoreAcquireLicenseForDurablesResult(async, out);
+HRESULT finish_consumable(void* async, uint32_t kind, XStoreConsumableResultLayout* result) {
+    if (!result) return E_POINTER;
+    result->quantity = 0;
+    return consume_async_op(async, kind, [](AsyncOp&) { return S_OK; });
+}
+HRESULT WINAPI store_consumable_result(void*, void* async, XStoreConsumableResultLayout* result) {
+    return finish_consumable(async, kConsumableBalanceOp, result);
+}
+// trackingId is a GUID passed by value, which the x64 convention passes by address; the
+// compiler does the same for this declaration.
+HRESULT WINAPI store_fulfillment_async(void*, void* ctx, const char* store_id, uint32_t, GUID, void* async) {
+    if (!store_id) return E_INVALIDARG;
+    BX_LOG_ONCE("XStoreReportConsumableFulfillmentAsync", "offline: completes with E_GAMESTORE_NETWORK_ERROR");
+    return start_store_call(ctx, async, kConsumableFulfillmentOp, kStoreNetworkError);
+}
+HRESULT WINAPI store_fulfillment_result(void*, void* async, XStoreConsumableResultLayout* result) {
+    return finish_consumable(async, kConsumableFulfillmentOp, result);
+}
+HRESULT WINAPI store_collections_id_async(void*, void* ctx, const char* ticket, const char* publisher_user_id,
+                                          void* async) {
+    if (!ticket || !publisher_user_id) return E_INVALIDARG;
+    BX_LOG_ONCE("XStoreGetUserCollectionsIdAsync", "offline: completes with E_GAMESTORE_NETWORK_ERROR");
+    return start_store_call(ctx, async, kCollectionsIdOp, kStoreNetworkError);
+}
+HRESULT WINAPI store_collections_id_size(void*, void* async, size_t* size) {
+    if (!size) return E_POINTER;
+    *size = 0;
+    return offline_status(async);
+}
+HRESULT WINAPI store_collections_id_result(void*, void* async, size_t size, char* result) {
+    if (result && size) result[0] = '\0';
+    return consume_async_op(async, kCollectionsIdOp, [](AsyncOp&) { return S_OK; });
 }
 
-// The console runtime library calls IXStore at slots up to 69 (call-site observation of a
-// project-authorized target build), and IXStoreDurables under the same CLSID at 71 and 72. A
-// 40-entry table let those calls read past its end and jump to whatever followed it (#774).
-// 80 entries, like the durables table; every slot without an implementation is a logged stub.
-const std::array<const void*, 80> kStoreVtbl = [] {
-    auto v = make_default_vtbl<80>();
+// The console runtime library calls IXStore at slots up to 83 (call-site observation of a
+// project-authorized target build: 82 and 83 are XStoreShowGiftingUIAsync/Result), and
+// IXStoreDurables under the same CLSID at 71 and 72. A 40-entry table let those calls read past
+// its end and jump to whatever followed it (#774). Every slot without an implementation is a
+// logged stub.
+const std::array<const void*, 84> kStoreVtbl = [] {
+    auto v = make_default_vtbl<84>();
     v[3] = reinterpret_cast<const void*>(&store_create_ctx);
     v[4] = reinterpret_cast<const void*>(&store_close_ctx);
     v[5] = reinterpret_cast<const void*>(&store_assoc_async);
     v[6] = reinterpret_cast<const void*>(&store_assoc_result);
     v[9] = reinterpret_cast<const void*>(&store_entitled_async);
     v[10] = reinterpret_cast<const void*>(&store_entitled_result);
+    v[15] = reinterpret_cast<const void*>(&store_enumerate_query);
+    v[16] = reinterpret_cast<const void*>(&store_query_has_more_pages);
+    v[17] = reinterpret_cast<const void*>(&store_query_next_page_async);
+    v[18] = reinterpret_cast<const void*>(&store_query_next_page_result);
+    v[19] = reinterpret_cast<const void*>(&store_close_query);
     v[20] = reinterpret_cast<const void*>(&store_pkg_lic_async);
     v[21] = reinterpret_cast<const void*>(&store_pkg_lic_result);
+    v[22] = reinterpret_cast<const void*>(&store_is_license_valid);
+    v[23] = reinterpret_cast<const void*>(&store_close_license);
     v[28] = reinterpret_cast<const void*>(&store_game_lic_async);
     v[29] = reinterpret_cast<const void*>(&store_game_lic_result);
+    v[33] = reinterpret_cast<const void*>(&store_consumable_async);
+    v[34] = reinterpret_cast<const void*>(&store_consumable_result);
+    v[35] = reinterpret_cast<const void*>(&store_fulfillment_async);
+    v[36] = reinterpret_cast<const void*>(&store_fulfillment_result);
+    v[37] = reinterpret_cast<const void*>(&store_collections_id_async);
+    v[38] = reinterpret_cast<const void*>(&store_collections_id_size);
+    v[39] = reinterpret_cast<const void*>(&store_collections_id_result);
     return v;
 }();
 ComSingleton kStoreObj{kStoreVtbl.data(), &kStoreIid, "IXStore"};
 
-const std::array<const void*, 80> kStoreDurablesVtbl = [] {
-    auto v = make_default_vtbl<80>();
+const std::array<const void*, 84> kStoreDurablesVtbl = [] {
+    auto v = make_default_vtbl<84>();
     v[71] = reinterpret_cast<const void*>(&store_dur_lic_async);
     v[72] = reinterpret_cast<const void*>(&store_dur_lic_result);
     return v;
@@ -663,19 +934,39 @@ const std::array<const void*, 80> kStoreDurablesVtbl = [] {
 ComSingleton kStoreDurablesObj{kStoreDurablesVtbl.data(), &kStoreDurablesIid, "IXStoreDurables"};
 
 // --- XGameUi ---
+// There is no system UI to show a profile card or an on-screen keyboard, so both requests
+// end as a dismissed UI does: the call completes with E_ABORT and no text.
 
-HRESULT WINAPI gameui_profile_async(void*, void* user, uint64_t xuid, void* async) {
-    return XGameUiShowPlayerProfileCardAsync(user, xuid, async);
+HRESULT WINAPI gameui_profile_async(void*, void* async, void* user, uint64_t) {
+    if (!is_valid_user(user)) return E_INVALIDARG;
+    BX_LOG_ONCE("XGameUiShowPlayerProfileCardAsync", "no system UI: completes with E_ABORT");
+    return begin_offline(async, kProfileCardOp, E_ABORT);
 }
-HRESULT WINAPI gameui_text_async(void*, const char* title, const char* desc, const char* def, uint32_t scope,
-                                 uint32_t max_chars, void* async) {
-    return XGameUiShowTextEntryAsync(title, desc, def, scope, max_chars, async);
+HRESULT WINAPI gameui_profile_result(void*, void* async) {
+    return consume_async_op(async, kProfileCardOp, [](AsyncOp&) { return S_OK; });
+}
+HRESULT WINAPI gameui_text_async(void*, void* async, const char*, const char*, const char*, uint32_t, uint32_t) {
+    BX_LOG_ONCE("XGameUiShowTextEntryAsync", "no on-screen keyboard: completes with E_ABORT");
+    return begin_offline(async, kTextEntryOp, E_ABORT);
+}
+HRESULT WINAPI gameui_text_result_size(void*, void* async, uint32_t* size) {
+    if (!size) return E_POINTER;
+    *size = 0;
+    return offline_status(async);
+}
+HRESULT WINAPI gameui_text_result(void*, void* async, uint32_t size, char* text, uint32_t* used) {
+    if (used) *used = 0;
+    if (text && size) text[0] = '\0';
+    return consume_async_op(async, kTextEntryOp, [](AsyncOp&) { return S_OK; });
 }
 
-const std::array<const void*, 32> kGameUiVtbl = [] {
-    auto v = make_default_vtbl<32>();
+const std::array<const void*, 51> kGameUiVtbl = [] {
+    auto v = make_default_vtbl<51>();
     v[7] = reinterpret_cast<const void*>(&gameui_profile_async);
+    v[8] = reinterpret_cast<const void*>(&gameui_profile_result);
     v[17] = reinterpret_cast<const void*>(&gameui_text_async);
+    v[18] = reinterpret_cast<const void*>(&gameui_text_result_size);
+    v[19] = reinterpret_cast<const void*>(&gameui_text_result);
     return v;
 }();
 ComSingleton kGameUiObj{kGameUiVtbl.data(), &kGameUiIid, "IXGameUi"};
@@ -693,24 +984,158 @@ struct ConnectivityHint {
 };
 static_assert(sizeof(ConnectivityHint) == 16);
 
-HRESULT WINAPI net_udp_port_async(void*, void* async) {
-    return XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync(async);
-}
-HRESULT WINAPI net_sec_info_async(void*, const char* url, void* async) {
-    return XNetworkingQuerySecurityInformationForUrlAsync(url, async);
-}
+// Public XNetworkingSecurityInformation and XNetworkingThumbprint.
+struct XNetworkingThumbprintLayout {
+    uint32_t thumbprintType;
+    size_t thumbprintBufferByteCount;
+    uint8_t* thumbprintBuffer;
+};
+struct XNetworkingSecurityInformationLayout {
+    uint32_t enabledHttpSecurityProtocolFlags;
+    size_t thumbprintCount;
+    XNetworkingThumbprintLayout* thumbprints;
+};
+static_assert(sizeof(XNetworkingSecurityInformationLayout) == 24);
+
+// XNetworkingQueryPreferredLocalUdpMultiplayerPort page: the port defaults to UDP 3074.
+constexpr uint16_t kPreferredUdpPort = 3074;
+// WinHTTP's WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: no title
+// service configuration restricts the protocols offline, so the current ones are allowed.
+constexpr uint32_t kSecureProtocols = 0x00000800u | 0x00002000u;
+
 HRESULT WINAPI net_get_connectivity_hint(void*, ConnectivityHint* hint) {
     if (!hint) return E_POINTER;
     // Offline profile: ConnectivityLevelHint::None (1), CostHint::Unrestricted (1).
     *hint = {1u, 1u, 6u, true, false, false, false};
     return S_OK;
 }
+HRESULT WINAPI net_udp_port(void*, uint16_t* port) {
+    if (!port) return E_POINTER;
+    *port = kPreferredUdpPort;
+    BX_LOG_ONCE("XNetworkingQueryPreferredLocalUdpMultiplayerPort", "port=3074 (documented default)");
+    return S_OK;
+}
+HRESULT WINAPI net_udp_port_async(void*, void* async) {
+    return begin_offline(async, kUdpPortOp, S_OK, sizeof(uint16_t));
+}
+HRESULT WINAPI net_udp_port_result(void*, void* async, uint16_t* port) {
+    if (!port) return E_POINTER;
+    *port = 0;
+    return consume_async_op(async, kUdpPortOp, [&](AsyncOp&) {
+        *port = kPreferredUdpPort;
+        return S_OK;
+    });
+}
+// No title service endpoints are configured offline: the answer pins no certificate.
+HRESULT WINAPI net_sec_info_async(void*, const char* url, void* async) {
+    if (!url) return E_INVALIDARG;
+    BX_LOG_ONCE("XNetworkingQuerySecurityInformationForUrlAsync", "offline: TLS 1.2/1.3, no thumbprints");
+    return begin_offline(async, kSecurityInfoOp, S_OK, sizeof(XNetworkingSecurityInformationLayout));
+}
+HRESULT WINAPI net_sec_info_size(void*, void* async, size_t* size) {
+    if (!size) return E_POINTER;
+    *size = 0;
+    return XAsyncGetResultSize(async, size);
+}
+HRESULT WINAPI net_sec_info_result(void*, void* async, size_t size, size_t* used, uint8_t* buffer,
+                                   XNetworkingSecurityInformationLayout** info) {
+    if (used) *used = 0;
+    if (!info) return E_POINTER;
+    *info = nullptr;
+    return consume_async_op(async, kSecurityInfoOp, [&](AsyncOp&) {
+        if (size < sizeof(XNetworkingSecurityInformationLayout)) return kInsufficientBuffer;
+        if (!buffer) return E_INVALIDARG;
+        auto* out = reinterpret_cast<XNetworkingSecurityInformationLayout*>(buffer);
+        *out = {kSecureProtocols, 0, nullptr};
+        *info = out;
+        if (used) *used = sizeof(*out);
+        return S_OK;
+    });
+}
+// With no thumbprint to pin, nothing beyond the HTTP stack's own chain validation applies.
+// BetterXen never hands out thumbprints, so a structure with some did not come from here and
+// cannot be checked: it fails, as the page asks every failure to be treated as fatal.
+HRESULT WINAPI net_verify_server_certificate(void*, void* request,
+                                             const XNetworkingSecurityInformationLayout* info) {
+    if (!request || !info) return E_INVALIDARG;
+    if (info->thumbprintCount == 0) return S_OK;
+    BX_LOG_ONCE("XNetworkingVerifyServerCertificate", "refused: thumbprints cannot be checked offline");
+    return kOfflineNotSupported;
+}
+
+// XNetworkingRegisterConnectivityHintChanged: the page says registration sends an initial
+// notification. Offline the hint never changes, so that is the only one.
+using ConnectivityHintCallback = void (CALLBACK*)(void* context, const ConnectivityHint* hint);
+struct HintRegistration {
+    void* context;
+    ConnectivityHintCallback callback;
+};
+std::mutex hint_mutex;
+std::unordered_map<uint64_t, HintRegistration> hint_registrations;
+uint64_t next_hint_token = 1;
+
+class InitialHintTask final : public Task {
+public:
+    explicit InitialHintTask(uint64_t token) : token_(token) {}
+    void run(const QueueRef&) override {
+        HintRegistration registration{};
+        {
+            std::lock_guard lock(hint_mutex);
+            const auto found = hint_registrations.find(token_);
+            if (found == hint_registrations.end()) return;   // unregistered meanwhile
+            registration = found->second;
+        }
+        ConnectivityHint hint{};
+        net_get_connectivity_hint(nullptr, &hint);
+        registration.callback(registration.context, &hint);
+    }
+    void cancel(const QueueRef&) override {}
+
+private:
+    uint64_t token_;
+};
+
+HRESULT WINAPI net_register_hint_changed(void*, void* queue, void* context, ConnectivityHintCallback callback,
+                                         uint64_t* token) {
+    if (!token) return E_POINTER;
+    *token = 0;
+    if (!callback) return E_INVALIDARG;
+    const auto target = acquire_queue(queue);
+    if (!target) return queue ? E_HANDLE : E_OUTOFMEMORY;
+    uint64_t id = 0;
+    try {
+        std::lock_guard lock(hint_mutex);
+        id = next_hint_token++;
+        hint_registrations.emplace(id, HintRegistration{context, callback});
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    auto task = std::unique_ptr<Task>(new (std::nothrow) InitialHintTask(id));
+    if (!task || !submit(target, Port::completion, std::move(task))) {
+        std::lock_guard lock(hint_mutex);
+        hint_registrations.erase(id);
+        return task ? E_ABORT : E_OUTOFMEMORY;
+    }
+    *token = id;
+    return S_OK;
+}
+bool WINAPI net_unregister_hint_changed(void*, uint64_t token, bool) {
+    std::lock_guard lock(hint_mutex);
+    return hint_registrations.erase(token) > 0;
+}
 
 const std::array<const void*, 24> kNetworkingVtbl = [] {
     auto v = make_default_vtbl<24>();
+    v[3] = reinterpret_cast<const void*>(&net_udp_port);
     v[4] = reinterpret_cast<const void*>(&net_udp_port_async);
+    v[5] = reinterpret_cast<const void*>(&net_udp_port_result);
     v[8] = reinterpret_cast<const void*>(&net_sec_info_async);
+    v[9] = reinterpret_cast<const void*>(&net_sec_info_size);
+    v[10] = reinterpret_cast<const void*>(&net_sec_info_result);
+    v[14] = reinterpret_cast<const void*>(&net_verify_server_certificate);
     v[15] = reinterpret_cast<const void*>(&net_get_connectivity_hint);
+    v[16] = reinterpret_cast<const void*>(&net_register_hint_changed);
+    v[17] = reinterpret_cast<const void*>(&net_unregister_hint_changed);
     return v;
 }();
 ComSingleton kNetworkingObj{kNetworkingVtbl.data(), &kNetworkingIid, "IXNetworking"};
@@ -724,9 +1149,51 @@ HRESULT WINAPI game_get_xbox_title_id(void*, uint32_t* title_id) {
     return S_OK;
 }
 
+// XLaunchNewGame page: the current process always ends, even when the new game cannot be
+// started. A relative exePath is taken relative to the running executable's directory. The
+// new process is started with the same bottle and gets "exePath args" as its command line.
+void WINAPI game_launch_new_game(void*, const char* exe_path, const char* args, void*) {
+    char detail[400];
+    std::snprintf(detail, sizeof(detail), "exe=%.160s args=%.160s", exe_path ? exe_path : "(null)",
+                  args ? args : "");
+    bx_log_emit(BX_LOG_INFO, "xgameruntime", "XLaunchNewGame", detail);
+    bool started = false;
+    if (exe_path && *exe_path) {
+        char path[MAX_PATH * 2] = {};
+        const bool absolute = exe_path[0] == '\\' || exe_path[0] == '/' || (exe_path[0] && exe_path[1] == ':');
+        if (!absolute) {
+            const DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
+            char* slash = n ? std::strrchr(path, '\\') : nullptr;
+            if (slash) slash[1] = '\0';
+            else path[0] = '\0';
+        }
+        if (std::strlen(path) + std::strlen(exe_path) < sizeof(path)) {
+            std::strcat(path, exe_path);
+            char command[MAX_PATH * 2 + 1024];
+            const int length = std::snprintf(command, sizeof(command), "\"%s\"%s%s", path, args && *args ? " " : "",
+                                             args ? args : "");
+            if (length > 0 && static_cast<size_t>(length) < sizeof(command)) {
+                STARTUPINFOA startup{};
+                startup.cb = sizeof(startup);
+                PROCESS_INFORMATION process{};
+                started = CreateProcessA(path, command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                                         &process) != FALSE;
+                if (started) {
+                    CloseHandle(process.hThread);
+                    CloseHandle(process.hProcess);
+                }
+            }
+        }
+    }
+    bx_log_emit(started ? BX_LOG_INFO : BX_LOG_WARN, "xgameruntime", "XLaunchNewGame",
+                started ? "new process started; ending this one" : "could not start the new game; ending this one");
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+
 const std::array<const void*, 8> kGameVtbl = [] {
     auto v = make_default_vtbl<8>();
     v[3] = reinterpret_cast<const void*>(&game_get_xbox_title_id);
+    v[4] = reinterpret_cast<const void*>(&game_launch_new_game);
     return v;
 }();
 ComSingleton kGameObj{kGameVtbl.data(), &kGameIid, "IXGame"};
@@ -795,8 +1262,6 @@ BX_HR(gs_quota_result, "IXGameSaveImpl", 9, "XGameSaveGetRemainingQuotaResult")
 BX_HR(gs_delete, "IXGameSaveImpl", 10, "XGameSaveDeleteContainer")
 BX_HR(gs_delete_async, "IXGameSaveImpl", 11, "XGameSaveDeleteContainerAsync")
 BX_HR(gs_delete_result, "IXGameSaveImpl", 12, "XGameSaveDeleteContainerResult")
-BX_HR(gs_enum_blobs, "IXGameSaveImpl", 18, "XGameSaveEnumerateBlobInfo")
-BX_HR(gs_enum_blobs_by_name, "IXGameSaveImpl", 19, "XGameSaveEnumerateBlobInfoByName")
 BX_HR(gs_blob_delete, "IXGameSaveImpl", 26, "XGameSaveSubmitBlobDelete")
 BX_HR(gs_files_folder_async, "IXGameSaveImpl2", 30, "XGameSaveFilesGetFolderWithUiAsync")
 BX_HR(gs_files_folder_result, "IXGameSaveImpl2", 31, "XGameSaveFilesGetFolderWithUiResult")
@@ -845,8 +1310,8 @@ const std::array<const void*, 33> kGameSaveVtbl = [] {
     v[15] = reinterpret_cast<const void*>(&enumerate_container_info_by_name);
     v[16] = reinterpret_cast<const void*>(&create_container);
     v[17] = reinterpret_cast<const void*>(&close_container);
-    v[18] = reinterpret_cast<const void*>(&gs_enum_blobs);
-    v[19] = reinterpret_cast<const void*>(&gs_enum_blobs_by_name);
+    v[18] = reinterpret_cast<const void*>(&enumerate_blob_info);
+    v[19] = reinterpret_cast<const void*>(&enumerate_blob_info_by_name);
     v[20] = reinterpret_cast<const void*>(&read_blob_data);
     v[21] = reinterpret_cast<const void*>(&read_blob_data_async);
     v[22] = reinterpret_cast<const void*>(&read_blob_data_result);
@@ -922,55 +1387,6 @@ constexpr GUID kLauncherGuid = {0x1B339674, 0x328D, 0x4283, {0xA2, 0x00, 0x31, 0
 constexpr GUID kAppCaptureClsid = {0xA4F1AEE2, 0x4BF1, 0x4485, {0xB0, 0x08, 0xA7, 0xC2, 0x6D, 0x52, 0xAC, 0x27}};
 constexpr GUID kAppCaptureIid = {0x22E672D7, 0xB4E3, 0x406C, {0xBD, 0x50, 0x8F, 0x0D, 0x25, 0x23, 0x6F, 0x9E}};
 constexpr GUID kGameEventGuid = {0xBBFBDCC7, 0xBFE7, 0x409B, {0xA5, 0xCA, 0xED, 0xF0, 0x54, 0x96, 0x0B, 0x4D}};
-
-// BetterXen's offline refusal for a feature with no host counterpart (app capture, speech
-// output). The documentation names no specific code for these.
-constexpr HRESULT kOfflineNotSupported = static_cast<HRESULT>(0x80070032L);   // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
-// Public XGameErr.h: XLaunchUri found no app to handle the URI.
-constexpr HRESULT kNoPackageIdentifier = static_cast<HRESULT>(0x89245208L);
-
-// Logs the first call of each function only: titles poll some of these every frame.
-#define BX_LOG_ONCE(event, detail) \
-    do { \
-        static std::atomic<bool> logged_once{false}; \
-        if (!logged_once.exchange(true)) bx_log_emit(BX_LOG_INFO, "xgameruntime", event, detail); \
-    } while (false)
-
-// Handles this runtime gives out (speech synthesizers, display timeout deferrals). Each is a
-// distinct heap address, so a handle of one kind is never valid as the other.
-struct OfflineHandle {
-    uint32_t kind;
-};
-constexpr uint32_t kSpeechSynthesizerKind = 0x53504348u;   // "SPCH"
-constexpr uint32_t kTimeoutDeferralKind = 0x44464552u;     // "DFER"
-std::mutex offline_handles_mutex;
-std::unordered_set<OfflineHandle*> offline_handles;
-
-void* open_offline_handle(uint32_t kind) {
-    auto* handle = new (std::nothrow) OfflineHandle{kind};
-    if (!handle) return nullptr;
-    try {
-        std::lock_guard lock(offline_handles_mutex);
-        offline_handles.insert(handle);
-    } catch (const std::bad_alloc&) {
-        delete handle;
-        return nullptr;
-    }
-    return handle;
-}
-bool is_offline_handle(void* handle, uint32_t kind) {
-    std::lock_guard lock(offline_handles_mutex);
-    const auto it = offline_handles.find(static_cast<OfflineHandle*>(handle));
-    return it != offline_handles.end() && (*it)->kind == kind;
-}
-bool close_offline_handle(void* handle, uint32_t kind) {
-    std::lock_guard lock(offline_handles_mutex);
-    const auto it = offline_handles.find(static_cast<OfflineHandle*>(handle));
-    if (it == offline_handles.end() || (*it)->kind != kind) return false;
-    delete *it;
-    offline_handles.erase(it);
-    return true;
-}
 
 // Public XClosedCaptionProperties: three XColor (uint32_t), two uint32_t enums, a float, a bool.
 struct XClosedCaptionPropertiesLayout {
@@ -1287,6 +1703,124 @@ const std::array<const void*, 24> kAppCaptureVtbl = [] {
 }();
 ComSingleton kAppCaptureObj{kAppCaptureVtbl.data(), &kAppCaptureIid, "IXAppCapture"};
 
+// --- XAppBroadcast* and XAppCaptureMetadata* (#775) ---
+// A fifth key, separate from the XAppCapture one above; the slot order is from the authorized
+// console runtime library. Contracts: the public XAppCapture.h header and its pages.
+// Nothing broadcasts here: the status says a broadcast cannot start because the system has it
+// disabled, the broadcast UI is refused, and the change notification never fires. Metadata is
+// accepted and dropped: the pages say the platform keeps accepting events and states even with
+// its storage full, and there is no capture for it to annotate. Nothing is stored, so the
+// remaining storage never shrinks and the purge notification never fires.
+
+constexpr GUID kAppCaptureMetadataGuid = {0x186D5592, 0xA72D, 0x45FB, {0x95, 0x60, 0x11, 0xAE, 0xD0, 0xE6, 0x64, 0x7A}};
+// BetterXen's figure for the metadata storage left; it never decreases.
+constexpr uint64_t kMetadataStorageBytes = 1024u * 1024u;
+
+// Public XAppBroadcastStatus: nine bools.
+struct XAppBroadcastStatusLayout {
+    bool canStartBroadcast;
+    bool isAnyAppBroadcasting;
+    bool isCaptureResourceUnavailable;
+    bool isGameStreamInProgress;
+    bool isGpuConstrained;
+    bool isAppInactive;
+    bool isBlockedForApp;
+    bool isDisabledByUser;
+    bool isDisabledBySystem;
+};
+static_assert(sizeof(XAppBroadcastStatusLayout) == 9);
+
+TokenSet broadcast_tokens;
+TokenSet metadata_purged_tokens;
+
+bool WINAPI broadcast_is_broadcasting(void*) {
+    return false;
+}
+HRESULT WINAPI broadcast_show_ui(void*, void*) {
+    BX_LOG_ONCE("XAppBroadcastShowUI", "refused: broadcasting not available offline");
+    return kOfflineNotSupported;
+}
+HRESULT WINAPI broadcast_get_status(void*, void*, XAppBroadcastStatusLayout* status) {
+    if (!status) return E_INVALIDARG;
+    std::memset(status, 0, sizeof(*status));
+    status->isDisabledBySystem = true;
+    BX_LOG_ONCE("XAppBroadcastGetStatus", "canStartBroadcast=0 isDisabledBySystem=1");
+    return S_OK;
+}
+HRESULT WINAPI broadcast_register_changed(void*, void*, void*, void* callback, uint64_t* token) {
+    if (!callback) return E_INVALIDARG;
+    return broadcast_tokens.add(token);
+}
+bool WINAPI broadcast_unregister_changed(void*, uint64_t token, bool) {
+    return broadcast_tokens.remove(token);
+}
+HRESULT metadata_accept(const char* name, const char* event) {
+    if (!name) return E_INVALIDARG;
+    BX_LOG_ONCE(event, "accepted, dropped offline");
+    return S_OK;
+}
+HRESULT WINAPI metadata_add_string(void*, const char* name, const char* value, uint8_t) {
+    if (!value) return E_INVALIDARG;
+    return metadata_accept(name, "XAppCaptureMetadataAddStringEvent");
+}
+HRESULT WINAPI metadata_add_int32(void*, const char* name, int32_t, uint8_t) {
+    return metadata_accept(name, "XAppCaptureMetadataAddInt32Event");
+}
+HRESULT WINAPI metadata_add_double(void*, const char* name, double, uint8_t) {
+    return metadata_accept(name, "XAppCaptureMetadataAddDoubleEvent");
+}
+HRESULT WINAPI metadata_start_string(void*, const char* name, const char* value, uint8_t) {
+    if (!value) return E_INVALIDARG;
+    return metadata_accept(name, "XAppCaptureMetadataStartStringState");
+}
+HRESULT WINAPI metadata_start_int32(void*, const char* name, int32_t, uint8_t) {
+    return metadata_accept(name, "XAppCaptureMetadataStartInt32State");
+}
+HRESULT WINAPI metadata_start_double(void*, const char* name, double, uint8_t) {
+    return metadata_accept(name, "XAppCaptureMetadataStartDoubleState");
+}
+HRESULT WINAPI metadata_stop_state(void*, const char* name) {
+    return metadata_accept(name, "XAppCaptureMetadataStopState");
+}
+HRESULT WINAPI metadata_stop_all(void*) {
+    return S_OK;
+}
+HRESULT WINAPI metadata_remaining_storage(void*, uint64_t* value) {
+    if (!value) return E_INVALIDARG;
+    *value = kMetadataStorageBytes;
+    return S_OK;
+}
+HRESULT WINAPI metadata_register_purged(void*, void*, void*, void* callback, uint64_t* token) {
+    if (!callback) return E_INVALIDARG;
+    return metadata_purged_tokens.add(token);
+}
+bool WINAPI metadata_unregister_purged(void*, uint64_t token, bool) {
+    return metadata_purged_tokens.remove(token);
+}
+
+const std::array<const void*, 24> kAppCaptureMetadataVtbl = [] {
+    auto v = make_default_vtbl<24>();
+    v[3] = reinterpret_cast<const void*>(&broadcast_is_broadcasting);
+    v[4] = reinterpret_cast<const void*>(&broadcast_show_ui);
+    v[5] = reinterpret_cast<const void*>(&broadcast_get_status);
+    v[6] = reinterpret_cast<const void*>(&broadcast_register_changed);
+    v[7] = reinterpret_cast<const void*>(&broadcast_unregister_changed);
+    v[8] = reinterpret_cast<const void*>(&metadata_add_string);
+    v[9] = reinterpret_cast<const void*>(&metadata_add_int32);
+    v[10] = reinterpret_cast<const void*>(&metadata_add_double);
+    v[11] = reinterpret_cast<const void*>(&metadata_start_string);
+    v[12] = reinterpret_cast<const void*>(&metadata_start_int32);
+    v[13] = reinterpret_cast<const void*>(&metadata_start_double);
+    v[14] = reinterpret_cast<const void*>(&metadata_stop_state);
+    v[15] = reinterpret_cast<const void*>(&metadata_stop_all);
+    v[16] = reinterpret_cast<const void*>(&metadata_remaining_storage);
+    v[17] = reinterpret_cast<const void*>(&metadata_register_purged);
+    v[18] = reinterpret_cast<const void*>(&metadata_unregister_purged);
+    return v;
+}();
+ComSingleton kAppCaptureMetadataObj{kAppCaptureMetadataVtbl.data(), &kAppCaptureMetadataGuid,
+                                    "IXAppCaptureMetadata"};
+
 // --- XGameEventWrite ---
 // Events go to the title's service configuration online; offline they are accepted and
 // dropped, as the service drops events whose names it does not know.
@@ -1338,6 +1872,7 @@ const PublicEntry kPublicEntries[] = {
     {&kLauncherGuid, &kLauncherGuid, &kLauncherObj},
     {&kAppCaptureClsid, &kAppCaptureIid, &kAppCaptureObj},
     {&kGameEventGuid, &kGameEventGuid, &kGameEventObj},
+    {&kAppCaptureMetadataGuid, &kAppCaptureMetadataGuid, &kAppCaptureMetadataObj},
 };
 
 } // namespace
@@ -1360,3 +1895,47 @@ bool query_public_gdk_interface(const GUID* clsid, const GUID* iid, void** out, 
 }
 
 } // namespace bx::gdk
+
+// Exports with the public GDK signatures (#775). The title reaches the same functions through
+// QueryApiImpl; these serve callers that import them by name.
+extern "C" {
+
+HRESULT WINAPI XStoreQueryAssociatedProductsAsync(void* ctx, uint32_t kinds, uint32_t max_items, void* async) {
+    return bx::gdk::store_assoc_async(nullptr, ctx, kinds, max_items, async);
+}
+HRESULT WINAPI XStoreQueryAssociatedProductsResult(void* async, void** query) {
+    return bx::gdk::store_assoc_result(nullptr, async, query);
+}
+HRESULT WINAPI XStoreQueryEntitledProductsAsync(void* ctx, uint32_t kinds, uint32_t max_items, void* async) {
+    return bx::gdk::store_entitled_async(nullptr, ctx, kinds, max_items, async);
+}
+HRESULT WINAPI XStoreQueryEntitledProductsResult(void* async, void** query) {
+    return bx::gdk::store_entitled_result(nullptr, async, query);
+}
+HRESULT WINAPI XStoreAcquireLicenseForPackageAsync(void* ctx, const char* package, void* async) {
+    return bx::gdk::store_pkg_lic_async(nullptr, ctx, package, async);
+}
+HRESULT WINAPI XStoreAcquireLicenseForPackageResult(void* async, void** license) {
+    return bx::gdk::store_pkg_lic_result(nullptr, async, license);
+}
+HRESULT WINAPI XStoreAcquireLicenseForDurablesAsync(void* ctx, const char* store_id, void* async) {
+    return bx::gdk::store_dur_lic_async(nullptr, ctx, store_id, async);
+}
+HRESULT WINAPI XStoreAcquireLicenseForDurablesResult(void* async, void** license) {
+    return bx::gdk::store_dur_lic_result(nullptr, async, license);
+}
+HRESULT WINAPI XGameUiShowPlayerProfileCardAsync(void* async, void* user, uint64_t target) {
+    return bx::gdk::gameui_profile_async(nullptr, async, user, target);
+}
+HRESULT WINAPI XGameUiShowTextEntryAsync(void* async, const char* title, const char* description,
+                                         const char* default_text, uint32_t scope, uint32_t max_length) {
+    return bx::gdk::gameui_text_async(nullptr, async, title, description, default_text, scope, max_length);
+}
+HRESULT WINAPI XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync(void* async) {
+    return bx::gdk::net_udp_port_async(nullptr, async);
+}
+HRESULT WINAPI XNetworkingQuerySecurityInformationForUrlAsync(const char* url, void* async) {
+    return bx::gdk::net_sec_info_async(nullptr, url, async);
+}
+
+} // extern "C"
