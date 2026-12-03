@@ -319,6 +319,11 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "v_mad_u32_u24",
         "((({a} & 0xffffffu) * ({b} & 0xffffffu)) + {c})",
     ),
+    // RDNA 2 ISA: D = S0[23:0] * S1[23:0] + S2 with signed 24-bit sources (VOP3 322).
+    (
+        "v_mad_i32_i24",
+        "(uint)((((int)({a} << 8u)) >> 8) * (((int)({b} << 8u)) >> 8) + (int){c})",
+    ),
     (
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
@@ -467,6 +472,8 @@ fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
         || inst.name.starts_with("v_cmp")
         || inst.name.starts_with("v_readfirstlane")
         || inst.name.starts_with("v_readlane")
+        // Read other lanes in uniform control flow and select their own write by `exec`.
+        || inst.name.starts_with("v_permlane")
         // Reads other lanes in uniform control flow and selects its own write by `exec`.
         || inst.name == "ds_swizzle_b32"
     {
@@ -484,6 +491,17 @@ fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
         }
     }
     true
+}
+
+/// The lane `lane` reads with `v_permlane16_b32` (`x16` false) or `v_permlanex16_b32`, given the
+/// lane selects S1 (`lo`, lanes 0-7 of a row) and S2 (`hi`, lanes 8-15) (RDNA 2 ISA VOP3 887, 888).
+fn permlane_source(lane: &str, lo: &str, hi: &str, x16: bool) -> String {
+    let row = if x16 {
+        format!("(({lane} & ~31u) | (({lane} & 16u) ^ 16u))")
+    } else {
+        format!("({lane} & ~15u)")
+    };
+    format!("({row} | ((((({lane} & 8u) != 0u) ? ({hi}) : ({lo})) >> (({lane} & 7u) * 4u)) & 15u))")
 }
 
 /// The lane a `ds_swizzle_b32` lane reads, from its 16-bit offset (RDNA 2 ISA, "DS_SWIZZLE_B32
@@ -1544,8 +1562,23 @@ impl Translator {
             }
             self.dpp64_prelude.clear();
             self.dpp64_conds.clear();
+            // A scalar memory load overwrites its destination: it holds data, not a mask.
+            if inst.format == Format::Smem
+                && let Some(Operand::Sgpr { n, count }) = inst.ops.first()
+            {
+                for r in *n..*n + u16::from(*count) {
+                    self.masks.remove(&r);
+                }
+            }
             let before = self.lines.len();
-            self.step(inst)?;
+            self.step(inst).map_err(|e| {
+                // Name the instruction a mask operand was refused in.
+                if e.0.starts_with("mask operand") && !e.0.contains(" in '") {
+                    Unsupported(format!("{} in '{inst}'", e.0))
+                } else {
+                    e
+                }
+            })?;
             if result_mods {
                 self.apply_result_modifiers(inst, before)?;
             }
@@ -3339,8 +3372,9 @@ impl Translator {
                 let b = self.source(inst, 1, false)?;
                 self.emit(format!("{d} = {a} + {b};"));
             }
+            "v_fma_mix_f32" => self.fma_mix(inst, None)?,
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
-                self.fma_mix(inst, name == "v_fma_mixhi_f16")?
+                self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
             _ if name.starts_with("image_sample") => self.image_sample(inst)?,
             "image_load" | "image_load_mip" => self.image_load(inst)?,
@@ -3354,7 +3388,7 @@ impl Translator {
 
     fn permlane16(&mut self, inst: &Inst, x16: bool) -> Result<(), Unsupported> {
         if !self.wave64() {
-            return refuse(format!("instruction '{inst}'"));
+            return self.permlane16_lanes(inst, x16);
         }
         let src0 = self.source(inst, 0, false)?;
         let s0 = self.source(inst, 1, false)?;
@@ -3397,6 +3431,50 @@ impl Translator {
             self.emit(format!("  if ({}) {{ {d} = bx_pv; }}", conds.join(" && ")));
         }
         self.emit("}");
+        Ok(())
+    }
+
+    /// `v_permlane16_b32` / `v_permlanex16_b32` in a vertex or pixel shader (RDNA 2 ISA VOP3
+    /// 887, 888): lane `16 * row + i` reads lane `lanesel[4i+3:4i]` of its own row (permlane16) or
+    /// of row `{row[1], ~row[0]}` (permlanex16), with `lanesel = {S2, S1}`. Both stay within a
+    /// group of 32 lanes. OP_SEL[0] is FI (an inactive source is read anyway) and OP_SEL[1]
+    /// BOUND_CTRL (an inactive source reads 0; otherwise the lane keeps its destination). The
+    /// read is made in uniform control flow; the write follows `exec`.
+    fn permlane16_lanes(&mut self, inst: &Inst, x16: bool) -> Result<(), Unsupported> {
+        let src0 = self.source(inst, 0, false)?;
+        let s0 = self.source(inst, 1, false)?;
+        let s1 = self.source(inst, 2, false)?;
+        let d = self.dst(&inst.ops[0])?;
+        let fi = (inst.mods.op_sel & 1) != 0;
+        let bc = (inst.mods.op_sel & 2) != 0;
+        let mut lines = vec![
+            "{".to_string(),
+            format!("  uint bx_psrc = {};", permlane_source(LANE, &s0, &s1, x16)),
+            format!("  uint bx_pv = WaveReadLaneAt({src0}, bx_psrc);"),
+        ];
+        let mut conds = Vec::new();
+        if self.structured {
+            conds.push("exec".to_string());
+            if !fi {
+                lines.push(
+                    "  bool bx_pa = WaveReadLaneAt(exec ? 1u : 0u, bx_psrc) != 0u;".to_string(),
+                );
+                if bc {
+                    lines.push("  if (!bx_pa) { bx_pv = 0u; }".to_string());
+                } else {
+                    conds.push("bx_pa".to_string());
+                }
+            }
+        }
+        if conds.is_empty() {
+            lines.push(format!("  {d} = bx_pv;"));
+        } else {
+            lines.push(format!("  if ({}) {{ {d} = bx_pv; }}", conds.join(" && ")));
+        }
+        lines.push("}".to_string());
+        for l in lines {
+            self.emit(l);
+        }
         Ok(())
     }
 
@@ -3917,21 +3995,28 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         }
     }
 
-    fn fma_mix(&mut self, inst: &Inst, hi: bool) -> Result<(), Unsupported> {
-        // op_sel picks the high half of a source that op_sel_hi says is f16. On an f32 source
-        // it has no meaning. neg_hi is the packed-math modifier, not the mix one.
-        if inst.mods.neg_hi != 0 {
-            return refuse(format!("'{inst}'"));
-        }
-        for i in 0..3 {
-            if inst.mods.op_sel & (1 << i) != 0 && inst.mods.op_sel_hi & (1 << i) == 0 {
-                return refuse(format!("op_sel on a 32-bit source in '{inst}'"));
-            }
-        }
+    /// `v_fma_mix_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16` (RDNA 2 ISA, VOP3P opcodes 32-34):
+    /// one multiply-add of sources each selected by {op_sel_hi, op_sel}: 0 or 1 is the 32-bit
+    /// value, 2 its f16 low half, 3 its f16 high half. NEG negates a source and NEG_HI acts as
+    /// absolute value. `dest`: `None` writes the f32 result; `Some(hi)` converts it to f16 and
+    /// writes the high (`true`) or low half, keeping the other half.
+    fn fma_mix(&mut self, inst: &Inst, dest: Option<bool>) -> Result<(), Unsupported> {
         let mut srcs = Vec::new();
         for i in 0..3 {
-            let e = self.source(inst, i, false)?;
-            let f = if inst.mods.op_sel_hi & (1 << i) != 0 {
+            let half = inst.mods.op_sel_hi & (1 << i) != 0;
+            let op = &inst.ops[inst.first_src + i];
+            // An inline constant or literal read as f16: which value it has is not specified.
+            if half
+                && matches!(
+                    op,
+                    Operand::Float(..) | Operand::Literal(_) | Operand::Int(_)
+                )
+                && *op != Operand::Int(0)
+            {
+                return refuse(format!("an f16 constant in '{inst}'"));
+            }
+            let e = self.src(&op.clone(), false, false)?;
+            let mut f = if half {
                 if inst.mods.op_sel & (1 << i) != 0 {
                     format!("f16tof32(({e} >> 16) & 0xffffu)")
                 } else {
@@ -3940,25 +4025,26 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             } else {
                 format!("asfloat({e})")
             };
-            srcs.push(if inst.mods.neg & (1 << i) != 0 {
-                format!("(-{f})")
-            } else {
-                f
-            });
+            if inst.mods.neg_hi & (1 << i) != 0 {
+                f = format!("abs({f})");
+            }
+            if inst.mods.neg & (1 << i) != 0 {
+                f = format!("(-{f})");
+            }
+            srcs.push(f);
         }
         let d = self.dst(&inst.ops[0])?;
-        // clamp saturates the f32 product-sum, then the f16 conversion packs it.
+        // clamp saturates the f32 product-sum, before any f16 conversion.
         let mad = format!("mad({}, {}, {})", srcs[0], srcs[1], srcs[2]);
         let mad = if inst.mods.clamp {
             format!("saturate({mad})")
         } else {
             mad
         };
-        let val = format!("f32tof16({mad})");
-        if hi {
-            self.emit(format!("{d} = ({d} & 0xffffu) | ({val} << 16);"));
-        } else {
-            self.emit(format!("{d} = ({d} & 0xffff0000u) | {val};"));
+        match dest {
+            None => self.emit(format!("{d} = asuint({mad});")),
+            Some(true) => self.emit(format!("{d} = ({d} & 0xffffu) | (f32tof16({mad}) << 16);")),
+            Some(false) => self.emit(format!("{d} = ({d} & 0xffff0000u) | f32tof16({mad});")),
         }
         Ok(())
     }
@@ -5203,6 +5289,135 @@ mod tests {
         assert_eq!(super::fnv1a(b""), "cbf29ce484222325");
         assert_eq!(super::fnv1a(b"a"), "af63dc4c8601ec8c");
         assert_eq!(super::fnv1a(b"foobar"), "85944171f73967e8");
+    }
+
+    /// Evaluates the unsigned integer HLSL an emitted index expression is made of: literals
+    /// (`5u`, `0x55u`), `~`, `*`, `+`, `-`, `<<`, `>>`, `&`, `^`, `|`, `==`, `!=`, `? :` and
+    /// parentheses, with HLSL precedence. Comparisons give 1 or 0.
+    fn eval_u32(expr: &str) -> u32 {
+        fn tokens(e: &str) -> Vec<String> {
+            let c: Vec<char> = e.chars().collect();
+            let (mut out, mut i) = (Vec::new(), 0);
+            while i < c.len() {
+                if c[i].is_whitespace() {
+                    i += 1;
+                } else if c[i].is_ascii_alphanumeric() {
+                    let start = i;
+                    while i < c.len() && c[i].is_ascii_alphanumeric() {
+                        i += 1;
+                    }
+                    out.push(c[start..i].iter().collect());
+                } else if i + 1 < c.len()
+                    && ["<<", ">>", "==", "!="]
+                        .contains(&c[i..i + 2].iter().collect::<String>().as_str())
+                {
+                    out.push(c[i..i + 2].iter().collect());
+                    i += 2;
+                } else {
+                    out.push(c[i].to_string());
+                    i += 1;
+                }
+            }
+            out
+        }
+        const OPS: &[&[&str]] = &[
+            &["|"],
+            &["^"],
+            &["&"],
+            &["==", "!="],
+            &["<<", ">>"],
+            &["+", "-"],
+            &["*"],
+        ];
+        fn ternary(t: &[String], i: &mut usize) -> u32 {
+            let c = level(t, i, OPS);
+            if *i < t.len() && t[*i] == "?" {
+                *i += 1;
+                let a = ternary(t, i);
+                assert_eq!(t[*i], ":");
+                *i += 1;
+                let b = ternary(t, i);
+                return if c != 0 { a } else { b };
+            }
+            c
+        }
+        fn level(t: &[String], i: &mut usize, ops: &[&[&str]]) -> u32 {
+            let Some((these, tighter)) = ops.split_first() else {
+                return unary(t, i);
+            };
+            let mut v = level(t, i, tighter);
+            while *i < t.len() && these.contains(&t[*i].as_str()) {
+                let op = t[*i].clone();
+                *i += 1;
+                let r = level(t, i, tighter);
+                v = match op.as_str() {
+                    "|" => v | r,
+                    "^" => v ^ r,
+                    "&" => v & r,
+                    "==" => u32::from(v == r),
+                    "!=" => u32::from(v != r),
+                    "<<" => v << (r & 31),
+                    ">>" => v >> (r & 31),
+                    "+" => v.wrapping_add(r),
+                    "-" => v.wrapping_sub(r),
+                    "*" => v.wrapping_mul(r),
+                    _ => unreachable!(),
+                };
+            }
+            v
+        }
+        fn unary(t: &[String], i: &mut usize) -> u32 {
+            let tok = t[*i].clone();
+            *i += 1;
+            match tok.as_str() {
+                "~" => !unary(t, i),
+                "(" => {
+                    let v = ternary(t, i);
+                    assert_eq!(t[*i], ")");
+                    *i += 1;
+                    v
+                }
+                n => {
+                    let n = n.trim_end_matches('u');
+                    match n.strip_prefix("0x") {
+                        Some(h) => u32::from_str_radix(h, 16).unwrap(),
+                        None => n.parse().unwrap(),
+                    }
+                }
+            }
+        }
+        let t = tokens(expr);
+        let mut i = 0;
+        let v = ternary(&t, &mut i);
+        assert_eq!(i, t.len(), "unparsed tail in {expr}");
+        v
+    }
+
+    /// The RDNA 2 ISA guide's examples for V_PERMLANE16_B32 and V_PERMLANEX16_B32 (VOP3 887,
+    /// 888): with S1 = 0x87654321 and S2 = 0x0fedcba9, permlane16 rotates each row of 16 by one
+    /// ("v1.lane[15] <-- v0.lane[0]", "v1.lane[31] <-- v0.lane[16]"), and permlanex16 reads the
+    /// same position of the other row of the pair ("lane 15 gets data from lane 16, lane 31 gets
+    /// data from lane 0").
+    #[test]
+    fn permlane_sources_follow_the_isa_examples() {
+        let read = |lane: u32, x16: bool| {
+            eval_u32(&super::permlane_source(
+                &format!("{lane}u"),
+                "0x87654321u",
+                "0x0fedcba9u",
+                x16,
+            ))
+        };
+        for lane in 0..64u32 {
+            let rotated = (lane & !15) | ((lane + 1) & 15);
+            assert_eq!(read(lane, false), rotated, "permlane16 lane {lane}");
+        }
+        assert_eq!(read(15, true), 16);
+        assert_eq!(read(31, true), 0);
+        assert_eq!(read(0, true), 17);
+        // Rows 2 and 3 pair the same way: altrow = {row[1], ~row[0]}.
+        assert_eq!(read(47, true), 48);
+        assert_eq!(read(63, true), 32);
     }
 
     /// Evaluates the unsigned integer HLSL a lane expression is made of: literals (`5u`,
