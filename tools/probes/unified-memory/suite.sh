@@ -7,7 +7,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
-[ "${BX_GPU_LOCK_HELD:-0}" = 1 ] || exec "$ROOT/scripts/gpu-lock.sh" "$0" "$@"
+[ "${BX_GPU_LOCK_HELD:-0}" = 1 ] || exec "$ROOT/scripts/gpu-lock.sh" bash "$0" "$@"
 bottle="$1"; backend="$2"; out="$3"; pattern="${4:-test_}"; shift 3; [ $# -gt 0 ] && shift
 BIN="${BX_SUITE_BIN:-$ROOT/build-shims/bin}"
 mkdir -p "$out"

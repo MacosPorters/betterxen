@@ -212,8 +212,8 @@ cargo build --locked -p bx-cli && lipo -archs target/debug/bx-cli   # must print
 scripts/build-shims.sh
 
 # 3. Live synthetic PE32+ conformance tests inside CrossOver 26.3 + Rosetta 2
-target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_veh_clwb.exe
-target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_shim_exports.exe
+scripts/gpu-lock.sh target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_veh_clwb.exe
+scripts/gpu-lock.sh target/debug/bx-cli run --prefix /tmp/bx-test --shims build-shims/bin --log /tmp/bx-test.jsonl --exe build-shims/bin/test_shim_exports.exe
 target/debug/bx-cli trace /tmp/bx-test.jsonl
 
 # 4. Repository Markdown link & hygiene check
@@ -241,7 +241,7 @@ These rules apply to every coding agent, whatever its model, vendor or plan. Sav
 
 ## 10. Runs, Review and Parallel Work
 
-Learned from the December 2026 sessions, where game runs were wasted, crashes stayed unexplained for several runs, and many changes merged without independent review. Where this section and Sections 0–8 differ, the stricter rule applies.
+Learned from the December 2026 sessions, where game runs were wasted, crashes stayed unexplained for several runs, and many changes merged without independent review. Where this section and Sections 0–9 differ, the stricter rule applies.
 
 ### Game runs are scarce experiments
 
@@ -253,11 +253,14 @@ Learned from the December 2026 sessions, where game runs were wasted, crashes st
   - a stack sample of every thread (macOS `sample`) whenever the run's log stays silent for 10 s.
   
   See [the run protocol](docs/process/working-method.md#run-protocol).
-- **Decode the outcome before anything else.** The launcher's exit status is the low byte of the Windows exit code:
-  - 148 = `0xC0000094`, an integer division by zero;
-  - 3 = `0x80000003`, a breakpoint, usually the title's crash handler;
-  - 5 after 30 s without frames = the title's hang watchdog (`title_null_access`);
-  - 137 / 143 = SIGKILL / SIGTERM.
+- **Decode the outcome before anything else** (`bx-cli report` does it).
+  - **Exception-ended process:** the launcher's status is the low byte of the Windows exit code:
+    - 148 = `0xC0000094`, an integer division by zero;
+    - 3 = `0x80000003`, a breakpoint (usually the title's crash handler);
+    - 5 = `0xC0000005`, an access violation; after 30 s without frames it is the title's hang watchdog (`title_null_access`).
+  - **Signal:** 128 + the signal number: 137 = SIGKILL, 143 = SIGTERM, which a drained stop request (#835) also exits with.
+  - **Timeout:** 124 is `bx-cli run`'s own `--timeout`.
+  - **Collisions:** a low byte can collide with a guest's own exit code. An msvcrt `abort()` also exits 3. Confirm against `fatal_exception` and `process_exit`.
   
   Then read Mullion's flight record (`~/Library/Logs/Mullion/<exe>.flight`) and the `Device error` lines of the run output.
 - **An unexplained outcome calls for instrumentation, never for a series of runs.** Do not bisect by changing one thing per run. Add the logging that would have explained the outcome, and look the address up in the Ghidra results.
@@ -268,18 +271,27 @@ Learned from the December 2026 sessions, where game runs were wasted, crashes st
 ### Review before merge, also for admin merges
 
 - When a person authorizes merging without the ruleset's approval, the change still gets an **independent review** first. A reviewer that did not write the change (another person, or a separate review agent given only the pull request) reads the diff against its tests and its contract. The review is posted on the pull request, and the merge waits for it.
-- No agent approves, or reviews as independent, work it or its own subagents wrote.
+- No agent approves, or reviews as independent, work it or its own subagents wrote. A review agent the author's session starts counts as independent only if:
+  - it is given just the pull request and this file, not the author's conclusions (Section 5);
+  - it reports its findings to the pull request.
+  
+  It is still the author person's agent, so the merge stays a decision of that person (Section 7).
 - **Merge one pull request at a time.** After each merge, rebuild `main` and run the merged pull request's new test and Section 8 step 3 on the result before the next merge.
 
 ### Parallel agents share one GPU
 
-- **Every GPU or Wine workload runs under `scripts/gpu-lock.sh`.** That covers title runs, conformance tests, Mullion tests and suites (`tools/probes/unified-memory/suite.sh` takes it itself). The lock is machine-wide and waits; never bypass it.
+- **Every GPU or Wine workload runs under `scripts/gpu-lock.sh`.** That covers title runs, conformance tests (Section 8 step 3 included), Mullion tests and suites (`tools/probes/unified-memory/suite.sh` takes it itself).
+  - The lock is machine-wide and waits; never bypass it.
+  - Stop a locked command with TERM, which the lock passes on. Never SIGKILL the wrapper.
 - A subagent is told:
   - its own worktree;
   - the files other agents are changing;
   - the GPU lock;
   - that it may not run the title.
-- **Keep a graphics track going in parallel with stability work.** A black frame never stops a run, so "fix what the run stops on" alone never reaches rendering. Each round reports translator coverage on the shader corpus per stage, and whether dumped gameplay frames are non-black.
+- **Keep a graphics track going in parallel with stability work.** A black frame never stops a run, so "fix what the run stops on" alone never reaches rendering.
+  - A person who runs several agents keeps one of them on rendering: translator coverage, descriptors and pipelines, measured on the shader corpus.
+  - Section 0's "pick exactly one thing" still holds for each agent.
+  - Each round reports translator coverage per stage, and whether dumped gameplay frames are non-black.
 
 ### Reporting to the person
 
