@@ -127,7 +127,7 @@ Until the launcher does, the offline-run procedure and the diagnostic switches a
 
 - **Build:** current `main`, or `main` plus exactly the one branch under test.
 - **Sandbox:** the offline runner, which refuses to start unless a probe confirms outbound network is blocked.
-- **Bottle:** one per agent session, created by the launcher and named for the session. Never a shared one.
+- **Bottle:** one per agent session, a CrossOver bottle with Mullion installed ([ADR 0012](../adr/0012-mullion-replaces-d3dmetal.md)), run with `--backend dxmt`. Never a shared one.
 - **One game at a time per machine.** The launcher takes a machine-wide lock; a second run waits.
 - **Disk:** at least 10 GB free, checked before the run; the session's scratch bottle and build directory are removed afterwards.
 - **Count and length:** ten runs, each as long as the stage needs (five minutes for Boot).

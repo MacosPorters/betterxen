@@ -19,16 +19,17 @@
 
 ## Where it stands
 
-*As of 2026-11-30, on `main`. The live status is on the pinned issue labelled [`ladder`](https://github.com/MacosPorters/betterxen/issues?q=is%3Aissue+is%3Aopen+label%3Aladder).*
+*As of 2026-12-03, on `main` with pull requests #833 and #832. The live status is on the pinned issue labelled [`ladder`](https://github.com/MacosPorters/betterxen/issues?q=is%3Aissue+is%3Aopen+label%3Aladder).*
 
 The current stage is **Picture**: the target build should show its first non-black screen, correctly.
 
 | | State |
 | --- | --- |
-| **Boot** | The target build starts, creates its Xbox-layout D3D12 device, loads through DirectStorage, and presents frames. |
-| **Menus reached** | With scripted input it goes through its first-run setup screens. A hang watchdog in the build still ends most runs after a few minutes ([#722](https://github.com/MacosPorters/betterxen/issues/722)). |
-| **Shaders** | The build ships console (RDNA 2) code only. BetterXen's own translator turns a vertex/pixel pair into HLSL when a pipeline is first drawn; the result is compiled and cached on disk. Every vertex/pixel pipeline the build draws with in its first two minutes translates and runs. Opt-in: `BX_CONSOLE_SHADERS=1`. |
-| **Picture** | Only the menu's background bars appear, in a few frames. The rest is open work: [#744](https://github.com/MacosPorters/betterxen/issues/744) (why only the bars), [#745](https://github.com/MacosPorters/betterxen/issues/745) (texture contents), [#746](https://github.com/MacosPorters/betterxen/issues/746) (compute shaders). |
+| **Boot** | The target build starts on Mullion, creates its Xbox-layout D3D12 device, loads through DirectStorage, and presents frames. |
+| **Screens reached** | With scripted input it goes through its first-run setup screens, the intro movie and the loading screens. With #833's fix for the intro stall ([#824](https://github.com/MacosPorters/betterxen/issues/824)), one run went 5 minutes past the start of the intro without a stall but was still on the loading art when stopped; runs with diagnostic switches reached the intro credits and gameplay. |
+| **Shaders** | The build ships console (RDNA 2) code only. BetterXen's own translator turns vertex/pixel pairs into HLSL at first draw and compute shaders at first dispatch; the result is compiled and cached on disk. Opt-in: `BX_CONSOLE_SHADERS=1`. |
+| **Picture** | Menu artwork, the intro movie and loading-screen art draw; the intro credits drew in a run with a diagnostic switch. The 3D scene behind the intro is still black (mesh-shader pipelines and typed buffer loads, #824). |
+| **Memory** | Buffers the title places are its own memory on Mullion ([ADR 0011](docs/adr/0011-unified-title-memory.md), on by default): about 5.6 GB at the start of the intro, against 8.2 GB with copies. Textures are still converted copies. |
 | **Translator coverage** | 1,538 of 4,331 vertex and pixel shaders in one member's dump of the build translate offline (35.5%). That means "produces HLSL that compiles", not "verified against the console". |
 | **Sound, saves, gameplay, performance** | Not started as stages. Audio and save shims answer the build's calls so that it runs; nothing is audible. |
 
@@ -117,7 +118,7 @@ flowchart TD
     CLI -.->|"launches, isolates, stages, reports"| External
 ```
 
-Design decisions are recorded as ADRs in [docs/adr/](docs/adr/): the CrossOver-based direction (0005), the shader format gate (0008), Xbox-layout Direct3D objects (0009), and using the GDK's own texture libraries and compiler at run time (0010).
+Design decisions are recorded as ADRs in [docs/adr/](docs/adr/): the CrossOver-based direction (0005), the shader format gate (0008), Xbox-layout Direct3D objects (0009), using the GDK's own texture libraries and compiler at run time (0010), unified title memory (0011), and Mullion as the graphics layer in place of D3DMetal (0012).
 
 ---
 
@@ -127,14 +128,14 @@ Work is split into tracks with their own directories, around one frozen `abi/` c
 
 | Directory | Track | Stack | Contents |
 | --- | --- | --- | --- |
-| [`abi/`](abi/README.md) | ABI gate | C headers, `.def` | Cross-DLL headers and the canonical export table of every shim DLL (17 DLLs, 118 exports) |
+| [`abi/`](abi/README.md) | ABI gate | C headers, `.def` | Cross-DLL headers and the canonical export table of every shim DLL (17 DLLs, 122 exports) |
 | `launcher/` | A | Rust (`arm64`) | `bx-cli`, `bx-probe` (PE32+ import classifier), `bx-telemetry` (JSONL trace aggregator) |
 | `shims/runtime_veh/`, `shims/win32_bridge/` | A | C++20 (x86-64 PE) | `bx_runtime_veh.dll` (traps for instructions Rosetta 2 lacks, structured logging, fault diagnostics) and API-set forwarders ([ADR 0007](docs/adr/0007-api-set-shims-under-crossover.md)) |
 | `shims/xmem/`, `shims/xcrdapi/` | B | C++20 (x86-64 PE) | `xmem.dll` (Xbox memory APIs, physical page mapping) and `XCRDAPI.dll` (DirectStorage) |
 | `shims/d3d12_xs/`, `shims/xg_xs/`, `shims/ffx_bvh_hooks/` | C | C++20 (x86-64 PE) | The Xbox-layout Direct3D 12 layer, `PresentX`, console pipelines translated at first draw, title-memory resources, and the texture-layout shim |
 | `shader-transpiler/` | D | Rust | `gfx10-translate` (RDNA 2 decoder and translator to HLSL), `dxbc-accc` (container classifier; built for Windows as `bx_shader_bridge.dll`) |
 | `shims/xgameruntime/`, `shims/gameinput/`, `shims/audio/` | E | C++20 (x86-64 PE) | Offline GDK runtime, `GameInput.dll`, and `AcpHal.dll` / `xapu.dll` / `chad.dll` |
-| [`tests/conformance/`](tests/conformance/README.md), `docs/` | F | C++20 (x86-64 PE), Markdown | 54 synthetic test programs, auto-discovered from `test_*/CMakeLists.txt`, and the documentation |
+| [`tests/conformance/`](tests/conformance/README.md), `docs/` | F | C++20 (x86-64 PE), Markdown | 88 synthetic test programs, auto-discovered from `test_*/CMakeLists.txt`, and the documentation |
 
 ---
 

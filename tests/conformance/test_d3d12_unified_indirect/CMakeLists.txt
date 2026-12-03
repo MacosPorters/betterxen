@@ -5,5 +5,5 @@
 add_executable(test_d3d12_unified_indirect main.cpp)
 target_compile_definitions(test_d3d12_unified_indirect PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)
 target_include_directories(test_d3d12_unified_indirect PRIVATE
-    "${BX_ROOT_DIR}/shader-transpiler/crates/d3dmetal-harness/probe/shaders")
+    "${BX_ROOT_DIR}/tests/conformance/shaders")
 target_link_libraries(test_d3d12_unified_indirect PRIVATE d3d12_xs xmem kernel32 uuid)

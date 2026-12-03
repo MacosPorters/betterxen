@@ -439,7 +439,7 @@ checks through the shared path.
 ## What is and is not unified after the buffer work
 
 State on branch `unified-memory`, with `BX_UNIFIED_MEMORY=1` on a host that can wrap memory
-(Mullion `main`); off by default.
+(Mullion `main`); off by default at the time, on by default since ADR 0012.
 
 | | State |
 | --- | --- |

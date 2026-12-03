@@ -40,6 +40,7 @@ cargo build --locked -p bx-cli && target/debug/bx-cli preflight
 
 - the host is not an Apple Silicon Mac;
 - CrossOver is not installed (it is licensed software; do not install it);
+- no CrossOver bottle has Mullion installed (`Mullion` line in preflight): installing a graphics layer into a bottle is your person's step, per [ADR 0012](docs/adr/0012-mullion-replaces-d3dmetal.md);
 - `setup --find` reports that the target build, the GDK or the Ghidra results covering the build are not on this machine, or found more than one distinct build (which build to use is your person's choice: they run `bx-cli setup --target-exe <path>` once).
 
 In those cases stop and do not work around it: no fixes, tests, reviews, merges or documentation "for someone else to verify". Work here is found by running the target build, located in the Ghidra results and checked against the GDK; an agent without all three is guessing.
