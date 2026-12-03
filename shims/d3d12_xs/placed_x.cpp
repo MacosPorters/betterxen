@@ -739,6 +739,33 @@ ID3D12Resource* view_buffer(ID3D12Device* device, uint64_t title_va, const D3D12
     return implicit_shadow(device, title_va, desc);
 }
 
+/* Bytes per element of the uncompressed formats bx_texture_element_bytes does not list (public DXGI
+   format definitions), so a typed buffer view of one still leaves its marker: typed buffer loads
+   unpack it or log its format (#822). 0 for any other. */
+UINT buffer_format_bytes(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+        return 16;
+    case DXGI_FORMAT_R32G32B32_TYPELESS: case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+        return 12;
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        return 8;
+    case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32_SINT:
+        return 4;
+    case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+        return 2;
+    case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_SINT:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 // The Xbox view descriptions start with the PC description's 40 bytes; ResourceLocation follows.
 constexpr size_t kPcViewDescBytes = 40;
 static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) == kPcViewDescBytes, "PC SRV description size");
@@ -1120,8 +1147,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     // Leave a marker of a constant view of its title memory, so the copy carries it and translated
     // draws read the buffer's current contents (console_descriptors.cpp).
     // Bytes per element: 4 for a raw view, the stride for a structured one, the format's size for a
-    // typed one (16 for R32G32B32A32_FLOAT). A typed view of a format without a known size, or of a
-    // block-compressed one, gets no marker.
+    // typed one (16 for R32G32B32A32_FLOAT; buffer_format_bytes for formats the texture table lacks).
+    // A typed view of a format without a known size, or of a block-compressed one, gets no marker.
     uint64_t element = 4;
     if (!(pc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW)) {
         if (pc.Buffer.StructureByteStride) {
@@ -1129,6 +1156,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
         } else {
             bool block = false;
             element = bx_texture_element_bytes(pc.Format, &block);
+            if (!element && !block) element = buffer_format_bytes(pc.Format);
             if (!element || block) return;
         }
     }
