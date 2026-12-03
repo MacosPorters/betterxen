@@ -514,7 +514,7 @@ void STDMETHODCALLTYPE bx_xbox_list_build_raytracing_acceleration_structure(
         const UINT n = desc->Inputs.NumDescs;
         if (desc->Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
             /* Instance descriptors live in GPU memory and hold nested BLAS title GPU VAs;
-               forwarding them untranslated would hand D3DMetal invalid GPU addresses. */
+               forwarding them untranslated would hand the host invalid GPU addresses. */
             BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 119u, "BuildRaytracingAccelerationStructure(TLAS)");
             bx_log_emit(BX_LOG_WARN, "d3d12_xs", "BuildRaytracingAccelerationStructure",
                         "TLAS instance descriptors contain nested title GPU VAs in GPU memory; build skipped");

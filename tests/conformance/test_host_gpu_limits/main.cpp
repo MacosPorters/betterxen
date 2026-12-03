@@ -1,5 +1,5 @@
 /*
- * #453: synthetic D3D12 compute fixtures for three GPU limits seen under D3DMetal.
+ * #453: synthetic D3D12 compute fixtures for three GPU limits of the host layer.
  *
  *   1. wave64      A [WaveSize(64)] compute shader (SM 6.6). Observed: is it rejected
  *                  at pipeline creation, created but not run, or run, and at which
@@ -14,7 +14,7 @@
  *                  with the 1024 cap no update is dropped and every value is exact.
  *
  * Talks to the host d3d12.dll directly (no BetterXen shim in the path), so under
- * CrossOver/Wine with D3DMetal it measures D3DMetal. Expected values come from the
+ * CrossOver/Wine with Mullion it measures Mullion. Expected values come from the
  * public HLSL/D3D12 semantics and are computed here on the CPU, never by the GPU.
  *
  * Output: one "OBSERVED: <check> <outcome>" line per observation, "FAIL:" lines for

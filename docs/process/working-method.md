@@ -10,7 +10,7 @@ The short answer: run the build, fix the first thing it stops on, and open a pul
 
 No agent works without all of these. `bx-cli preflight` checks them and fails if one is missing:
 
-- an Apple Silicon Mac with CrossOver, D3DMetal and `mingw-w64`;
+- an Apple Silicon Mac with CrossOver, a bottle with Mullion installed, and `mingw-w64`;
 - **the project-authorized target build**;
 - **the GDK**, headers and compilers, under the project's authorization;
 - **the Ghidra results of the target build**: the static-analysis run (`RUN_REPORT.md`, `exports/`, `decompiled/`) covering its executable;
@@ -127,7 +127,7 @@ Until the launcher does, the offline-run procedure and the diagnostic switches a
 
 - **Build:** current `main`, or `main` plus exactly the one branch under test.
 - **Sandbox:** the offline runner, which refuses to start unless a probe confirms outbound network is blocked.
-- **Bottle:** one per agent session, created by the launcher and named for the session. Never a shared one.
+- **Bottle:** one per agent session, a CrossOver bottle with Mullion installed ([ADR 0012](../adr/0012-mullion-replaces-d3dmetal.md)), run with `--backend dxmt`. Never a shared one.
 - **One game at a time per machine.** The launcher takes a machine-wide lock; a second run waits.
 - **Disk:** at least 10 GB free, checked before the run; the session's scratch bottle and build directory are removed afterwards.
 - **Count and length:** ten runs, each as long as the stage needs (five minutes for Boot).
@@ -214,4 +214,4 @@ Everything else is the queue.
 
 ## The first handoffs
 
-When this method started, the first target-build runs had already found more than could be fixed at once. Those were filed as issues #664–#680. The ones that were only "a blocker with a fix on the way" close as their pull requests merge; the ones that remain open as handoffs are the larger pieces: the run tooling, the D3DMetal capability checks, the translator, the reference images and the record-and-replay tools.
+When this method started, the first target-build runs had already found more than could be fixed at once. Those were filed as issues #664–#680. The ones that were only "a blocker with a fix on the way" close as their pull requests merge; the ones that remain open as handoffs are the larger pieces: the run tooling, the host-layer capability checks, the translator, the reference images and the record-and-replay tools.

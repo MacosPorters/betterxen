@@ -1,5 +1,5 @@
 # PresentX composes its planes (premultiplied alpha, source and destination rectangles). Needs
-# D3DMetal and the GDK's PC dxcompiler.dll beside the shims (bx-cli run --gdk-libraries); skips
+# Mullion and the GDK's PC dxcompiler.dll beside the shims (bx-cli run --gdk-libraries); skips
 # without them.
 add_executable(test_d3d12_presentx_planes main.cpp)
 target_compile_definitions(test_d3d12_presentx_planes PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)

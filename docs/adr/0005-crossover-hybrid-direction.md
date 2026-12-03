@@ -2,6 +2,8 @@
 
 Status: **Accepted (strategic direction).** Accepted by the maintainers' planning directive of 2026-11-25. The proposed technical architecture below is **not** accepted or verified; each integration still needs validation.
 
+> **Superseded in part by [ADR 0012](0012-mullion-replaces-d3dmetal.md) (2026-12-03):** D3DMetal is no longer supported; Mullion is the graphics layer. The text below is kept as the record of the decision at the time.
+
 ## Context
 
 BetterXen was developed native-first: an independent x86-64 decoder, interpreter, ARM64 translator, runtime, shader compiler and Metal backend, verified only on synthetic programs and shaders. No Xbox title runs on it. The maintainers decided to focus all active engineering on a hybrid architecture and to pause native work.

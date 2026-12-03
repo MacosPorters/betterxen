@@ -96,7 +96,7 @@ sandbox-exec -p "$PROFILE" /usr/bin/curl -sS -m 5 https://example.com >/dev/null
 env -i HOME="$HOME" USER="$USER" TMPDIR="$TMPDIR" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   BX_TRACE_D3D=0 BX_NULL_RENDER=1 BX_PRESENT_DUMP='Z:\<frames folder>' BX_INPUT_SCRIPT=A@40,A@50 \
   sandbox-exec -p "$PROFILE" target/debug/bx-cli run --inherit-env \
-    --bottle "$BOTTLE" --backend d3dmetal --profile <profile> \
+    --bottle "$BOTTLE" --backend dxmt --profile <profile> \
     --log <run>.jsonl --shims build-shims/bin --exe <path to the title executable>
 ```
 

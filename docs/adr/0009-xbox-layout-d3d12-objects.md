@@ -2,6 +2,8 @@
 
 Status: **Proposed** (2026-11-28). Phase 1 is implemented with this ADR; the maintainers decide whether the direction stands. The evidence is from local Apple Silicon runs by the implementer and has not been independently reproduced.
 
+> **Superseded in part by [ADR 0012](0012-mullion-replaces-d3dmetal.md) (2026-12-03):** D3DMetal is no longer supported; Mullion is the graphics layer. The text below is kept as the record of the decision at the time.
+
 ## Context
 
 `d3d12_xs.dll` handed titles PC D3D12 objects: C++ proxies (`proxy.h`, `proxy_generated.cpp`) whose vtables follow the PC `<d3d12.h>` order. A title built against the Xbox Series D3D12 header (`d3d12_xs.h`, part of the GDK material Microsoft authorized the project to use) calls through each object's **function table**, and that order is different:

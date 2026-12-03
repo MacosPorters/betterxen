@@ -1,8 +1,8 @@
 /* Console-only DXGI formats.
  *
  * The Xbox Series DXGI_FORMAT enumeration (GDK d3d12_xs.h) has values the PC enumeration does
- * not have: 116-120, 189 and 190. A PC Direct3D 12 implementation does not know them. D3DMetal
- * turns one into an invalid Metal pixel format, and Metal then aborts the process ("Texture
+ * not have: 116-120, 189 and 190. A PC Direct3D 12 implementation does not know them. A layer on
+ * Metal turns one into an invalid Metal pixel format, and Metal then aborts the process ("Texture
  * Descriptor Validation: MTLTextureDescriptor has invalid pixelFormat"), so no error code ever
  * comes back. Every format that reaches the host therefore goes through bx_host_format first.
  *
@@ -18,7 +18,7 @@
  *   190 R4G4_UNORM               -> R8G8_UNORM
  *
  * A depth texture that is also read is created typeless on the host, with the concrete format
- * named by each view: D3DMetal creates a fully typed depth-stencil texture without the ability
+ * named by each view: a layer on Metal creates a fully typed depth-stencil texture without the ability
  * to be viewed in another format, and Metal aborts on the depth-plane view. The title's own
  * D32 buffers already follow that pattern (R32G8X24_TYPELESS texture, D32_FLOAT_S8X24_UINT view).
  * bx_host_resource_format is therefore used for resource descriptions and bx_host_format for

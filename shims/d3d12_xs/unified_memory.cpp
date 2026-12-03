@@ -268,7 +268,8 @@ void bx_unified_init(ID3D12Device* host) {
     static std::atomic<bool> done{false};
     if (!host || done.exchange(true)) return;
     char v[4] = {};
-    const bool wanted = GetEnvironmentVariableA("BX_UNIFIED_MEMORY", v, sizeof(v)) == 1 && v[0] == '1';
+    // On unless BX_UNIFIED_MEMORY=0.
+    const bool wanted = !(GetEnvironmentVariableA("BX_UNIFIED_MEMORY", v, sizeof(v)) == 1 && v[0] == '0');
     Device13* device13 = nullptr;
     const HRESULT qi = host->QueryInterface(kIidDevice13, reinterpret_cast<void**>(&device13));
     // Tried on this layer's own memory: a buffer on the heap the host makes of it must map to it.
@@ -296,9 +297,9 @@ void bx_unified_init(ID3D12Device* host) {
     char detail[256];
     std::snprintf(detail, sizeof(detail),
                   "the host %s wrap title memory in a buffer (ID3D12Device13 hr=0x%08lx, heap from memory hr=0x%08lx, buffer on it "
-                  "hr=0x%08lx, same memory %s); BX_UNIFIED_MEMORY is %s: buffers in title memory are %s",
+                  "hr=0x%08lx, same memory %s); unified memory is %s: buffers in title memory are %s",
                   same_memory ? "can" : "cannot", static_cast<unsigned long>(qi), static_cast<unsigned long>(heap_hr),
-                  static_cast<unsigned long>(buffer_hr), same_memory ? "yes" : "no", wanted ? "1" : "not 1",
+                  static_cast<unsigned long>(buffer_hr), same_memory ? "yes" : "no", wanted ? "on" : "off (BX_UNIFIED_MEMORY=0)",
                   same_memory && wanted ? "shared" : "copied");
     log(BX_LOG_INFO, detail);
     if (!same_memory || !wanted) {

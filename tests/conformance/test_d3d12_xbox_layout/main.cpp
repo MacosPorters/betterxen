@@ -121,7 +121,7 @@ int main() {
         if (pc) pc->Release();
         if (g_failed) return 1;
         std::printf("SKIP: test_d3d12_xbox_layout: this host cannot back an Xbox-layout device; the refusal "
-                    "(E_NOINTERFACE, null device) was verified, the layout checks need the D3DMetal backend\n");
+                    "(E_NOINTERFACE, null device) was verified, the layout checks need a host with the Xbox device interface\n");
         return 77;
     }
     CHECK(hr == S_OK && dev, "Xbox-layout device hr=0x%08lx", static_cast<unsigned long>(hr));

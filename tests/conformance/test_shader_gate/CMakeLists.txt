@@ -4,7 +4,7 @@
 add_executable(test_shader_gate main.cpp)
 target_include_directories(test_shader_gate PRIVATE
     "${BX_ABI_INCLUDE_DIR}"
-    "${BX_ROOT_DIR}/shader-transpiler/crates/d3dmetal-harness/probe/shaders"
-    "${BX_ROOT_DIR}/tests/conformance/test_d3dmetal_gpu_limits/shaders"
+    "${BX_ROOT_DIR}/tests/conformance/shaders"
+    "${BX_ROOT_DIR}/tests/conformance/test_host_gpu_limits/shaders"
 )
 target_link_libraries(test_shader_gate PRIVATE d3d12_xs kernel32)

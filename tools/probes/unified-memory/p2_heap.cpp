@@ -1,4 +1,4 @@
-// Probe P2 (Milestone 0): how D3DMetal heaps behave and what they cost.
+// Probe P2 (Milestone 0): how the host layer's heaps behave and what they cost.
 // Standalone and synthetic. Footprint figures are the process's phys_footprint, read through bx_host.
 #include <windows.h>
 #include <d3d12.h>
@@ -106,7 +106,7 @@ int main() {
     g_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     // A readback buffer placed in a small CPU-visible heap of its own, so the cost figures below are
-    // not mixed with D3DMetal's pools for committed resources.
+    // not mixed with the host's pools for committed resources.
     ID3D12Heap* rb_heap = heap_of(1 << 20);
     HRESULT hr = S_OK;
     ID3D12Resource* readback = placed(rb_heap, 0, 1 << 20, &hr);

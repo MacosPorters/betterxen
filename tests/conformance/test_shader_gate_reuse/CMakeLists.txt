@@ -3,6 +3,6 @@
 add_executable(test_shader_gate_reuse main.cpp)
 target_include_directories(test_shader_gate_reuse PRIVATE
     "${BX_ABI_INCLUDE_DIR}"
-    "${BX_ROOT_DIR}/shader-transpiler/crates/d3dmetal-harness/probe/shaders"
+    "${BX_ROOT_DIR}/tests/conformance/shaders"
 )
 target_link_libraries(test_shader_gate_reuse PRIVATE d3d12_xs kernel32)

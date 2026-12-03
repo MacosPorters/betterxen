@@ -6,12 +6,12 @@
 # Usage (from the repository root): tests/conformance/test_d3d12_presentx/run_controls.sh <bottle>
 set -u
 
-bottle=${1:?usage: run_controls.sh <d3dmetal_bottle>}
+bottle=${1:?usage: run_controls.sh <mullion_bottle>}
 dir=$(mktemp -d) || exit 1
 bad=0
 
 run() { # name injection
-    BX_PRESENTX_INJECT=$2 target/debug/bx-cli run --inherit-env --bottle "$bottle" --backend d3dmetal \
+    BX_PRESENTX_INJECT=$2 target/debug/bx-cli run --inherit-env --bottle "$bottle" --backend dxmt \
         --shims build-shims/bin --log "$dir/$1.jsonl" --timeout 90 \
         --exe build-shims/bin/test_d3d12_presentx.exe >"$dir/$1.out" 2>&1
     status=$?

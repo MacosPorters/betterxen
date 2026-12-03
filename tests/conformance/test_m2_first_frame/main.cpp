@@ -316,7 +316,7 @@ void run(bool inject_pixel_mismatch) {
     stage = "pixel_readback";
     auto pixels = reinterpret_cast<const uint32_t*>(region.config.cpu_pointer);
     for (UINT i = 0; i < width * height; ++i) {
-        // Mirrors fill_cs66.hlsl in shader-transpiler/crates/d3dmetal-harness/probe/shaders;
+        // Mirrors fill_cs66.hlsl in tests/conformance/shaders;
         // a change to that shader must change this formula too.
         uint32_t v = i * 0x9e3779b1u;
         uint32_t expected = (v ^ (v >> 15)) + 0x01234567u;

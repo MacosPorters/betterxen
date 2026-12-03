@@ -17,7 +17,7 @@ Every directory matching `test_*/CMakeLists.txt` is **auto-discovered** by `test
 returns 128 plus its number, and a cleanup failure raises an otherwise successful status
 to at least 1. Fixtures that cannot reach a conclusion on the host report **exit 77**
 and print `SKIP: <reason>` on stdout; for example
-`test_d3dmetal_gpu_limits` skips when `d3d12.dll`, device creation, or shader model 6.6 is
+`test_host_gpu_limits` skips when `d3d12.dll`, device creation, or shader model 6.6 is
 unavailable.
 
 A skip is **not** a pass and **not** a failure. AGENTS.md §5 forbids counting a skipped test
@@ -44,15 +44,15 @@ lines are informational and the fixture exits according to `g_failures`.
 
 The M2 fixture requires both the placed-resource and PresentX headers. Its CMake target fails
 configuration if either provider contract is missing; the fixture must not be silently skipped.
-Run it with a D3DMetal bottle:
+Run it with a bottle Mullion is installed into:
 
 ```sh
-target/debug/bx-cli run --bottle <d3dmetal_bottle> --backend d3dmetal \
+target/debug/bx-cli run --bottle <mullion_bottle> --backend dxmt \
   --shims build-shims/bin --log /tmp/bx-m2-first-frame.jsonl \
   --exe build-shims/bin/test_m2_first_frame.exe
 ```
 
-Replace `<d3dmetal_bottle>` with the installed CrossOver bottle name.
+Replace `<mullion_bottle>` with the name of a CrossOver bottle Mullion is installed into.
 
 To verify that the pixel comparison detects a mismatch, set the injection variable in the
 launcher environment and opt into environment inheritance. `env -i` keeps this test-only
@@ -63,12 +63,12 @@ the guest:
 env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" TMPDIR=/tmp LANG=C \
   PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   BX_M2_FIRST_FRAME_INJECT_PIXEL_MISMATCH=1 \
-  target/debug/bx-cli run --inherit-env --bottle <d3dmetal_bottle> --backend d3dmetal \
+  target/debug/bx-cli run --inherit-env --bottle <mullion_bottle> --backend dxmt \
   --shims build-shims/bin --log /tmp/bx-m2-first-frame-negative.jsonl \
   --exe build-shims/bin/test_m2_first_frame.exe
 ```
 
-Replace `<d3dmetal_bottle>` with the installed CrossOver bottle name.
+Replace `<mullion_bottle>` with the name of a CrossOver bottle Mullion is installed into.
 
 The negative control should print `NOTE: pixel mismatch control armed` and exit 1.
 The `pixel_readback` checkpoint should report `pixel (0,0) expected 01234567 got 9f598b46`.

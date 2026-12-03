@@ -267,7 +267,8 @@ namespace {
  * bx_xbox_bind_title_memory (placed_x.cpp) gives such a range a host buffer and has it refreshed
  * when the list is submitted. When that is not possible (the memory is not readable, or no
  * buffer could be made) the address must still not reach the host: it is not a host address,
- * and D3DMetal dereferences the buffer it fails to find (a null read under IASetIndexBuffer).
+ * and a host can dereference the buffer it fails to find (a null read under IASetIndexBuffer
+ * was observed).
  * The binding is then left empty and logged as unimplemented; the first few are logged with
  * their details. */
 void note_unbacked(const char* what, D3D12_GPU_VIRTUAL_ADDRESS address, UINT size, const char* stub) {

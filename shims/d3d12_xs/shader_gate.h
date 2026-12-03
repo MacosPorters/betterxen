@@ -24,7 +24,7 @@ public:
      * host gets: the bridge's prepared DXIL copy for DXIL and dual containers, or `in` unchanged
      * for legacy DXBC, unclassifiable input, or when the bridge is missing (logged once as
      * `shader_bridge_missing`). Returns E_NOTIMPL for an ACCC-only container, which has no
-     * DXIL for D3DMetal until M3 Branch D2, with or without the bridge, and for a container whose
+     * DXIL for the host until M3 Branch D2, with or without the bridge, and for a container whose
      * DXIL part the bridge cannot classify (a header-only program). Copies live until this
      * object is destroyed.
      *

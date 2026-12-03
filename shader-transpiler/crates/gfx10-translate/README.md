@@ -1,6 +1,6 @@
 # gfx10-translate
 
-BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3 (RDNA 2) machine code to HLSL, which the public DXC compiles to DXIL for D3DMetal. It is mechanical: one rule per instruction, registers as variables. Control flow is not translated yet.
+BetterXen's own translator for console shaders (roadmap, Picture stage): GFX10.3 (RDNA 2) machine code to HLSL, which the public DXC compiles to DXIL for the host layer (Mullion). It is mechanical: one rule per instruction, registers as variables. Control flow is not translated yet.
 
 | Module | Job |
 | --- | --- |

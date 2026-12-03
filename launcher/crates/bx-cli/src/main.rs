@@ -15,7 +15,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use bx_probe::{ShimTrack, classify_dll, probe_pe32_plus};
-use bx_telemetry::{ShaderGap, ShaderGapGroup, TraceSummary, TrapCount, summarize_jsonl};
+use bx_telemetry::{TraceSummary, TrapCount, summarize_jsonl};
 use dxbc_accc::inspect_dxbc;
 use supervise::{Outcome, Stop};
 
@@ -25,7 +25,28 @@ ext-ms-win-rtcore-ntuser-message-l1-1-0,ext-ms-win-rtcore-ntuser-message-ansi-l1
 ext-ms-win-rtcore-ntuser-window-l1-1-0,ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0=n,b";
 
 /// Accepted `--backend` values. CrossOver ignores an unknown value silently, so one is refused.
-const BACKENDS: [&str; 4] = ["d3dmetal", "dxmt", "dxvk", "wined3d"];
+/// Mullion, the graphics layer BetterXen runs on (ADR 0012), is reached through `dxmt` in a
+/// bottle Mullion is installed into.
+const BACKENDS: [&str; 3] = ["dxmt", "dxvk", "wined3d"];
+
+/// Bottles Mullion is installed into: each has its own Wine under
+/// `~/Library/Mullion/Bottles/<bottle>/lib/wine` (ADR 0012).
+fn mullion_bottles() -> Vec<String> {
+    let Some(home) = env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let root = Path::new(&home).join("Library/Mullion/Bottles");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join("lib/wine").is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+}
 
 /// Accepted `--profile` values. The shims compare `BX_PROFILE` without regard to case and take
 /// anything but "anaconda" for Lockhart, while `ConsoleMode` is chosen here, so the value is
@@ -79,7 +100,7 @@ fn usage_text() -> &'static str {
        bx-cli trace <log.jsonl>              Summarize bx_runtime_veh JSONL diagnostics\n\
        bx-cli report <log.jsonl>...          Run report per log (one log = one run), then a summary with blocker signatures\n\
        bx-cli ghidra <module> <offset>... | <module+offset>...   Name the function in the configured Ghidra results that holds each module offset (as `bx-cli report` prints callers), with its decompiled file\n\
-       bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend d3dmetal|dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
+       bx-cli run --exe <path> [--shims <dir>] [--bottle <name> | --prefix <dir>] [--profile lockhart|anaconda] [--log <path>] [--inherit-env] [--timeout <secs>] [--backend dxmt|dxvk|wined3d (needs --bottle)] [--gdk-libraries | --no-gdk-libraries]\n\
        (shims default to build-shims/bin; a timeout or signal stops the whole bottle or prefix; the GDK's XG and BCPack libraries are staged for the configured target build)\n"
 }
 
@@ -111,10 +132,7 @@ fn cmd_doctor() -> ExitCode {
             "CFBundleShortVersionString",
         ],
     );
-    let d3dmetal_exists = Path::new(
-        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/D3DMetal.framework",
-    )
-    .exists();
+    let mullion = mullion_bottles();
     let mingw = run_capture("which", &["x86_64-w64-mingw32-g++"]);
     let rosetta = Command::new("pgrep")
         .args(["-q", "oahd"])
@@ -135,11 +153,11 @@ fn cmd_doctor() -> ExitCode {
         crossover_ver.as_deref().unwrap_or("not installed")
     );
     println!(
-        "D3DMetal.fwk     : {}",
-        if d3dmetal_exists {
-            "present"
+        "Mullion bottles  : {}",
+        if mullion.is_empty() {
+            "none (install Mullion into a CrossOver bottle)".to_owned()
         } else {
-            "not found"
+            mullion.join(", ")
         }
     );
     println!(
@@ -757,10 +775,7 @@ fn cmd_preflight() -> ExitCode {
             "CFBundleShortVersionString",
         ],
     );
-    let d3dmetal = Path::new(
-        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib64/apple_gptk/external/D3DMetal.framework",
-    )
-    .exists();
+    let mullion = mullion_bottles();
     let mingw = run_capture("which", &["x86_64-w64-mingw32-g++"]);
     let free = env::current_dir().ok().and_then(|dir| free_gib(&dir));
     let config = local_config_path()
@@ -780,11 +795,11 @@ fn cmd_preflight() -> ExitCode {
             crossover.ok_or_else(|| "not installed".to_owned()),
         ),
         (
-            "D3DMetal",
-            if d3dmetal {
-                Ok("present".to_owned())
+            "Mullion",
+            if mullion.is_empty() {
+                Err("no CrossOver bottle has Mullion installed".to_owned())
             } else {
-                Err("not found in CrossOver".to_owned())
+                Ok(format!("bottles: {}", mullion.join(", ")))
             },
         ),
         (
@@ -891,9 +906,7 @@ fn format_amd_trap_line(name: &str, count: &TrapCount) -> String {
 /// True when the log carried any shader-gate evidence. A log without it must render exactly as
 /// it did before the gate summary existed.
 fn has_shader_gate(summary: &TraceSummary) -> bool {
-    summary.shader_gate.total > 0
-        || !summary.shader_gaps.is_empty()
-        || !summary.shader_bridge_missing.is_empty()
+    summary.shader_gate.total > 0 || !summary.shader_bridge_missing.is_empty()
 }
 
 /// One `label : value` line in the same column as the other trace lines.
@@ -909,39 +922,6 @@ fn format_count_list(title: &str, counts: &BTreeMap<String, usize>) -> String {
     let mut out = format!("\n{title}:\n");
     for (name, count) in counts {
         let _ = writeln!(out, "  {count:5}x  {name}");
-    }
-    out
-}
-
-/// One `shader_d3dmetal_gap` record: the pipeline, stage, wave width it needs, and the 64-bit
-/// atomic feature flags that made it a gap. Missing fields say `unknown` rather than being lost.
-fn format_shader_gap_line(gap: &ShaderGap) -> String {
-    format!(
-        "  pso={} stage={} wave_lanes_min={} atomic64_flags={}\n",
-        gap.pso.as_deref().unwrap_or("unknown"),
-        gap.stage.as_deref().unwrap_or("unknown"),
-        gap.wave_lanes_min.as_deref().unwrap_or("unknown"),
-        gap.atomic64_flags.as_deref().unwrap_or("unknown"),
-    )
-}
-
-/// One `(pso, stage)` group of gap records, with its count and every distinct constraint set
-/// (#590). Missing fields say `unknown` rather than being lost.
-fn format_shader_gap_group(group: &ShaderGapGroup) -> String {
-    let mut out = format!(
-        "  {:5}x  pso={} stage={}\n",
-        group.count,
-        group.pso.as_deref().unwrap_or("unknown"),
-        group.stage.as_deref().unwrap_or("unknown"),
-    );
-    for variant in &group.variants {
-        let _ = writeln!(
-            out,
-            "          wave_lanes_min={} atomic64_flags={} ({}x)",
-            variant.wave_lanes_min.as_deref().unwrap_or("unknown"),
-            variant.atomic64_flags.as_deref().unwrap_or("unknown"),
-            variant.count,
-        );
     }
     out
 }
@@ -999,34 +979,6 @@ fn format_shader_gate_section(summary: &TraceSummary) -> String {
     out.push_str(&format_count_list("kinds", &gate.kinds));
     out.push_str(&format_count_list("stages", &gate.stages));
     out.push_str(&format_non_pass_decisions(gate));
-    if !summary.shader_gaps.is_empty() {
-        let _ = writeln!(out, "\nD3DMetal gaps ({}):", summary.shader_gaps.len());
-        for gap in &summary.shader_gaps {
-            out.push_str(&format_shader_gap_line(gap));
-        }
-        // #590: the same records grouped by pipeline and stage, so a reader can tell which
-        // pipelines are created-but-not-run. Additive: the per-record list above is unchanged.
-        let _ = writeln!(
-            out,
-            "\nD3DMetal gaps by kind/stage ({}):",
-            summary.shader_gap_groups.len()
-        );
-        for group in &summary.shader_gap_groups {
-            out.push_str(&format_shader_gap_group(group));
-        }
-        if summary.shader_gaps_missing_identity > 0 {
-            out.push_str(&format_shader_line(
-                "gaps w/o pso/stage",
-                summary.shader_gaps_missing_identity,
-            ));
-        }
-        if summary.shader_gaps_missing_constraints > 0 {
-            out.push_str(&format_shader_line(
-                "gaps w/o constraints",
-                summary.shader_gaps_missing_constraints,
-            ));
-        }
-    }
     if !summary.shader_bridge_missing.is_empty() {
         let _ = writeln!(
             out,
@@ -2801,7 +2753,7 @@ mod tests {
     #[test]
     fn parses_run_arguments() {
         for bare in [&["--prefix", "/tmp/p"][..], &[]] {
-            let mut list = args(&["--exe", "a.exe", "--backend", "d3dmetal"]);
+            let mut list = args(&["--exe", "a.exe", "--backend", "dxmt"]);
             list.extend(args(bare));
             let error = parse_run_args(&list).unwrap_err();
             assert!(error.contains("--backend needs --bottle"), "{error}");
@@ -2814,11 +2766,11 @@ mod tests {
             "--timeout",
             "30",
             "--backend",
-            "d3dmetal",
+            "dxmt",
         ]))
         .unwrap();
         assert_eq!(run.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(run.backend.as_deref(), Some("d3dmetal"));
+        assert_eq!(run.backend.as_deref(), Some("dxmt"));
         assert_eq!(run.shims_dir, PathBuf::from("build-shims/bin"));
         assert_eq!(run.profile, "lockhart");
         // ConsoleMode and BX_PROFILE must name the same console whatever the case.
@@ -2830,6 +2782,7 @@ mod tests {
             &["--exe", "a.exe", "--timeout", "0"][..],
             &["--exe", "a.exe", "--timeout", "soon"],
             &["--exe", "a.exe", "--backend", "dmxt2"],
+            &["--exe", "a.exe", "--bottle", "b", "--backend", "d3dmetal"],
             &["--exe", "a.exe", "--profile", "scarlett"],
             &["--exe", "a.exe", "--bottle", "../x"],
             &["--exe", "a.exe", "--timeout"],
@@ -3151,11 +3104,10 @@ sub setup_bottle_wineprefix {
     }
 
     #[test]
-    fn renders_decisions_kinds_stages_gaps_and_missing_bridge() {
+    fn renders_decisions_kinds_stages_and_missing_bridge() {
         // Realistic records, matching the emitter in shims/d3d12_xs/shader_gate.cpp.
         let log = r#"{"ts_ms":10,"tid":1,"level":"INFO","sub":"d3d12_xs","event":"shader_gate","detail":"pso=compute stage=CS decision=pass_dxil hr=0x00000000 kind=dxil shader_stage=5 sm=6.6 bytes=1234 dxil=800 accc=0 sfi0=0x4000 wave_ops=1 int64_ops=0 atomic64=typed, wave_lanes=64-64"}
 {"ts_ms":12,"tid":1,"level":"WARN","sub":"d3d12_xs","event":"shader_gate","detail":"pso=graphics stage=VS decision=reject_accc_only hr=0x80004001 kind=accc_only shader_stage=0 sm=6.0 bytes=2048 dxil=0 accc=512 sfi0=0x0 wave_ops=0 int64_ops=0 atomic64= wave_lanes=none"}
-{"ts_ms":16,"tid":1,"level":"WARN","sub":"d3d12_xs","event":"shader_d3dmetal_gap","detail":"pso=compute stage=CS wave_lanes_min=64 atomic64_flags=0x400000: D3DMetal creates such pipelines but does not run them (#453)"}
 {"ts_ms":18,"tid":1,"level":"WARN","sub":"d3d12_xs","event":"shader_bridge_missing","detail":"bx_shader_bridge.dll not found beside d3d12_xs.dll; shaders pass unclassified, ACCC-only refused"}
 "#;
         let rendered = render_trace(log);
@@ -3170,11 +3122,6 @@ sub setup_bottle_wineprefix {
         assert!(rendered.contains("stages:"), "{rendered}");
         assert!(rendered.contains("    1x  CS"), "{rendered}");
         assert!(rendered.contains("    1x  VS"), "{rendered}");
-        assert!(rendered.contains("D3DMetal gaps (1):"), "{rendered}");
-        assert!(
-            rendered.contains("  pso=compute stage=CS wave_lanes_min=64 atomic64_flags=0x400000"),
-            "{rendered}"
-        );
         assert!(
             rendered.contains("Shader bridge missing (1):"),
             "{rendered}"
@@ -3534,60 +3481,5 @@ sub setup_bottle_wineprefix {
         ] {
             assert!(text.contains(sub), "usage documents {sub}");
         }
-    }
-
-    /// #590: the grouped view names each `(pso, stage)` pair with its count, wave width and
-    /// 64-bit-atomic flags, in first-seen order, and says when a record lost its identity.
-    #[test]
-    fn renders_gaps_grouped_by_pipeline_and_stage() {
-        let log = r#"{"event":"shader_d3dmetal_gap","detail":"pso=graphics stage=VS wave_lanes_min=64 atomic64_flags=0x0: D3DMetal creates such pipelines but does not run them (#453)"}
-{"event":"shader_d3dmetal_gap","detail":"pso=compute stage=CS wave_lanes_min=64 atomic64_flags=0x400000: D3DMetal creates such pipelines but does not run them (#453)"}
-{"event":"shader_d3dmetal_gap","detail":"pso=compute stage=CS wave_lanes_min=64 atomic64_flags=0x400000: D3DMetal creates such pipelines but does not run them (#453)"}
-{"event":"shader_d3dmetal_gap","detail":"garbage"}
-"#;
-        let rendered = render_trace(log);
-        // The #496 per-record list is unchanged.
-        assert!(rendered.contains("D3DMetal gaps (4):"), "{rendered}");
-        assert!(
-            rendered.contains("  pso=compute stage=CS wave_lanes_min=64 atomic64_flags=0x400000"),
-            "{rendered}"
-        );
-        // The additive grouped view.
-        assert!(
-            rendered.contains("D3DMetal gaps by kind/stage (3):"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("      1x  pso=graphics stage=VS"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("      2x  pso=compute stage=CS"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("          wave_lanes_min=64 atomic64_flags=0x400000 (2x)"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("      1x  pso=unknown stage=unknown"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("gaps w/o pso/stage  : 1"), "{rendered}");
-        assert!(rendered.contains("gaps w/o constraints : 1"), "{rendered}");
-        // First-seen order: the graphics/VS group comes before the compute/CS one.
-        let vs = rendered.find("pso=graphics stage=VS").unwrap();
-        let cs = rendered.find("      2x  pso=compute stage=CS").unwrap();
-        assert!(vs < cs, "{rendered}");
-    }
-
-    /// #590: a run with no gap records renders no grouped section at all.
-    #[test]
-    fn a_run_with_no_gaps_renders_no_grouped_section() {
-        let log = r#"{"ts_ms":10,"tid":1,"level":"INFO","sub":"d3d12_xs","event":"shader_gate","detail":"pso=compute stage=CS decision=pass_dxil hr=0x00000000 kind=dxil shader_stage=5 sm=6.6 bytes=1234 dxil=800 accc=0 sfi0=0x4000 wave_ops=1 int64_ops=0 atomic64=typed, wave_lanes=64-64"}"#;
-        let rendered = render_trace(log);
-        assert!(rendered.contains("Shader gate:"), "{rendered}");
-        assert!(!rendered.contains("D3DMetal gaps"), "{rendered}");
-        assert!(!rendered.contains("gaps w/o"), "{rendered}");
     }
 }

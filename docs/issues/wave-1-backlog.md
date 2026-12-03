@@ -60,7 +60,7 @@ All issues below have **disjoint file scopes** and can be claimed simultaneously
 
 ### `[M1-D1]` `dxbc-accc` C ABI DLL (`bx_shader_bridge.dll`) & Shader Telemetry
 - **Scope:** `shader-transpiler/crates/dxbc-accc/**`
-- **Contract:** Expose `bx_shader_inspect`, `bx_shader_prepare_for_d3dmetal`, and `bx_shader_free_buffer` matching `abi/include/bx_shader_bridge.h`, add an `FSPX` section-table parser (section 0/1/6/7 header extraction), and log shader-kind histograms (DXIL vs. ACCC/FSPX) to prepare for the M2 Decision Gate.
+- **Contract:** Expose `bx_shader_inspect`, `bx_shader_prepare_for_host`, and `bx_shader_free_buffer` matching `abi/include/bx_shader_bridge.h`, add an `FSPX` section-table parser (section 0/1/6/7 header extraction), and log shader-kind histograms (DXIL vs. ACCC/FSPX) to prepare for the M2 Decision Gate.
 - **Test:** `cargo test -p dxbc-accc` passes on synthetic `DXBC+DXIL`, `DXBC+ACCC(FSPX)`, and malformed blobs.
 
 ### `[M1-D2]` Standalone `utmapp/d3dmetal-native` Evaluation & Harness Prototype

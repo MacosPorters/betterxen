@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Regenerates the committed *.h shader headers for test_d3dmetal_translator_caps (#671).
+# Regenerates the committed *.h shader headers for test_host_gpu_limits (#453).
 # Needs Microsoft's official DXC release v1.9.2609 (dxc_2026_09_29.zip, SHA-256
 # ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1); it has no
 # macOS build, so bin/x64/dxc.exe runs under a Wine/CrossOver loader.
@@ -12,12 +12,14 @@ set -eu
 : "${DXC:?set DXC to dxc.exe from the DXC v1.9.2609 release}"
 cd "$(dirname "$0")"
 dxc() { "$WINE" "$DXC" -nologo "$@"; }
-dxc -T cs_6_6 -E main -Vn g_heap_index_cs -Fh heap_index.h heap_index.hlsl
-dxc -T cs_6_6 -E main -Vn g_wave64_emulation_cs -Fh wave64_emulation.h wave64_emulation.hlsl
-dxc -T as_6_6 -E as_main -Vn g_mesh_as -Fh mesh_as.h mesh.hlsl
-dxc -T ms_6_6 -E ms_main -Vn g_mesh_ms -Fh mesh_ms.h mesh.hlsl
-dxc -T ps_6_6 -E ps_main -Vn g_mesh_ps -Fh mesh_ps.h mesh.hlsl
-for pair in heap_index:heap_index wave64_emulation:wave64_emulation mesh_as:mesh mesh_ms:mesh mesh_ps:mesh; do
+dxc -T cs_6_6 -E main -Vn g_wave_lanes_cs -Fh wave_lanes.h wave_lanes.hlsl
+dxc -T cs_6_6 -E main -D BX_WAVE64=1 -Vn g_wave64_lanes_cs -Fh wave64_lanes.h wave_lanes.hlsl
+dxc -T cs_6_6 -E main -Vn g_atomic64_image_cs -Fh atomic64_image.h atomic64_image.hlsl
+dxc -T cs_6_6 -E main -Vn g_atomic64_buffer_cs -Fh atomic64_buffer.h atomic64_buffer.hlsl
+dxc -T cs_6_6 -E main -Vn g_lock64_image_cs -Fh lock64_image.h lock64_image.hlsl
+# Strip CRs and prepend the licence and provenance header.
+for pair in wave_lanes:wave_lanes wave64_lanes:wave_lanes atomic64_image:atomic64_image \
+            atomic64_buffer:atomic64_buffer lock64_image:lock64_image; do
     h=${pair%%:*} src=${pair#*:}
     {
         printf '// SPDX-License-Identifier: GPL-3.0-or-later\n//\n'

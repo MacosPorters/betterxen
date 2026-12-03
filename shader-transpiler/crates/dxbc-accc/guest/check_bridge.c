@@ -21,7 +21,7 @@
 #include <wchar.h>
 
 #include "bx_shader_bridge.h"
-#include "fill_cs66.h" /* g_fill_cs66: DXC 1.9.2609 output, see d3dmetal-harness */
+#include "fill_cs66.h" /* g_fill_cs66: DXC 1.9.2609 output, tests/conformance/shaders */
 
 /* The Rust side asserts the same layout; agreeing here proves both sides read one struct. */
 _Static_assert(sizeof(bx_shader_kind_t) == 4, "C enum must be 4 bytes");
@@ -152,7 +152,7 @@ int main(void) {
         return 2;
     }
     inspect_fn inspect = (inspect_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_inspect");
-    prepare_fn prepare = (prepare_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_prepare_for_d3dmetal");
+    prepare_fn prepare = (prepare_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_prepare_for_host");
     free_fn release = (free_fn)(void (*)(void))GetProcAddress(dll, "bx_shader_free_buffer");
     if (!inspect || !prepare || !release) {
         fprintf(stderr, "FAIL: check_bridge: missing export\n");

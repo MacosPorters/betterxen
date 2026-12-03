@@ -3,8 +3,9 @@
  *
  * On the console a title maps its own physical pages at an address and places resources there
  * with ID3D12Device::CreatePlacedResourceX / CreatePlacedResourceX1; CPU and GPU see the same
- * memory. D3DMetal cannot create a resource over existing memory (the existing-memory imports
- * measured for #473 return E_NOTIMPL), so each such resource gets a shadow resource on the host:
+ * memory. Where the host can wrap that memory, a buffer is the title's memory itself
+ * (unified_memory.h, ADR 0011). Everything else, and every buffer on a host that cannot, gets a
+ * shadow resource on the host:
  *
  *  - a buffer gets a committed buffer in a CPU-visible write-back heap, filled from the title's
  *    memory when it is created;
@@ -69,7 +70,7 @@ struct Shadow {
  * as the texture, but only the textures a draw reads ever get contents: on the target build's
  * Series S runs, 23,105 live host textures held 5.9 GB while translated draws read 16 of them
  * (24 MB). A read-only 2D texture of at least 64 KiB is therefore made as a reserved resource (no
- * memory: 2,000 unmapped 1024x1024 BC1 textures add 9 MB on D3DMetal, mapped 1.3 GB). Its memory,
+ * memory: 2,000 unmapped 1024x1024 BC1 textures added 9 MB, mapped 1.3 GB). Its memory,
  * one heap holding every tile, is mapped when its contents are first uploaded for a draw (on the
  * submitting queue, ahead of the upload) or when a title's GPU copy or resolve writes it (on a
  * queue of this layer's own, waited for). The resource and every view of it stay the same. Unmapped

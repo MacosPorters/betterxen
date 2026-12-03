@@ -452,7 +452,7 @@ DWORD WINAPI present_thread(void* arg) {
 
 /*
  * Fault injection from the test side. The shipping DLL has no injection switch.
- * The swapchain's vtable is patched in place. D3DMetal's command queue and fence vtables are not
+ * The swapchain's vtable is patched in place. The host's command queue and fence vtables are not
  * memory that VirtualProtect can reach, so those objects get static patched copies instead.
  */
 void* patch_slot(void* object, unsigned slot, void* replacement) {
