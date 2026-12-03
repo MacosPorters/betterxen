@@ -471,7 +471,7 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE host_dest,
                              const char* method, uint64_t mark_handle = 0);
 
-/* Entry points that only translate console-only formats before the host call (console_formats.cpp). */
+/* Entry points that translate console-only formats and Xbox-only bits before the host call (console_formats.cpp). */
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info(void* self, UINT mask, UINT count,
                                                                                              const D3D12_RESOURCE_DESC* descs);
 D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE bx_xbox_device_get_resource_allocation_info1(
@@ -484,6 +484,34 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource(void* self, ID3D
 HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource(void* self, const D3D12_RESOURCE_DESC* desc,
                                                                   D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
                                                                   REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue(void* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID riid,
+                                                              void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_command_queue1(void* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID creator,
+                                                               REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_heap(void* self, const D3D12_HEAP_DESC* desc, REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_heap1(void* self, const D3D12_HEAP_DESC* desc, ID3D12ProtectedResourceSession* session,
+                                                      REFIID riid, void** ppv);
+void STDMETHODCALLTYPE bx_xbox_device_get_copyable_footprints(void* self, const D3D12_RESOURCE_DESC* desc, UINT first, UINT count,
+                                                              UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts,
+                                                              UINT* rows, UINT64* row_bytes, UINT64* total);
+void STDMETHODCALLTYPE bx_xbox_device_get_copyable_footprints1(void* self, const D3D12_RESOURCE_DESC1* desc, UINT first, UINT count,
+                                                               UINT64 base, D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts,
+                                                               UINT* rows, UINT64* row_bytes, UINT64* total);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource1(void* self, ID3D12Heap* heap, UINT64 offset,
+                                                                 const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES state,
+                                                                 const D3D12_CLEAR_VALUE* clear, REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_placed_resource2(void* self, ID3D12Heap* heap, UINT64 offset,
+                                                                 const D3D12_RESOURCE_DESC1* desc, D3D12_BARRIER_LAYOUT layout,
+                                                                 const D3D12_CLEAR_VALUE* clear, UINT32 formats,
+                                                                 DXGI_FORMAT* castable, REFIID riid, void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource1(void* self, const D3D12_RESOURCE_DESC* desc,
+                                                                   D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear,
+                                                                   ID3D12ProtectedResourceSession* session, REFIID riid,
+                                                                   void** ppv);
+HRESULT STDMETHODCALLTYPE bx_xbox_device_create_reserved_resource2(void* self, const D3D12_RESOURCE_DESC* desc,
+                                                                   D3D12_BARRIER_LAYOUT layout, const D3D12_CLEAR_VALUE* clear,
+                                                                   ID3D12ProtectedResourceSession* session, UINT32 formats,
+                                                                   DXGI_FORMAT* castable, REFIID riid, void** ppv);
 void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID3D12Resource* resource,
                                                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
