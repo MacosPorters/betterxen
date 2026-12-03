@@ -26,6 +26,7 @@
 #include "shader_gate.h"
 
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -810,14 +811,30 @@ bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSi
     ID3D12Resource* ring = nullptr;
     uint64_t base = 0;
     if (!ring_slot(list, count ? count_at + sizeof(UINT) : bytes, &ring, &base)) return false;
+    // Both buffers are resolved where their pages are now (#866); the copy of the arguments stops
+    // at the end of the title's buffer (a count may limit the commands to those it holds).
+    UINT64 copied = bytes;
+    D3D12_RESOURCE_DESC desc{};
+    if (bx_xbox_unified_buffer(arguments, nullptr, &desc, nullptr) && arguments_offset < desc.Width &&
+        copied > desc.Width - arguments_offset) {
+        copied = desc.Width - arguments_offset;
+    }
+    if (!bx_xbox_resolve_buffer(arguments, arguments_offset, copied) ||
+        (count && !bx_xbox_resolve_buffer(count, count_offset, sizeof(UINT)))) {
+        bx_xbox_log_unresolved_buffer("ExecuteIndirect skipped");
+        return true;
+    }
     // The arguments may have been written through another host buffer over the same title memory
     // since the title's last barrier (xbox_facade.h, bx_xbox_alias_barriers).
     if (bx_xbox_alias_barriers()) bx_xbox_record_alias_barrier(list, BxAliasSite::BeforeIndirectCopy);
     // The ring is COMMON between commands: the copies promote it to COPY_DEST.
-    list->CopyBufferRegion(ring, base, arguments, arguments_offset + bx_xbox_buffer_bias(arguments), bytes);
-    if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset + bx_xbox_buffer_bias(count), sizeof(UINT));
+    list->CopyBufferRegion(ring, base, arguments, arguments_offset, copied);
+    if (count) list->CopyBufferRegion(ring, base + count_at, count, count_offset, sizeof(UINT));
     transition(list, ring, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    list->ExecuteIndirect(signature, max_commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
+    // Only whole commands that were copied run: the rest of the slot holds an earlier call's
+    // arguments (a title naming commands past its buffer is invalid input; review of #871).
+    const UINT commands = static_cast<UINT>(std::min<uint64_t>(max_commands, copied / stride));
+    list->ExecuteIndirect(signature, commands, ring, base, count ? ring : nullptr, count ? base + count_at : 0);
     transition(list, ring, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
     static std::atomic<uint64_t> n{0};
     const uint64_t k = ++n;
