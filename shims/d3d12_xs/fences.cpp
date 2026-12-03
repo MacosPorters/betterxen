@@ -103,6 +103,23 @@ D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE bx_xbox_fence_get_gpu_address_x(void
     return reinterpret_cast<D3D12_GPU_VIRTUAL_ADDRESS>(slot);
 }
 
+D3D12_FENCE_FLAGS STDMETHODCALLTYPE bx_xbox_fence_get_creation_flags(void* self) {
+    BX_D3D_TRACE("XboxFence", "GetCreationFlags");
+    ID3D12Fence1* fence1 = nullptr;
+    if (FAILED(bx_xbox_host<ID3D12Fence>(self)->QueryInterface(__uuidof(ID3D12Fence1), reinterpret_cast<void**>(&fence1))) ||
+        !fence1) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) {
+            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "fence_creation_flags",
+                        "the host fence has no ID3D12Fence1; GetCreationFlags returns D3D12_FENCE_FLAG_NONE");
+        }
+        return D3D12_FENCE_FLAG_NONE;
+    }
+    const D3D12_FENCE_FLAGS flags = fence1->GetCreationFlags();
+    fence1->Release();
+    return flags;
+}
+
 HRESULT STDMETHODCALLTYPE bx_xbox_fence_signal(void* self, UINT64 value) {
     BX_D3D_TRACE("XboxFence", "Signal");
     auto* host = bx_xbox_host<ID3D12Fence>(self);
