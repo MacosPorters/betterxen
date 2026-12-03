@@ -657,6 +657,88 @@ pub unsafe extern "C" fn bx_shader_translate_pair_rooted(
     status
 }
 
+fn translate_mesh_pair_status(
+    ms: &[u8],
+    ps: &[u8],
+    root: Option<&gfx10_translate::RootLayout>,
+    out: &mut BxShaderPairTranslation,
+) -> i32 {
+    if ms.is_empty() || ps.is_empty() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    out.vs_key = fnv1a64(ms);
+    out.ps_key = fnv1a64(ps);
+    if gfx10_translate::container::code_words(ms).is_err()
+        || gfx10_translate::container::code_words(ps).is_err()
+    {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    match gfx10_translate::translate_mesh_blobs_rooted(ms, ps, root) {
+        Ok(t) => {
+            let published = publish(&t.ms_hlsl, &mut out.vs_hlsl, &mut out.vs_hlsl_len)
+                .and_then(|()| publish(&t.ps_hlsl, &mut out.ps_hlsl, &mut out.ps_hlsl_len))
+                .and_then(|()| publish(&t.layout, &mut out.layout, &mut out.layout_len));
+            match published {
+                Ok(()) => BX_SHADER_OK,
+                Err(()) => BX_SHADER_ERR_OOM,
+            }
+        }
+        Err(e) => match publish(&e.0, &mut out.reason, &mut out.reason_len) {
+            Ok(()) => BX_SHADER_ERR_UNSUPPORTED,
+            Err(()) => BX_SHADER_ERR_OOM,
+        },
+    }
+}
+
+/// Translate a console mesh shader and pixel shader to HLSL, the mesh shader in the vertex
+/// shader's fields of the result (see `bx_shader_translate_mesh_pair_rooted` in
+/// abi/include/bx_shader_bridge.h). A null `layout` takes every root parameter for a table.
+///
+/// # Safety
+///
+/// As [`bx_shader_translate_pair_rooted`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bx_shader_translate_mesh_pair_rooted(
+    ms_bytes: *const u8,
+    ms_len: usize,
+    ps_bytes: *const u8,
+    ps_len: usize,
+    layout: *const BxShaderRootLayout,
+    out: *mut BxShaderPairTranslation,
+) -> i32 {
+    if out.is_null() {
+        return BX_SHADER_ERR_INVALID_BLOB;
+    }
+    // SAFETY: `out` is non-null and the caller guarantees it is writable.
+    unsafe { out.write(BxShaderPairTranslation::EMPTY) };
+    let mut result = BxShaderPairTranslation::EMPTY;
+    let status = match catch_unwind(AssertUnwindSafe(|| {
+        match (input_bytes(ms_bytes, ms_len), input_bytes(ps_bytes, ps_len)) {
+            (Some(ms), Some(ps)) => {
+                if layout.is_null() {
+                    translate_mesh_pair_status(ms, ps, None, &mut result)
+                } else {
+                    // SAFETY: non-null, and the caller guarantees the layout is readable.
+                    match unsafe { root_layout(&*layout) } {
+                        Some(root) => translate_mesh_pair_status(ms, ps, Some(&root), &mut result),
+                        None => BX_SHADER_ERR_INVALID_BLOB,
+                    }
+                }
+            }
+            _ => BX_SHADER_ERR_INVALID_BLOB,
+        }
+    })) {
+        Ok(status) => status,
+        Err(_) => BX_SHADER_ERR_TRANSLATE,
+    };
+    if status != BX_SHADER_OK && status != BX_SHADER_ERR_UNSUPPORTED {
+        result.free_buffers();
+    }
+    // SAFETY: as above.
+    unsafe { out.write(result) };
+    status
+}
+
 /// Free every buffer of a translation and clear it. A null pointer is a no-op.
 ///
 /// # Safety

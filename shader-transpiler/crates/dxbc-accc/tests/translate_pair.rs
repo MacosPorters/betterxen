@@ -11,7 +11,7 @@ use dxbc_accc::{
 use dxbc_accc::{
     BxShaderComputeTranslation, BxShaderRootLayout, BxShaderRootParameter,
     bx_shader_free_compute_translation, bx_shader_translate_compute_rooted,
-    bx_shader_translate_pair_rooted,
+    bx_shader_translate_mesh_pair_rooted, bx_shader_translate_pair_rooted,
 };
 
 const VS_HEX: &str = include_str!("../../gfx10-translate/tests/goldens/textured.vs.hex");
@@ -322,4 +322,114 @@ fn compute_container_translates_through_c_abi() {
     unsafe { bx_shader_free_compute_translation(&mut t) };
     assert!(t.cs_hlsl.is_null() && t.layout.is_null() && t.cs_key == 0);
     unsafe { bx_shader_free_compute_translation(std::ptr::null_mut()) };
+}
+
+/// A console container of `words` (an FSPX section 6) with a `PSV0` part. `mesh`: the
+/// `PSVRuntimeInfo0` mesh outputs and `PSVRuntimeInfo1` stage (13) and topology (2, triangles),
+/// at the byte offsets of the public DXC `DxilPipelineStateValidation.h`.
+fn mesh_container(words: &str, numthreads: [u32; 3], mesh: Option<(u16, u16)>) -> Vec<u8> {
+    let sec6 = code(words);
+    let table_end = 16 + 16;
+    let mut fspx = Vec::new();
+    fspx.extend_from_slice(b"FSPX");
+    fspx.extend_from_slice(&1u32.to_le_bytes());
+    fspx.extend_from_slice(&1u32.to_le_bytes());
+    fspx.extend_from_slice(&((table_end + sec6.len()) as u32).to_le_bytes());
+    fspx.extend_from_slice(&6u32.to_le_bytes());
+    fspx.extend_from_slice(&(table_end as u32).to_le_bytes());
+    fspx.extend_from_slice(&(sec6.len() as u32).to_le_bytes());
+    fspx.extend_from_slice(&0u32.to_le_bytes());
+    fspx.extend_from_slice(&sec6);
+    let mut psv0 = vec![0u8; 4 + 48];
+    psv0[0..4].copy_from_slice(&48u32.to_le_bytes());
+    if let Some((vertices, primitives)) = mesh {
+        psv0[4 + 12..4 + 14].copy_from_slice(&vertices.to_le_bytes());
+        psv0[4 + 14..4 + 16].copy_from_slice(&primitives.to_le_bytes());
+        psv0[4 + 24] = 13;
+        psv0[4 + 27] = 2;
+    }
+    for (i, n) in numthreads.iter().enumerate() {
+        psv0[4 + 36 + 4 * i..4 + 40 + 4 * i].copy_from_slice(&n.to_le_bytes());
+    }
+    build_dxbc(&[(b"PSV0", &psv0), (b"ACCC", &fspx)])
+}
+
+fn translate_mesh(ms: &[u8], ps: &[u8]) -> (i32, BxShaderPairTranslation) {
+    let mut out = std::mem::MaybeUninit::<BxShaderPairTranslation>::uninit();
+    // SAFETY: both inputs are readable slices and `out` is writable.
+    let status = unsafe {
+        bx_shader_translate_mesh_pair_rooted(
+            ms.as_ptr(),
+            ms.len(),
+            ps.as_ptr(),
+            ps.len(),
+            std::ptr::null(),
+            out.as_mut_ptr(),
+        )
+    };
+    // SAFETY: the bridge fills `out` in every case.
+    (status, unsafe { out.assume_init() })
+}
+
+/// gfx10-translate's `MESH_TRIANGLE` test program (thread 0 allocates three vertices and one
+/// triangle) and a pixel shader exporting interpolated `attr0.x`.
+const MESH_TRIANGLE: &str = "d7650000 020100c1 d7660000 020200c1 9381ff03 00040018 d7460000 \
+04010c01 7e000505 90008700 b0021003 be84047e 7da40080 bf880002 befc0302 bf900009 befe0404 \
+7d880081 be86246a bf880004 7e0202ff 00200400 f8000941 00000001 befe0404 7da80083 bf880008 \
+7e040d00 7e060c00 7e080280 7e0c02f2 f80008cf 06040302 f800020f 06040203 bf810000";
+const PS_ATTR0: &str = "c8080000 c8090001 f800180f 02020202 bf810000";
+
+#[test]
+fn a_mesh_pair_translates_through_c_abi() {
+    let ms = mesh_container(MESH_TRIANGLE, [128, 1, 1], Some((128, 128)));
+    let ps = code(PS_ATTR0);
+    let (status, mut t) = translate_mesh(&ms, &ps);
+    let reason = text(t.reason, t.reason_len);
+    assert_eq!(status, BX_SHADER_OK, "{reason}");
+    assert_eq!((t.vs_key, t.ps_key), (fnv1a64(&ms), fnv1a64(&ps)));
+    // The mesh shader is in the vertex shader's fields.
+    let ms_hlsl = text(t.vs_hlsl, t.vs_hlsl_len);
+    for expected in [
+        "[outputtopology(\"triangle\")]",
+        "[numthreads(128, 1, 1)]",
+        "out vertices MSOut bx_verts[128], out indices uint3 bx_tris[128]",
+        "SetMeshOutputCounts(bx_nv, bx_np);",
+    ] {
+        assert!(
+            ms_hlsl.contains(expected),
+            "missing `{expected}` in:\n{ms_hlsl}"
+        );
+    }
+    assert!(text(t.ps_hlsl, t.ps_hlsl_len).contains(": PARAM0"));
+    assert_eq!(text(t.layout, t.layout_len), "");
+    // SAFETY: filled by the bridge and freed once.
+    unsafe { bx_shader_free_pair_translation(&mut t) };
+    assert!(t.vs_hlsl.is_null() && t.ps_hlsl.is_null() && t.vs_key == 0);
+}
+
+#[test]
+fn a_mesh_shader_without_mesh_facts_is_refused_with_the_reason() {
+    // PSV0 without the mesh stage: not a mesh shader container.
+    let ms = mesh_container(MESH_TRIANGLE, [128, 1, 1], None);
+    let ps = code(PS_ATTR0);
+    let (status, mut t) = translate_mesh(&ms, &ps);
+    assert_eq!(status, BX_SHADER_ERR_UNSUPPORTED);
+    assert!(text(t.reason, t.reason_len).contains("PSV0"));
+    assert!(t.vs_hlsl.is_null());
+    unsafe { bx_shader_free_pair_translation(&mut t) };
+    // A NULL output or an empty input is invalid.
+    let status = unsafe {
+        bx_shader_translate_mesh_pair_rooted(
+            ms.as_ptr(),
+            ms.len(),
+            ps.as_ptr(),
+            ps.len(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
+    let (status, mut t) = translate_mesh(&ms, &[]);
+    assert_eq!(status, BX_SHADER_ERR_INVALID_BLOB);
+    unsafe { bx_shader_free_pair_translation(&mut t) };
 }
