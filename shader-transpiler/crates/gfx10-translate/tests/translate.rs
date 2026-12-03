@@ -2043,3 +2043,46 @@ fn code_reached_only_by_a_branch_keeps_the_branch_provenance() {
     );
     assert_eq!(err, None);
 }
+
+/// Sampler words built from constants (#750). Each sample reads the static sampler of the same
+/// state from the inline-sampler bank (space 800) instead of the fixed linear-wrap `smp0`, and
+/// the layout names each bank entry (`USE ISMP`). Word 2 comes from `s_brev_b32` of a constant.
+/// Expected bank registers follow the bank order (filter index * 7 + address index): bilinear
+/// with linear mips is filter 3; wrap is address 0, clamp address 2. Words from the GFX10
+/// `SQ_IMG_SAMP_WORD0..3` layout (Mesa gfx10-rsrc.json): word 0 0x0 wraps X/Y/Z, 0x92 clamps them,
+/// 0x182 mixes clamp, wrap and border (outside the bank); word 1 MAX_LOD 15; word 2 bilinear
+/// min/mag with linear mips (0x09500000 = reverse of 0xa90). The fourth sample builds word 0 from
+/// s0, unknown at translation. Encodings from llvm-mc (gfx1030):
+///   s_load_dwordx8 s[20:27], s[8:9], 0x20; s_mov_b32 s36, 0; s_mov_b32 s37, 0xf00000;
+///   s_brev_b32 s38, 0xa90; s_mov_b32 s39, 0; s_waitcnt lgkmcnt(0);
+///   image_sample v0, v[4:5], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D;
+///   s_movk_i32 s36, 0x92; image_sample v1, ...; s_movk_i32 s36, 0x182; image_sample v2, ...;
+///   s_mov_b32 s36, s0; image_sample v3, ...; exp mrt0, v0, v1, v2, v3 done; s_endpgm
+#[test]
+fn constant_samplers_read_the_inline_bank() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f40c0504 fa000020 bea40380 bea503ff 00f00000 bea60bff 00000a90 bea70380 bf8cc07f \
+         f0800108 01250004 b0240092 f0800108 01250104 b0240182 f0800108 01250204 \
+         bea40300 f0800108 01250304 f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    for line in [
+        "SamplerState smp_inline21 : register(s21, space800);",
+        "SamplerState smp_inline23 : register(s23, space800);",
+        "{ float4 r = tex1.Sample(smp_inline21, float2(asfloat(v4), asfloat(v5)));",
+        "{ float4 r = tex1.Sample(smp_inline23, float2(asfloat(v4), asfloat(v5)));",
+        "{ float4 r = tex1.Sample(smp0, float2(asfloat(v4), asfloat(v5)));",
+    ] {
+        assert!(h.contains(line), "{line}\n{h}");
+    }
+    assert_eq!(h.matches("Sample(smp0,").count(), 2, "{h}");
+    assert_eq!(
+        t.layout,
+        "FETCH 1\nUSE TEX 1\nUSE ISMP 21\nUSE ISMP 23\n\
+         SMP0 constant sampler outside the bank: address modes [3, 1, 4] differ\n\
+         SMP0 sampler words built from values not known at translation\n"
+    );
+}
