@@ -29,6 +29,13 @@
  * constants are then declared at the title's own registers, which the root signature already
  * has; only descriptor tables need the widening above.
  *
+ * Typed buffer loads (#822). A translated shader reads a typed buffer's bytes raw and unpacks them by
+ * a format code, which it reads from root constants at b0, space 300: one per typed binding, in the
+ * order of its `USE FMT <root parameter> <entry>` layout lines. widen() appends those constants
+ * (kFormatSlots values) to every root signature with room for them under the 64-value limit, and
+ * the codes are written at each translated draw or dispatch (console_descriptors.cpp). A pipeline
+ * reading typed buffers on a root signature without them is not drawn (logged).
+ *
  * Not handled here, and logged when met: pipelines with other stages, stream output or view
  * instancing; table entries beyond the widened range.
  */
@@ -45,6 +52,7 @@
 
 #include <atomic>
 #include <bitset>
+#include <climits>
 #include <memory>
 #include <cstdarg>
 #include <cstdio>
@@ -63,6 +71,9 @@ namespace {
 constexpr UINT kWidenedEntries = 256;
 constexpr UINT kSamplerSpace = 200;      // space of root parameter 0's sampler table
 constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
+constexpr UINT kFormatSpace = 300;       // the typed buffers' format codes (gfx10-translate FORMAT_SPACE)
+constexpr UINT kFormatSlots = 8;         // format codes per pipeline (gfx10-translate FORMAT_SLOTS)
+constexpr UINT kRootValueLimit = 64;     // D3D12: 32-bit values a root signature may hold
 
 bool env_is_one(const char* name) {
     char value[8] = {};
@@ -318,6 +329,7 @@ struct RootLayout {
     std::vector<SamplerMask> sampler_masks;
     std::vector<bx_shader_root_parameter_t> parameters;
     UINT flags = 0;
+    UINT format_param = UINT_MAX;   // the host root parameter of the format codes, if appended
 };
 
 std::mutex g_root_lock;
@@ -357,8 +369,11 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
     return layout;
 }
 
-/* The title's root signature with the translated shaders' ranges and sampler added, or nullptr. */
-ID3DBlob* widen(const void* blob, size_t size) {
+/* The title's root signature with the translated shaders' ranges and sampler added, and the
+   format-code constants when there is room for them (their parameter index in `*format_param`,
+   UINT_MAX otherwise), or nullptr. */
+ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
+    *format_param = UINT_MAX;
     static const DeserializerFn deserialize = host_d3d12<DeserializerFn>("D3D12CreateVersionedRootSignatureDeserializer");
     static const SerializeFn serialize = host_d3d12<SerializeFn>("D3D12SerializeVersionedRootSignature");
     if (!deserialize || !serialize) return nullptr;
@@ -403,6 +418,23 @@ ID3DBlob* widen(const void* blob, size_t size) {
             params[i].DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges[i].size());
             params[i].DescriptorTable.pDescriptorRanges = ranges[i].data();
         }
+        // Root values used: one per table, two per root descriptor, one per constant.
+        UINT values = 0;
+        for (const auto& p : params) {
+            values += p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1
+                      : p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? p.Constants.Num32BitValues
+                                                                                     : 2;
+        }
+        if (values + kFormatSlots <= kRootValueLimit) {
+            D3D12_ROOT_PARAMETER1 codes{};
+            codes.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            codes.Constants.ShaderRegister = 0;
+            codes.Constants.RegisterSpace = kFormatSpace;
+            codes.Constants.Num32BitValues = kFormatSlots;
+            codes.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            *format_param = static_cast<UINT>(params.size());
+            params.push_back(codes);
+        }
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers(src.pStaticSamplers, src.pStaticSamplers + src.NumStaticSamplers);
         D3D12_STATIC_SAMPLER_DESC s{};
         s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -421,7 +453,10 @@ ID3DBlob* widen(const void* blob, size_t size) {
         wide.Desc_1_1.NumStaticSamplers = static_cast<UINT>(samplers.size());
         wide.Desc_1_1.pStaticSamplers = samplers.data();
         ID3DBlob* errors = nullptr;
-        if (FAILED(serialize(&wide, &out, &errors))) out = nullptr;
+        if (FAILED(serialize(&wide, &out, &errors))) {
+            out = nullptr;
+            *format_param = UINT_MAX;
+        }
         if (errors) errors->Release();
     }
     d->Release();
@@ -446,8 +481,9 @@ bool bx_console_shaders_enabled() {
 
 namespace {
 /* Keeps the layout of the title's blob with the host root signature just created from it. */
-void remember_layout(void* host_root, const void* blob, size_t size) {
+void remember_layout(void* host_root, const void* blob, size_t size, UINT format_param) {
     std::shared_ptr<RootLayout> layout = read_layout(blob, size);
+    if (layout) layout->format_param = format_param;
     std::lock_guard<std::mutex> guard(g_root_lock);
     if (layout) {
         g_root_layouts[host_root] = std::move(layout);
@@ -461,12 +497,13 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
                                          void** ppv) {
     if (bx_console_shaders_enabled() && blob && size) {
         static std::atomic<uint64_t> refused{0};
-        ID3DBlob* wide = widen(blob, size);
+        UINT format_param = UINT_MAX;
+        ID3DBlob* wide = widen(blob, size, &format_param);
         if (wide) {
             const HRESULT hr = device->CreateRootSignature(node_mask, wide->GetBufferPointer(), wide->GetBufferSize(), riid, ppv);
             wide->Release();
             if (SUCCEEDED(hr)) {
-                remember_layout(*ppv, blob, size);
+                remember_layout(*ppv, blob, size, format_param);
                 return hr;
             }
         }
@@ -477,7 +514,7 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
                 wide ? "the host refused the widened form" : "it could not be read or serialized", static_cast<unsigned long long>(total));
         }
         const HRESULT hr = device->CreateRootSignature(node_mask, blob, size, riid, ppv);
-        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size);
+        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX);
         return hr;
     }
     return device->CreateRootSignature(node_mask, blob, size, riid, ppv);
@@ -503,6 +540,8 @@ struct BxConsolePipeline {
     std::array<UINT, 3> numthreads = {};
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host input layout
     std::vector<BxConsoleUse> uses;                   // table entries the shaders read or write
+    std::vector<BxConsoleUse> formats;                // typed buffers, in format-code slot order
+    UINT format_param = UINT_MAX;                     // host root parameter of the format codes
     std::unordered_map<std::string, ID3D12PipelineState*> variants;
     ID3D12PipelineState* host_compute = nullptr;
 
@@ -747,6 +786,20 @@ void parse_use_line(const std::string& line, const RootLayout* root, std::vector
     }
 }
 
+/* A `USE FMT <root parameter> <entry>` line (#822): the next format-code slot. True when `line` was one. */
+bool parse_format_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
+    unsigned param = 0, entry = 0;
+    if (std::sscanf(line.c_str(), "USE FMT %u %u", &param, &entry) != 2) return false;
+    p->formats.push_back({BxConsoleUseKind::Cb, param, entry});
+    p->format_param = root ? root->format_param : UINT_MAX;
+    if (p->format_param == UINT_MAX) {
+        why = "it reads typed buffers, whose format codes need root constants its root signature has no room for";
+    } else if (p->formats.size() > kFormatSlots) {
+        why = "it reads more typed buffers than there are format codes";
+    }
+    return true;
+}
+
 /* Translates and compiles the pair, and builds the host input layout. Called once, locked. */
 void prepare(BxConsolePipeline* p) {
     p->state = BxConsolePipeline::State::Failed;
@@ -793,7 +846,7 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else {
+            } else if (!parse_format_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
@@ -866,7 +919,7 @@ void prepare_compute(BxConsolePipeline* p) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
-            parse_use_line(line, root.get(), p->uses, why);
+            if (!parse_format_line(line, p, root.get(), why)) parse_use_line(line, root.get(), p->uses, why);
         }
         if (compiled && why.empty()) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -976,6 +1029,16 @@ bool bx_console_pipeline_info(BxConsolePipeline* p, ID3D12Device** device, const
     *uses = p->uses.data();   // not changed once the pipeline is ready
     *count = p->uses.size();
     *key = p->key;
+    return true;
+}
+
+bool bx_console_pipeline_formats(BxConsolePipeline* p, const BxConsoleUse** formats, size_t* count, UINT* param) {
+    if (!p) return false;
+    std::lock_guard<std::mutex> guard(p->lock);
+    if (p->state != BxConsolePipeline::State::Ready) return false;
+    *formats = p->formats.data();   // not changed once the pipeline is ready
+    *count = p->formats.size();
+    *param = p->format_param;
     return true;
 }
 

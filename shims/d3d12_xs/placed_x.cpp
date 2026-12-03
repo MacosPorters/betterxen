@@ -1140,7 +1140,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     cbv.SizeInBytes = static_cast<UINT>((bytes + 255) & ~255ull);
     // The fallback lies in the view's buffer, which is released when the title replaces it (a copy)
     // or the memory under it changes (a shared one); the marker is told (bx_console_forget_resource).
-    if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource);
+    // The title's view rides along: typed buffer loads unpack by its format (#822).
+    if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource, &pc);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,

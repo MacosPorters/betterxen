@@ -166,6 +166,30 @@ pub fn dxgi(format: &str) -> u32 {
     }
 }
 
+/// Typed buffer loads (`buffer_load_format_*`, #822). Their data format is in the buffer
+/// descriptor, which is only known when the work is submitted, so the translated shader reads the
+/// bytes raw and unpacks them by a format code that `d3d12_xs` puts in a root constant: one 32-bit
+/// code per typed binding, slot k of the constants at `b0, space` [`FORMAT_SPACE`], in the order of
+/// the `USE FMT <root parameter> <entry>` layout lines. The code:
+///
+/// * bits 3:0, the kind: [`FORMAT_KIND_RAW`] (not a format translated here: d3d12_xs logs it, and
+///   the shader returns the raw dwords), [`FORMAT_KIND_32`] (32-bit components),
+///   [`FORMAT_KIND_16_FLOAT`] (16-bit floats), [`FORMAT_KIND_8_UNORM`] (8-bit UNORM),
+///   [`FORMAT_KIND_10_10_10_2_UNORM`];
+/// * bits 6:4, the components the format has (1 to 4). Components it lacks read 0, and w reads
+///   1 (D3D12's default component mapping);
+/// * bit 7, an integer format: a missing w reads integer 1, not 1.0;
+/// * bits 15:8, the element size in bytes: the index stride of an `idxen` load.
+pub const FORMAT_KIND_RAW: u32 = 0;
+pub const FORMAT_KIND_32: u32 = 1;
+pub const FORMAT_KIND_16_FLOAT: u32 = 2;
+pub const FORMAT_KIND_8_UNORM: u32 = 3;
+pub const FORMAT_KIND_10_10_10_2_UNORM: u32 = 4;
+/// Register space of the format codes' root constants (`d3d12_xs` widen()).
+pub const FORMAT_SPACE: u32 = 300;
+/// Typed bindings one pipeline may read: the root constants `d3d12_xs` appends.
+pub const FORMAT_SLOTS: usize = 8;
+
 /// tbuffer formats with a host input format: (buffer format, DXGI name, components, float).
 const TBUF_FORMATS: &[(&str, &str, usize, bool)] = &[
     ("BUF_FMT_8_8_8_8_UNORM", "R8G8B8A8_UNORM", 4, true),
@@ -336,6 +360,36 @@ fn res_suffix(table: u32, entry: u32) -> String {
     } else {
         format!("{table}_{entry}")
     }
+}
+
+/// HLSL for typed loads from table buffer `cb{n}` whose format code is in slot `k`: the dword at
+/// any byte address (`bx_cbw{n}`), and the unpacked element (`bx_fmtload{n}(index, byte offset)`).
+/// UNORM values are c / (2^bits - 1); 16-bit floats are widened exactly by f16tof32.
+fn typed_load_helpers(n: &str, k: usize) -> Vec<String> {
+    let code = format!("bx_fmt[{}][{}]", k / 4, k % 4);
+    vec![
+        format!(
+            "uint bx_cbw{n}(uint a) {{ uint lo = cb{n}_word(a >> 2); uint s = (a & 3u) * 8u; \
+return s == 0u ? lo : ((lo >> s) | (cb{n}_word((a >> 2) + 1u) << (32u - s))); }}"
+        ),
+        format!(
+            "uint4 bx_fmtload{n}(uint index, uint offset) {{ uint c = {code}; uint kind = c & 15u; \
+uint a = index * ((c >> 8) & 255u) + offset; \
+uint4 w = uint4(bx_cbw{n}(a), bx_cbw{n}(a + 4u), bx_cbw{n}(a + 8u), bx_cbw{n}(a + 12u)); \
+if (kind == {raw}u) return w; uint4 r = w; \
+if (kind == {f16}u) r = uint4(asuint(f16tof32(w.x)), asuint(f16tof32(w.x >> 16)), asuint(f16tof32(w.y)), asuint(f16tof32(w.y >> 16))); \
+if (kind == {u8}u) r = uint4(asuint(float(w.x & 255u) / 255.0f), asuint(float((w.x >> 8) & 255u) / 255.0f), \
+asuint(float((w.x >> 16) & 255u) / 255.0f), asuint(float(w.x >> 24) / 255.0f)); \
+if (kind == {u1010102}u) r = uint4(asuint(float(w.x & 1023u) / 1023.0f), asuint(float((w.x >> 10) & 1023u) / 1023.0f), \
+asuint(float((w.x >> 20) & 1023u) / 1023.0f), asuint(float(w.x >> 30) / 3.0f)); \
+uint comps = (c >> 4) & 7u; if (comps < 2u) r.y = 0u; if (comps < 3u) r.z = 0u; \
+if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r; }}",
+            raw = FORMAT_KIND_RAW,
+            f16 = FORMAT_KIND_16_FLOAT,
+            u8 = FORMAT_KIND_8_UNORM,
+            u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
+        ),
+    ]
 }
 
 /// `vN = <value>;` as `vN = exec ? (<value>) : vN;`, keeping the line's indentation.
@@ -741,6 +795,11 @@ pub struct Translator {
     pub uav_textures: BTreeSet<(u32, u32)>,
     /// Image dimension of each table UAV texture (MIMG `dim`).
     uav_texture_dims: BTreeMap<(u32, u32), u8>,
+    /// (root parameter, table entry) of buffers read by typed loads (`buffer_load_format_*`).
+    pub typed_buffers: BTreeSet<(u32, u32)>,
+    /// The format-code slot of each typed buffer, in slot order: the pipeline's, when its stages
+    /// share the codes; otherwise this stage's own `typed_buffers`.
+    format_slots: Vec<(u32, u32)>,
     /// Pending uniform prelude for the current compute DPP64 instruction (emitted before the write).
     dpp64_prelude: Vec<String>,
     /// Pending write condition for the current compute DPP64 instruction.
@@ -790,6 +849,8 @@ impl Translator {
             uav_buffers: BTreeSet::new(),
             uav_textures: BTreeSet::new(),
             uav_texture_dims: BTreeMap::new(),
+            typed_buffers: BTreeSet::new(),
+            format_slots: Vec::new(),
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
         }
@@ -2406,6 +2467,87 @@ impl Translator {
         Ok(())
     }
 
+    /// `buffer_load_format_*` from a buffer bound through a descriptor table (#822): the bytes are
+    /// read as the table entry's constant buffer, as raw loads are, and unpacked by the binding's
+    /// format code (see [`FORMAT_KIND_32`] and its neighbours), which also gives the index stride.
+    /// Typed loads through a root buffer or a vertex buffer are refused.
+    fn typed_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let (table, entry) = match self.sprov.get(&rsrc) {
+            Some(Prov::TableDescriptor(table, off)) if off % 32 == 0 => (*table, off / 32),
+            p => {
+                return refuse(format!(
+                    "'{inst}': a typed buffer load through {p:?}; only descriptor-table buffers have a format code (#822)"
+                ));
+            }
+        };
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if !self.typed_buffers.contains(&(table, entry)) && self.typed_buffers.len() >= FORMAT_SLOTS
+        {
+            return refuse(format!(
+                "'{inst}': more than {FORMAT_SLOTS} typed buffers in one shader"
+            ));
+        }
+        // Address = index * stride + voffset + soffset + offset (MUBUF addressing; the stride
+        // comes with the format code).
+        let (index, voffset) = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+            (true, false, Operand::Vgpr { n, count: 1 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                None,
+            ),
+            (false, true, Operand::Vgpr { n, count: 1 }) => (
+                "0u".to_string(),
+                Some(self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?),
+            ),
+            (true, true, Operand::Vgpr { n, count: 2 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                Some(self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?),
+            ),
+            (false, false, Operand::Off) => ("0u".to_string(), None),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let mut terms: Vec<String> = voffset.into_iter().collect();
+        match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => {}
+            Some(op) => terms.push(self.src(&op.clone(), false, false)?),
+        }
+        terms.push(format!("{}u", inst.mods.offset));
+        self.cbs.insert((table, entry));
+        self.typed_buffers.insert((table, entry));
+        let n = res_suffix(table, entry);
+        let t = self.ntmp;
+        let lanes = ["x", "y", "z", "w"];
+        let picks: Vec<String> = (0..usize::from(count))
+            .map(|i| format!("t{t}_{i} = bx_f.{};", lanes[i]))
+            .collect();
+        self.emit(format!(
+            "{{ uint4 bx_f = bx_fmtload{n}({index}, {}); {} }}",
+            terms.join(" + "),
+            picks.join(" ")
+        ));
+        for i in 0..usize::from(count) {
+            let dst = self.dst(&Operand::Vgpr {
+                n: d + i as u16,
+                count: 1,
+            })?;
+            self.emit(format!("{dst} = t{t}_{i};"));
+        }
+        self.tmps.push((t, usize::from(count)));
+        self.ntmp += 1;
+        Ok(())
+    }
+
+    /// The typed buffers in format-code slot order.
+    fn format_slots(&self) -> Vec<(u32, u32)> {
+        if self.format_slots.is_empty() {
+            self.typed_buffers.iter().copied().collect()
+        } else {
+            self.format_slots.clone()
+        }
+    }
+
     fn sop2(&mut self, inst: &Inst, template: &str) -> Result<(), Unsupported> {
         if matches!(inst.ops[0], Operand::Special(s) if s.starts_with("exec")) {
             return refuse(format!("'{inst}'"));
@@ -2741,16 +2883,12 @@ impl Translator {
             "buffer_load_dwordx2" => self.fetch(inst, "R32G32_UINT", false)?,
             "buffer_load_dwordx3" => self.fetch(inst, "R32G32B32_UINT", false)?,
             "buffer_load_dwordx4" => self.fetch(inst, "R32G32B32A32_UINT", false)?,
-            // Typed loads take their data format from the buffer descriptor, which is not known
-            // when translating; reading them as 32-bit floats would be wrong for any other format.
+            // Typed loads take their data format from the buffer descriptor, known only at
+            // submission: a raw read unpacked by a format code (`typed_load`, #822).
             "buffer_load_format_x"
             | "buffer_load_format_xy"
             | "buffer_load_format_xyz"
-            | "buffer_load_format_xyzw" => {
-                return refuse(format!(
-                    "'{inst}': the data format is in the buffer descriptor, not known at translation"
-                ));
-            }
+            | "buffer_load_format_xyzw" => self.typed_load(inst)?,
             "tbuffer_load_format_x"
             | "tbuffer_load_format_xy"
             | "tbuffer_load_format_xyz"
@@ -4128,6 +4266,18 @@ impl Translator {
                 "uint cb{n}_word(uint w) {{ return cb{n}[w >> 2][w & 3]; }}"
             ));
         }
+        let slots = self.format_slots();
+        if !self.typed_buffers.is_empty() {
+            out.push(format!(
+                "cbuffer BXFMT : register(b0, space{FORMAT_SPACE}) {{ uint4 bx_fmt[{}]; }};",
+                FORMAT_SLOTS / 4
+            ));
+        }
+        for &(table, entry) in &self.typed_buffers {
+            let n = res_suffix(table, entry);
+            let k = slots.iter().position(|&s| s == (table, entry)).unwrap_or(0);
+            out.extend(typed_load_helpers(&n, k));
+        }
         for &(table, entry) in &self.textures {
             let n = res_suffix(table, entry);
             let space = 100 + table;
@@ -4419,6 +4569,15 @@ pub fn translate_pair_rooted(
     let mut pt = translator(Stage::Pixel);
     vt.run(vs)?;
     pt.run(ps)?;
+    // The two stages share the pipeline's format codes: one slot per typed buffer of either.
+    let slots: Vec<(u32, u32)> = vt.typed_buffers.union(&pt.typed_buffers).copied().collect();
+    if slots.len() > FORMAT_SLOTS {
+        return refuse(format!(
+            "more than {FORMAT_SLOTS} typed buffers in one pipeline"
+        ));
+    }
+    vt.format_slots = slots.clone();
+    pt.format_slots = slots.clone();
     let (vs_hlsl, params) = build_vs(&vt)?;
     let ps_hlsl = build_ps(&pt, &params)?;
     let mut layout = String::new();
@@ -4452,6 +4611,10 @@ pub fn translate_pair_rooted(
     }
     for &(table, entry) in vt.samplers.union(&pt.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
+    }
+    // Format-code slot k is the k-th `USE FMT` line.
+    for &(table, entry) in &slots {
+        layout.push_str(&format!("USE FMT {table} {entry}\n"));
     }
     // Root descriptors and constants a stage reads, declared at the title's own registers.
     for param in vt.root_uses().union(&pt.root_uses()) {
@@ -4525,6 +4688,9 @@ pub fn translate_compute_rooted(
     }
     for &ut in &ct.uav_textures {
         layout.push_str(&use_line("UAVTEX", ut));
+    }
+    for &(table, entry) in &ct.typed_buffers {
+        layout.push_str(&format!("USE FMT {table} {entry}\n"));
     }
     for param in ct.root_uses() {
         layout.push_str(&format!("USE ROOT {param}\n"));

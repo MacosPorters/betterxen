@@ -71,13 +71,19 @@ struct BxConsoleUse {
 bool bx_console_pipeline_info(BxConsolePipeline* pipeline, ID3D12Device** device, const BxConsoleUse** uses, size_t* count,
                               const char** key);
 
+/* The typed buffers a translated pipeline reads (#822), in format-code slot order (`entry`, `param`;
+   `kind` is unused), and the host root parameter of its format-code constants. False before the
+   pipeline is translated. */
+bool bx_console_pipeline_formats(BxConsolePipeline* pipeline, const BxConsoleUse** formats, size_t* count, UINT* param);
+
 /* console_descriptors.cpp: descriptors the title copies itself. `title_handle` is the title's
    descriptor handle (an address in its descriptor memory). */
 void bx_console_mark_cbv(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc);
 /* As bx_console_mark_cbv, for a constant view whose host fallback lies in `owner`, a resource the
-   shim may release early (bx_console_forget_resource). */
+   shim may release early (bx_console_forget_resource). `typed`: the buffer view the title made, when
+   the constant view stands for one (its format is what typed buffer loads unpack, #822). */
 void bx_console_mark_cbv_of(uint64_t title_handle, uint64_t title_va, const D3D12_CONSTANT_BUFFER_VIEW_DESC& host_desc,
-                            ID3D12Resource* owner);
+                            ID3D12Resource* owner, const D3D12_SHADER_RESOURCE_VIEW_DESC* typed = nullptr);
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc);
 /* `host` null with a description marks a null view, resolved as one: the view the host was given
    instead of one it cannot make (an unordered-access view of a depth-stencil texture). */
@@ -99,6 +105,12 @@ void bx_console_record_dispatch(ID3D12GraphicsCommandList* list, const std::shar
    shader declares at the time of the dispatch: the dispatch is then skipped (logged) rather than
    run on a binding the host leaves undefined. */
 bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline);
+/* At a translated draw (`compute` false) or dispatch: writes the format code of each typed buffer the
+   pipeline reads (#822) to its root constants on `list`, from the views in the tables bound now. A
+   view whose format typed loads do not translate gets code 0 (raw dwords) and is logged once per
+   format. */
+void bx_console_set_buffer_formats(ID3D12GraphicsCommandList* list, const std::shared_ptr<BxConsolePipeline>& pipeline,
+                                   bool compute);
 void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list);
 /* Before `queue` executes `host_lists`: writes the views their translated draws/dispatches use. Texture
    contents copied for those views are uploaded by a list of the shim's own, executed on `queue`
