@@ -750,6 +750,15 @@ bool execute_indirect_from_ring(ID3D12GraphicsCommandList* list, ID3D12CommandSi
     const bool shared = bx_xbox_unified_buffer(arguments, nullptr, nullptr, nullptr) ||
                         (count && bx_xbox_unified_buffer(count, nullptr, nullptr, nullptr));
     if (!shared) return false;
+    // BX_INDIRECT_COPY=0 lets the host read the arguments where they are, to measure the host's own
+    // behaviour for a report upstream (#824). Not for runs: the target build stalls without the copy.
+    static const bool copy = [] {
+        char v[4] = {};
+        const bool off = GetEnvironmentVariableA("BX_INDIRECT_COPY", v, sizeof(v)) > 0 && v[0] == '0';
+        if (off) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "indirect_arguments", "BX_INDIRECT_COPY=0: the host reads arguments in title memory directly");
+        return !off;
+    }();
+    if (!copy) return false;
     const UINT stride = signature_stride(signature);
     if (!stride) return false;
     const uint64_t bytes = static_cast<uint64_t>(stride) * max_commands;

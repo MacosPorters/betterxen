@@ -1,6 +1,6 @@
 # ADR 0011: Unified title memory: a host buffer that is the title's own memory
 
-Status: **Proposed** (2026-12-03); its open points (the graphics layer, the defaults) are settled by [ADR 0012](0012-mullion-replaces-d3dmetal.md). The decision is asked for in #817. The evidence is from local runs on one 16 GB Apple Silicon Mac by the implementer, recorded in [unified-memory-probes.md](../research/unified-memory-probes.md).
+Status: **Accepted** (2026-12-03, with [ADR 0012](0012-mullion-replaces-d3dmetal.md), accepted by the repository owner, which settles its open points: the graphics layer and the defaults; unified title memory is on by default). The decision was asked for in #817. The evidence is from local runs on one 16 GB Apple Silicon Mac by the implementer, recorded in [unified-memory-probes.md](../research/unified-memory-probes.md).
 
 ## Context
 
@@ -15,7 +15,7 @@ The graphics layer BetterXen used until ADR 0012 could not wrap existing memory 
 
 The title's buffers are small and start anywhere: a median of 1 KiB, 2.6 % on a 64 KiB boundary, all on a 16-byte one. And the title maps pool pages to GPU addresses in any order, so a range of addresses is not one stretch of the pool.
 
-## Decision (proposed)
+## Decision
 
 1. **Where the host can wrap memory, a buffer in title memory is that memory.** The host buffer spans the 64 KiB pages the title's range touches (its cover); the title's range starts some bytes into it (its bias); every call that names the buffer to the host with an offset adds the bias. Nothing is copied for such a buffer, at creation or later. A placed buffer has a host buffer of its own. Views of buffer memory and memory bound by address use host buffers kept per memory range, each shared by every view and binding that lies in it and kept until the memory under it changes: a title never says when it has finished with a view, and views of other shapes over the same memory are all valid at once. A view counts whole elements from the start of its buffer, so a kept buffer may start some 16 KiB host pages before the view's page.
 2. **The capability is found by trying, never by a layer's name.** At device creation `d3d12_xs` asks the host for a heap over a block of its own memory and a buffer on it, and checks that the buffer maps to that memory.

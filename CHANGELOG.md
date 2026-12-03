@@ -9,6 +9,12 @@ exact revision and known limitations.
 Guest execution uses original, purpose-built test programs. Commercial Xbox game execution
 remains unsupported.
 
+### Changed
+- **The ladder and the patched-Mullion notice are pages, not pinned issues.**
+  - `docs/ladder.md` holds the current stage, its gate, the latest result and dated status notes, replacing issue #724.
+  - `docs/testing/mullion-patched-build.md` holds the upstream Mullion fixes BetterXen needs (dttdrv/mullion#438, #439) and how to install the patched build, replacing issue #854.
+  - AGENTS.md, the working method and the roadmap point to the ladder page.
+
 ### Removed
 - **D3DMetal is no longer supported; Mullion is the graphics layer (ADR 0012).**
   - **Launcher:** `bx-cli run --backend` no longer accepts `d3dmetal`. `bx-cli preflight` requires a CrossOver bottle Mullion is installed into (`~/Library/Mullion/Bottles/<bottle>/lib/wine`), and `bx-cli doctor` lists them, in place of the `D3DMetal.framework` check.
@@ -27,6 +33,9 @@ remains unsupported.
   - Corpus, translation only: PS 2,470 to 2,485 of 3,297; mesh (amplification files) 0 to 48 of 1,569. VS is unchanged. Every remaining mesh refusal is a root CBV descriptor built from SGPRs, which needs the title's root signature.
   - `d3d12_xs`: every shader-visible CBV/SRV/UAV host heap gets 131,200 descriptors past the title's, an array-slice ring, and `GetDesc` reports the title's count. `widen()` no longer aliases arrays onto the title table. It appends one root table per title table (first 8, while root space lasts). Each draw or dispatch gets a slice per indexed table, bound when recorded and filled at submission. A slice holds metadata, then each entry as a texture or a null texture, and as a raw buffer or a null buffer. Slices start at multiples of 8, so a ring slot only ever holds its own kind of view. A buffer entry is read from a copy of its title memory (up to 64 KiB each, 8 MiB per submission), otherwise from its host buffer. `BX_TEXTURE_ARRAYS=0` turns all of it off.
   - Tests: `test_d3d12_console_computed_descriptors` covers texture reads of a texture, a CBV, a UAV, an empty entry and indices past the table. It also covers typed, raw and scalar loads of R32_FLOAT, R16G16B16A16_FLOAT, R8G8B8A8_UNORM and R10G10B10A2_UNORM buffer views and of a CBV at computed entries, plus `GetDesc`. Translator unit tests cover the buffer arrays and the branch provenance.
+- **`test_d3d12_unified_indirect` case 3: indirect arguments written through a second buffer at the same title address.** An aliasing barrier separates the write from the indirect read.
+  - **Strict mode:** with `BX_TEST_ALIAS_VISIBLE=1` it requires the arguments written through the other buffer. That needs a host with dttdrv/mullion#438 and the shim's barriers from #842; without it, the test prints a note.
+  - **Measurement switch:** `BX_INDIRECT_COPY=0` turns off the shim's copy of indirect arguments.
 - **Console mesh-shader pipelines with no pixel shader (depth-only passes) are translated and drawn.**
   - What it fixed: the shim refused them as "a mesh shader without a pixel shader". In a title run that refused at least 2,048 pipelines and skipped at least 131,072 `DispatchMesh` calls.
   - `gfx10-translate`: `translate_mesh_pair_rooted` takes `Option<&[Inst]>` for the pixel shader.
