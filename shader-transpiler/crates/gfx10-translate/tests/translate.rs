@@ -1540,8 +1540,9 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
 
 /// Descriptor indexing: an 8-dword texture descriptor loaded from a root table at a byte offset the
 /// shader computes (`s_load_dwordx8 s[12:19], s[8:9], s10`) is entry `s10 / 32` of that table (a
-/// console CBV/SRV/UAV descriptor is 32 bytes), read from an unbounded texture array over the
-/// table and named in a `USE TEXARR` layout line. Encodings from llvm-mc (gfx1030).
+/// console CBV/SRV/UAV descriptor is 32 bytes), read from the texture slots (2 + 2e) of the
+/// table's array slice, with the entry clamped to the slice's trailing null entry, and named in a
+/// `USE TEXARR` layout line. Encodings from llvm-mc (gfx1030).
 #[test]
 fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
     let root = RootLayout {
@@ -1579,15 +1580,91 @@ fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
     let h = &t.cs_hlsl;
     for expected in [
         "Texture2D<float4> texarr0_2d[] : register(t0, space400);",
+        "ByteAddressBuffer bxarrmeta0 : register(t0, space700);",
+        "uint bx_arre0(uint i) { uint n = bxarrmeta0.Load(0u); return min(i, n); }",
         "s12 = s10 >> 5;",
-        "texarr0_2d[s12].Load(",
+        "texarr0_2d[bx_arre0(s12) * 2u].Load(",
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
     assert!(t.layout.contains("USE TEXARR 0 1\n"), "{}", t.layout);
-    // The same load into 4 dwords stays a descriptor of unknown origin (a sampler or buffer).
+    assert!(!t.layout.contains("USE BUFARR"), "{}", t.layout);
+    // The same load into 4 dwords, never read, is no error (a sampler or buffer descriptor).
     let err = refusal(Stage::Pixel, "f4080304 14000000 bf810000");
     assert_eq!(err, None);
+}
+
+/// Descriptor indexing of buffers (#822): a 4-dword buffer descriptor loaded from a root table at a
+/// byte offset the shader computes (`s_load_dwordx4 s[20:23], s[24:25], s11`) is entry `s11 / 32`.
+/// A typed load (`buffer_load_format_xyzw`, idxen) unpacks element v3 by the entry's format code; a
+/// raw load (`buffer_load_dword`, offen) and a scalar load (`s_buffer_load_dword`) read its bytes;
+/// all three through the buffer slots (3 + 2e) of the table's array slice, whose metadata holds each
+/// entry's format code and stride. The same program reads a texture at another computed entry.
+/// Encodings from llvm-mc (gfx1030); it is the program of test_d3d12_console_computed_descriptors.
+#[test]
+fn buffers_at_computed_table_entries_are_read_from_an_array() {
+    let root = RootLayout {
+        parameters: vec![
+            RootParameter {
+                kind: RootKind::Table,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Constants,
+                values: 3,
+                register: 0,
+                space: 0,
+            },
+            RootParameter {
+                kind: RootKind::Uav,
+                values: 0,
+                register: 0,
+                space: 0,
+            },
+        ],
+        memory_based: false,
+    };
+    let cs = decode(&words(
+        "be980304 be990380 8f0a8505 8f0b8506 f40c030c 14000000 f408050c 16000000 7e020280 7e040280 \
+         7e060207 7e1a0280 bf8cc07f f0001f08 00030401 e00c2000 80050803 e0301000 80050c0d f420068a \
+         fa000000 be9c0308 be9d0309 be9e03c1 be9f03ff 31014fac bf8c0070 7e1c021a e0781000 8007040d \
+         e0781010 8007080d e0701020 80070c0d e0701024 80070e0d bf810000",
+    ))
+    .unwrap();
+    let t = translate_compute_rooted(&cs, [1, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    for expected in [
+        "ByteAddressBuffer bxbufarr0[] : register(t0, space600);",
+        "ByteAddressBuffer bxarrmeta0 : register(t0, space700);",
+        "s20 = s11 >> 5;",
+        "s12 = s10 >> 5;",
+        // Buffer slot 3 + 2e is element 2e + 1 of the array, which starts at slot 2.
+        "bxbufarr0[bx_arre0(i) * 2u + 1u].Load(a & ~3u)",
+        // Entry e's format code and stride: metadata words 1 + 2e and 2 + 2e.
+        "bxarrmeta0.Load(4u + 8u * bx_arre0(i))",
+        "bxarrmeta0.Load(8u + 8u * bx_arre0(i))",
+        "bx_arrfmt0(s20, (v3), (0u))",
+        "bx_arrb0(s20, (0u) * bx_arrstride0(s20) + (v13 + 0u) + 0u)",
+        "s26 = bx_arrw0(s20, ((0u) & ~3u) + 0u);",
+        "texarr0_2d[bx_arre0(s12) * 2u].Load(",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    assert!(t.layout.contains("USE TEXARR 0 1\n"), "{}", t.layout);
+    assert!(t.layout.contains("USE BUFARR 0\n"), "{}", t.layout);
+    // A store through a buffer at a computed entry is not translated (no UAV arrays).
+    // s_load_dwordx4 s[20:23], s[8:9], s11; v_mov_b32 v13, 0; buffer_store_dword v13, v13, s[20:23], 0 offen
+    let err = refusal(
+        Stage::Compute,
+        "f4080504 16000000 7e1a0280 e0701000 80050d0d bf810000",
+    );
+    assert!(
+        err.as_deref()
+            .is_some_and(|e| e.contains("buffer_store_dword")),
+        "{err:?}"
+    );
 }
 
 /// Pixel shader outputs (RDNA 2 ISA, "EXP Fields": target 0-7 is MRT 0..7, 8 is Z, 9 the null
@@ -1947,4 +2024,22 @@ fn compute_saveexec_writes_only_the_waves_at_its_block() {
         "{h}"
     );
     assert!(!h.contains("  m12 = old_exec;"), "{h}");
+}
+
+/// Register provenance across branches: code that only a forward branch reaches (the code before
+/// it ends in `s_branch`) runs with the registers the branch left, not with those of the code before
+/// it. Here s[20:21] holds the table pointer where the branch is taken and 7 on the path that jumps
+/// past the load, so the load reads a table descriptor. Encodings from llvm-mc (gfx1030):
+///   s_mov_b32 s20, s4; s_mov_b32 s21, 0; s_cmp_eq_u32 s5, 0; s_cbranch_scc0 L;
+///   s_mov_b32 s20, 7; s_branch E;
+///   L: s_load_dwordx4 s[12:15], s[20:21], 0x0; s_waitcnt lgkmcnt(0);
+///   buffer_load_format_x v1, v0, s[12:15], 0 idxen; E: s_endpgm
+#[test]
+fn code_reached_only_by_a_branch_keeps_the_branch_provenance() {
+    let err = refusal(
+        Stage::Compute,
+        "be940304 be950380 bf068005 bf840002 be940387 bf820005 f408030a fa000000 bf8cc07f e0002000 \
+         80030100 bf810000",
+    );
+    assert_eq!(err, None);
 }

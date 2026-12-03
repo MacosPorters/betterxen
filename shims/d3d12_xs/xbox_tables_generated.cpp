@@ -714,10 +714,6 @@ static HRESULT STDMETHODCALLTYPE x_DescriptorHeap_6(void* self, const WCHAR * a0
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDescriptorHeap", "SetName", hr);
     return hr;
 }
-static D3D12_DESCRIPTOR_HEAP_DESC* STDMETHODCALLTYPE x_DescriptorHeap_8(void* self, D3D12_DESCRIPTOR_HEAP_DESC * a0) {
-    BX_D3D_TRACE("XboxDescriptorHeap", "GetDesc");
-    return bx_xbox_host<ID3D12DescriptorHeap>(self)->GetDesc(a0);
-}
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_DescriptorHeap_11(void*) { BX_VTABLE_STUB_LOG("XboxDescriptorHeap", 11u, "GetSamplerBorderColorTableX"); return 0; }
 
@@ -730,7 +726,7 @@ const void* const kDescriptorHeapTable[] = {
     reinterpret_cast<const void*>(&x_DescriptorHeap_5),
     reinterpret_cast<const void*>(&x_DescriptorHeap_6),
     reinterpret_cast<const void*>(&bx_xbox_get_device),
-    reinterpret_cast<const void*>(&x_DescriptorHeap_8),
+    reinterpret_cast<const void*>(&bx_xbox_heap_get_desc),
     reinterpret_cast<const void*>(&bx_xbox_heap_cpu_start),
     reinterpret_cast<const void*>(&bx_xbox_heap_gpu_start),
     reinterpret_cast<const void*>(&x_DescriptorHeap_11),
@@ -743,7 +739,7 @@ const IID kDescriptorHeapIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12DescriptorHeap: 12 slots (5 forwarded, 6 shared, 1 stubs); hosted on ID3D12DescriptorHeap. */
+/* ID3D12DescriptorHeap: 12 slots (4 forwarded, 7 shared, 1 stubs); hosted on ID3D12DescriptorHeap. */
 const IID kHostDescriptorHeap = __uuidof(ID3D12DescriptorHeap);
 
 static HRESULT STDMETHODCALLTYPE x_RootSignature_3(void* self, REFGUID a0, UINT * a1, void * a2) {

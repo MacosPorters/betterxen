@@ -66,6 +66,9 @@ enum Prov {
     /// A texture descriptor at an index computed by the shader in root parameter `.0`'s table;
     /// SGPR `.1` holds the entry index (descriptor indexing).
     TextureAt(u32, u16),
+    /// A four-dword buffer descriptor at an index computed by the shader in root parameter `.0`'s
+    /// table; SGPR `.1` holds the entry index. Read through [`BUFFER_ARRAY_SPACE`].
+    BufferAt(u32, u16),
     CbWord(u32, u32, u32),
     /// Root value `.0` (a 32-bit value of the packed root arguments), read from memory.
     Root(u32),
@@ -196,13 +199,33 @@ pub const FORMAT_SPACE: u32 = 300;
 /// Typed bindings one pipeline may read: the root constants `d3d12_xs` appends.
 pub const FORMAT_SLOTS: usize = 8;
 
-/// Descriptor indexing: a texture whose table entry the shader computes is read from an unbounded
-/// array over root parameter i's whole table: `Texture2D<float4> texarr{i}_2d[] : register(t0,
-/// space TEXTURE_ARRAY_SPACE_2D + i)`, and `Texture2DArray` in space TEXTURE_ARRAY_SPACE_2D_ARRAY +
-/// i. Named in a `USE TEXARR <root parameter> <dim>` layout line (dim as the MIMG field: 1 2D,
-/// 5 2D array); `d3d12_xs` aliases those spaces to the table.
+/// Descriptor indexing: a descriptor the shader loads from a table entry it computes. `d3d12_xs`
+/// gives each such table of a draw or dispatch its own run of host descriptors (an "array slice"),
+/// bound through a root table it appends for root parameter i, and fills it at submission:
+///
+/// * slot 1: the slice's metadata, `ByteAddressBuffer bxarrmeta{i} : register(t0, space
+///   ARRAY_META_SPACE + i)`. Word 0 is the number of entries of the table the slice holds (n);
+///   words 1 + 2e and 2 + 2e are entry e's format code (as [`FORMAT_KIND_32`] and its neighbours, 0
+///   when it is not a typed buffer view) and its element stride in bytes (slot 0 is unused);
+/// * slot 2 + 2e: entry e as a texture, or a null texture view when it holds no texture;
+/// * slot 3 + 2e: entry e as a raw buffer, or a null buffer view when it holds no buffer.
+///
+/// Even slots of a ring only ever hold texture views and odd ones buffer views, whichever slice
+/// they belong to at the moment.
+///
+/// Textures are read from `Texture2D<float4> texarr{i}_2d[] : register(t0, space
+/// TEXTURE_ARRAY_SPACE_2D + i)` (and `Texture2DArray` in TEXTURE_ARRAY_SPACE_2D_ARRAY + i), buffers
+/// from `ByteAddressBuffer bxbufarr{i}[] : register(t0, space BUFFER_ARRAY_SPACE + i)`, all three
+/// starting at slot 2. The slice holds n + 1 entries, the last always null, and a computed index
+/// is clamped to n: a shader never reads past the slice, an index past the table reads 0, and a
+/// slot only ever holds its own kind of view or a null one, so an entry that holds another kind of
+/// view (a constant buffer read as a texture) or none reads 0. Named in `USE TEXARR
+/// <root parameter> <dim>` (dim as the MIMG field: 1 2D, 5 2D array) and `USE BUFARR <root
+/// parameter>` layout lines.
 pub const TEXTURE_ARRAY_SPACE_2D: u32 = 400;
 pub const TEXTURE_ARRAY_SPACE_2D_ARRAY: u32 = 500;
+pub const BUFFER_ARRAY_SPACE: u32 = 600;
+pub const ARRAY_META_SPACE: u32 = 700;
 
 /// tbuffer formats with a host input format: (buffer format, DXGI name, components, float).
 const TBUF_FORMATS: &[(&str, &str, usize, bool)] = &[
@@ -399,9 +422,20 @@ fn typed_load_helpers(n: &str, k: usize) -> Vec<String> {
 return s == 0u ? lo : ((lo >> s) | (cb{n}_word((a >> 2) + 1u) << (32u - s))); }}"
         ),
         format!(
-            "uint4 bx_fmtload{n}(uint index, uint offset) {{ uint c = {code}; uint kind = c & 15u; \
+            "uint4 bx_fmtload{n}(uint index, uint offset) {{ uint c = {code}; {} }}",
+            unpack_body(&format!("bx_cbw{n}("))
+        ),
+    ]
+}
+
+/// The body of a typed load's unpack, after `uint c` (the format code) is set: reads the element
+/// at `index` (stride from the code) plus `offset` through `read` (a call prefix taking a byte
+/// address and a closing parenthesis) and returns it as the console instruction does.
+fn unpack_body(read: &str) -> String {
+    format!(
+        "uint kind = c & 15u; \
 uint a = index * ((c >> 8) & 255u) + offset; \
-uint4 w = uint4(bx_cbw{n}(a), bx_cbw{n}(a + 4u), bx_cbw{n}(a + 8u), bx_cbw{n}(a + 12u)); \
+uint4 w = uint4({read}a), {read}a + 4u), {read}a + 8u), {read}a + 12u)); \
 if (kind == {raw}u) return w; uint4 r = w; \
 if (kind == {f16}u) r = uint4(asuint(f16tof32(w.x)), asuint(f16tof32(w.x >> 16)), asuint(f16tof32(w.y)), asuint(f16tof32(w.y >> 16))); \
 if (kind == {u8}u) r = uint4(asuint(float(w.x & 255u) / 255.0f), asuint(float((w.x >> 8) & 255u) / 255.0f), \
@@ -409,13 +443,49 @@ asuint(float((w.x >> 16) & 255u) / 255.0f), asuint(float(w.x >> 24) / 255.0f)); 
 if (kind == {u1010102}u) r = uint4(asuint(float(w.x & 1023u) / 1023.0f), asuint(float((w.x >> 10) & 1023u) / 1023.0f), \
 asuint(float((w.x >> 20) & 1023u) / 1023.0f), asuint(float(w.x >> 30) / 3.0f)); \
 uint comps = (c >> 4) & 7u; if (comps < 2u) r.y = 0u; if (comps < 3u) r.z = 0u; \
-if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r; }}",
-            raw = FORMAT_KIND_RAW,
-            f16 = FORMAT_KIND_16_FLOAT,
-            u8 = FORMAT_KIND_8_UNORM,
-            u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
+if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r;",
+        raw = FORMAT_KIND_RAW,
+        f16 = FORMAT_KIND_16_FLOAT,
+        u8 = FORMAT_KIND_8_UNORM,
+        u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
+    )
+}
+
+/// HLSL for the array slice of root parameter `t`'s table (see [`ARRAY_META_SPACE`]): the clamped
+/// entry (`bx_arre{t}`) and, with `buffers`, the buffer array and its reads: an aligned dword
+/// (`bx_arrw{t}`), a dword at any byte address (`bx_arrb{t}`), the entry's stride
+/// (`bx_arrstride{t}`) and a typed element (`bx_arrfmt{t}(entry, index, byte offset)`).
+fn array_helpers(t: u32, buffers: bool) -> Vec<String> {
+    let mut out = vec![
+        format!(
+            "ByteAddressBuffer bxarrmeta{t} : register(t0, space{});",
+            ARRAY_META_SPACE + t
         ),
-    ]
+        format!("uint bx_arre{t}(uint i) {{ uint n = bxarrmeta{t}.Load(0u); return min(i, n); }}"),
+    ];
+    if buffers {
+        out.extend([
+            format!(
+                "ByteAddressBuffer bxbufarr{t}[] : register(t0, space{});",
+                BUFFER_ARRAY_SPACE + t
+            ),
+            format!(
+                "uint bx_arrw{t}(uint i, uint a) {{ return bxbufarr{t}[bx_arre{t}(i) * 2u + 1u].Load(a & ~3u); }}"
+            ),
+            format!(
+                "uint bx_arrb{t}(uint i, uint a) {{ uint lo = bx_arrw{t}(i, a); uint s = (a & 3u) * 8u; \
+return s == 0u ? lo : ((lo >> s) | (bx_arrw{t}(i, a + 4u) << (32u - s))); }}"
+            ),
+            format!(
+                "uint bx_arrstride{t}(uint i) {{ return bxarrmeta{t}.Load(8u + 8u * bx_arre{t}(i)); }}"
+            ),
+            format!(
+                "uint4 bx_arrfmt{t}(uint i, uint index, uint offset) {{ uint c = bxarrmeta{t}.Load(4u + 8u * bx_arre{t}(i)); {} }}",
+                unpack_body(&format!("bx_arrb{t}(i, "))
+            ),
+        ]);
+    }
+    out
 }
 
 /// `vN = <value>;` as `vN = exec ? (<value>) : vN;`, keeping the line's indentation.
@@ -815,6 +885,8 @@ pub struct Translator {
     texture_dims: BTreeMap<(u32, u32), u8>,
     /// (root parameter, MIMG dim) of every texture array read by a computed index.
     pub texture_arrays: BTreeSet<(u32, u8)>,
+    /// Root parameters whose tables the shader reads buffers from at computed entries.
+    pub buffer_arrays: BTreeSet<u32>,
     pub inputs: Vec<InputElement>,
     pub attrs: BTreeSet<u32>,
     exports: BTreeMap<String, Vec<String>>,
@@ -904,6 +976,7 @@ impl Translator {
             samplers: BTreeSet::new(),
             texture_dims: BTreeMap::new(),
             texture_arrays: BTreeSet::new(),
+            buffer_arrays: BTreeSet::new(),
             inputs: Vec::new(),
             attrs: BTreeSet::new(),
             exports: BTreeMap::new(),
@@ -1384,9 +1457,16 @@ impl Translator {
         let body = std::mem::take(&mut self.lines);
         let mut blocks: Vec<(usize, Vec<String>)> = Vec::new();
         let mut open = false;
+        // Register provenance is followed in program order. A block that only forward branches
+        // reach (the code before it ends in s_branch or s_endpgm) starts with the provenance those
+        // branches carried, where they agree, rather than with that of the code before it.
+        let mut carried: HashMap<usize, HashMap<u16, Prov>> = HashMap::new();
         for (k, inst) in insts.iter().enumerate() {
             let next = insts.get(k + 1).map(|i| i.at);
             if starts.contains(&inst.at) {
+                if !open && let Some(prov) = carried.remove(&inst.at) {
+                    self.sprov = prov;
+                }
                 self.vconst.clear();
                 if open {
                     self.lines.push(format!("    blk = {}u;", inst.at));
@@ -1398,6 +1478,15 @@ impl Translator {
             }
             if !open {
                 continue; // unreachable code after an unconditional branch or s_endpgm
+            }
+            if let Some(t) = branch_target(inst)
+                && t > inst.at
+            {
+                let prov = self.sprov.clone();
+                carried
+                    .entry(t)
+                    .and_modify(|c| c.retain(|r, p| prov.get(r) == Some(p)))
+                    .or_insert(prov);
             }
             let next_word = next.map_or_else(|| "0xffffffffu".to_string(), |n| format!("{n}u"));
             match inst.name {
@@ -2363,9 +2452,30 @@ impl Translator {
         let off = match inst.ops[2] {
             Operand::Imm(off) => off as u32,
             Operand::Special("null") => 0, // no offset
-            // A computed descriptor index. A 4-dword descriptor is kept as before (unknown
-            // origin; an error only if it is later read as a constant buffer). An 8-dword one is
-            // an indexed texture array, not modelled.
+            // A 4-dword buffer descriptor at a computed entry of a root table (32 bytes each): the
+            // entry index is kept in the first destination register. Read as a sampler, it is the
+            // fallback sampler, as a descriptor of unknown origin is.
+            Operand::Sgpr { n, count: 1 }
+                if ndw == 4 && inst.mods.offset % 32 == 0 && matches!(table, TableRef::Root(_)) =>
+            {
+                let TableRef::Root(k) = table else {
+                    unreachable!("matched above")
+                };
+                self.used_s.insert(n);
+                self.used_s.insert(d);
+                let at = if inst.mods.offset != 0 {
+                    format!("(s{n} + {}u)", inst.mods.offset)
+                } else {
+                    format!("s{n}")
+                };
+                self.emit(format!("s{d} = {at} >> 5;"));
+                for i in 0..ndw {
+                    self.sprov.insert(d + i, Prov::BufferAt(k, d));
+                }
+                return Ok(());
+            }
+            // Any other computed 4-dword descriptor is kept as before (unknown origin; an error
+            // only if it is later read as a buffer).
             _ if ndw == 4 => {
                 for i in 0..ndw {
                     self.sprov.insert(d + i, Prov::Smp(inst.ops[1].to_string()));
@@ -2436,6 +2546,30 @@ impl Translator {
                 self.sprov.insert(reg, Prov::Unknown);
                 self.used_s.insert(reg);
                 self.emit(format!("s{reg} = {word};"));
+            }
+            return Ok(());
+        }
+        if let Some(&Prov::BufferAt(table, index)) = self.sprov.get(&desc) {
+            // A buffer at a computed table entry: dwords of its slot in the buffer array.
+            let at = match inst.ops[2] {
+                Operand::Imm(off) => format!("{}u", off as u32),
+                Operand::Special("null") => "0u".to_string(),
+                Operand::Sgpr { n, count: 1 } => {
+                    self.used_s.insert(n);
+                    format!("(s{n} + {}u)", inst.mods.offset)
+                }
+                _ => return refuse(format!("register offset in '{inst}'")),
+            };
+            self.buffer_arrays.insert(table);
+            self.used_s.insert(index);
+            for i in 0..ndw {
+                let reg = d + i as u16;
+                self.sprov.insert(reg, Prov::Unknown);
+                self.used_s.insert(reg);
+                self.emit(format!(
+                    "s{reg} = bx_arrw{table}(s{index}, (({at}) & ~3u) + {}u);",
+                    4 * i
+                ));
             }
             return Ok(());
         }
@@ -2555,6 +2689,28 @@ impl Translator {
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if let Some(Prov::BufferAt(table, index)) = self.sprov.get(&rsrc).cloned() {
+            // A buffer at a computed table entry: raw dwords of its slot in the buffer array,
+            // element `index` of the stride its view gives (MUBUF addressing).
+            let (element, at) = self.array_buffer_addr(inst, table, index, scalar_expr)?;
+            let t = self.ntmp;
+            for i in 0..usize::from(count) {
+                self.emit(format!(
+                    "t{t}_{i} = bx_arrb{table}(s{index}, {element} * bx_arrstride{table}(s{index}) + {at} + {}u);",
+                    4 * i
+                ));
+            }
+            for i in 0..usize::from(count) {
+                let dst = self.dst(&Operand::Vgpr {
+                    n: d + i as u16,
+                    count: 1,
+                })?;
+                self.emit(format!("{dst} = t{t}_{i};"));
+            }
+            self.tmps.push((t, usize::from(count)));
+            self.ntmp += 1;
+            return Ok(());
+        }
         if let Some(Prov::TableDescriptor(table, off)) = self.sprov.get(&rsrc).cloned() {
             let cb = off / 32;
             // A load from a buffer bound through a root table: element i is 16 bytes.
@@ -2661,12 +2817,77 @@ impl Translator {
         Ok(())
     }
 
+    /// The element index and the byte offset (voffset + soffset + imm) of a MUBUF access to a
+    /// buffer at a computed entry of root parameter `table`'s table, whose index is in SGPR `index`.
+    /// Marks the table's buffer array used.
+    fn array_buffer_addr(
+        &mut self,
+        inst: &Inst,
+        table: u32,
+        index: u16,
+        scalar_expr: Option<String>,
+    ) -> Result<(String, String), Unsupported> {
+        let (element, voffset) = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+            (true, false, Operand::Vgpr { n, count: 1 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                None,
+            ),
+            (false, true, Operand::Vgpr { n, count: 1 }) => (
+                "0u".to_string(),
+                Some(self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?),
+            ),
+            (true, true, Operand::Vgpr { n, count: 2 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                Some(self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?),
+            ),
+            (false, false, Operand::Off) => ("0u".to_string(), None),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let mut terms: Vec<String> = voffset.into_iter().collect();
+        terms.extend(scalar_expr);
+        terms.push(format!("{}u", inst.mods.offset));
+        self.buffer_arrays.insert(table);
+        self.used_s.insert(index);
+        Ok((format!("({element})"), format!("({})", terms.join(" + "))))
+    }
+
     /// `buffer_load_format_*` from a buffer bound through a descriptor table (#822): the bytes are
     /// read as the table entry's constant buffer, as raw loads are, and unpacked by the binding's
     /// format code (see [`FORMAT_KIND_32`] and its neighbours), which also gives the index stride.
     /// Typed loads through a root buffer or a vertex buffer are refused.
     fn typed_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        if let Some(&Prov::BufferAt(table, index)) = self.sprov.get(&rsrc) {
+            // A typed buffer at a computed table entry: unpacked by the entry's format code, which
+            // the array slice's metadata holds.
+            let (d, count) = inst.ops[0]
+                .vgpr()
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+            let scalar_expr = match inst.ops.get(3) {
+                None | Some(Operand::Int(0)) => None,
+                Some(op) => Some(self.src(&op.clone(), false, false)?),
+            };
+            let (element, at) = self.array_buffer_addr(inst, table, index, scalar_expr)?;
+            let t = self.ntmp;
+            let lanes = ["x", "y", "z", "w"];
+            let picks: Vec<String> = (0..usize::from(count))
+                .map(|i| format!("t{t}_{i} = bx_f.{};", lanes[i]))
+                .collect();
+            self.emit(format!(
+                "{{ uint4 bx_f = bx_arrfmt{table}(s{index}, {element}, {at}); {} }}",
+                picks.join(" ")
+            ));
+            for i in 0..usize::from(count) {
+                let dst = self.dst(&Operand::Vgpr {
+                    n: d + i as u16,
+                    count: 1,
+                })?;
+                self.emit(format!("{dst} = t{t}_{i};"));
+            }
+            self.tmps.push((t, usize::from(count)));
+            self.ntmp += 1;
+            return Ok(());
+        }
         let (table, entry) = match self.sprov.get(&rsrc) {
             Some(Prov::TableDescriptor(table, off)) if off % 32 == 0 => (*table, off / 32),
             p => {
@@ -4358,7 +4579,7 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
                 };
                 self.texture_arrays.insert((table, inst.mods.dim));
                 self.used_s.insert(index);
-                return Ok(format!("arr{table}_{tag}[s{index}]"));
+                return Ok(format!("arr{table}_{tag}[bx_arre{table}(s{index}) * 2u]"));
             }
             other => return refuse(format!("image read through {other:?} in '{inst}'")),
         };
@@ -4723,6 +4944,11 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             out.push(format!(
                 "{kind}<float4> texarr{table}_{tag}[] : register(t0, space{space});"
             ));
+        }
+        let mut sliced: BTreeSet<u32> = self.texture_arrays.iter().map(|&(t, _)| t).collect();
+        sliced.extend(self.buffer_arrays.iter().copied());
+        for t in sliced {
+            out.extend(array_helpers(t, self.buffer_arrays.contains(&t)));
         }
         for &(table, entry) in &self.uav_buffers {
             let n = res_suffix(table, entry);
@@ -5103,6 +5329,9 @@ pub fn translate_pair_rooted(
     for &(table, dim) in vt.texture_arrays.union(&pt.texture_arrays) {
         layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
     }
+    for table in vt.buffer_arrays.union(&pt.buffer_arrays) {
+        layout.push_str(&format!("USE BUFARR {table}\n"));
+    }
     // Format-code slot k is the k-th `USE FMT` line.
     for &(table, entry) in &slots {
         layout.push_str(&format!("USE FMT {table} {entry}\n"));
@@ -5268,6 +5497,13 @@ fn use_lines(stages: &[&Translator]) -> String {
     for (table, dim) in arrays {
         layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
     }
+    let buffer_arrays: BTreeSet<u32> = stages
+        .iter()
+        .flat_map(|t| t.buffer_arrays.iter().copied())
+        .collect();
+    for table in buffer_arrays {
+        layout.push_str(&format!("USE BUFARR {table}\n"));
+    }
     for ub in union(|t| &t.uav_buffers) {
         layout.push_str(&use_line("UAVBUF", ub));
     }
@@ -5379,6 +5615,9 @@ pub fn translate_compute_rooted(
     }
     for &(table, dim) in &ct.texture_arrays {
         layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
+    }
+    for &table in &ct.buffer_arrays {
+        layout.push_str(&format!("USE BUFARR {table}\n"));
     }
     for &(table, entry) in &ct.typed_buffers {
         layout.push_str(&format!("USE FMT {table} {entry}\n"));

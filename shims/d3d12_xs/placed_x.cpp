@@ -1518,7 +1518,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
         }
     }
     const uint64_t offset = pc.Buffer.FirstElement * element;
-    uint64_t bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
+    const uint64_t view_bytes = static_cast<uint64_t>(pc.Buffer.NumElements) * element;
+    uint64_t bytes = view_bytes;
     if (bytes > D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16) bytes = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
     D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
     cbv.BufferLocation = resource->GetGPUVirtualAddress() + bias + offset;
@@ -1526,7 +1527,7 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
     // The fallback lies in the view's buffer, which is released when the title replaces it (a copy)
     // or the memory under it changes (a shared one); the marker is told (bx_console_forget_resource).
     // The title's view rides along: typed buffer loads unpack by its format (#822).
-    if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource, &pc);
+    if (bytes) bx_console_mark_cbv_of(dest.ptr, view_location(xbox_desc) + offset, cbv, resource, &pc, view_bytes);
 }
 
 void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_uav_x(void* self, const D3D12_RESOURCE_DESC* resource_desc,
