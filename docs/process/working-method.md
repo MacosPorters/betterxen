@@ -1,6 +1,6 @@
 # Working Method: Run, Fix, Pull Request
 
-**Status: in effect since 2026-11-29** (#662), together with [AGENTS.md §0](../../AGENTS.md). The pinned ladder issue is #663.
+**Status: in effect since 2026-11-29** (#662), together with [AGENTS.md §0](../../AGENTS.md). The ladder is [docs/ladder.md](../ladder.md) (it was the pinned issue #663, then #724).
 
 BetterXen is built by collaborators who each have the project-authorized target build, the GDK and the target build's Ghidra results, and who work by pointing a coding agent at this repository and saying **"work"**. This document answers one question for an agent that has just been told to work: *what is the single most useful thing to do now, and how do I do it without colliding with the other agents?*
 
@@ -44,7 +44,7 @@ The [roadmap](../roadmap.md) is a ladder of stages the target build reaches: **B
 | --- | --- |
 | A blocker someone is fixing | An open pull request titled with its signature (a draft while in progress) |
 | A blocker someone found and could not finish | A **handoff issue** (label `handoff`, plus `stage: <name>`) |
-| The current stage and its latest gate result | The pinned **ladder issue** (label `ladder`) |
+| The current stage and its latest gate result | [docs/ladder.md](../ladder.md) |
 | What needs a person | Label `needs-human` |
 | Rules | AGENTS.md and this document, changed by pull request |
 
@@ -74,7 +74,7 @@ AGENTS.md §0 has the binding version. In short, in strict order:
 3. **Then review.** The oldest open, non-draft pull request from *another* person that has no current review. Merge it if it is approved, green and not your person's. Review comes before new work because unreviewed work is worth nothing to the next run.
 4. **Then a handoff issue** of the current stage that no pull request covers.
 5. **Then run the build** and fix the first thing it stops on that no open pull request covers.
-6. **If the run stops on nothing,** make the stage's ten-run gate check and post it on the ladder issue with `needs-human`.
+6. **If the run stops on nothing,** make the stage's ten-run gate check and record it in [docs/ladder.md](../ladder.md) by pull request; if it passes, label that pull request `needs-human`.
 
 An agent stops and labels `needs-human` whenever it meets a decision that is not its to make: a decision gate, a licence or provenance question, a rule change, or two sources of truth that disagree.
 

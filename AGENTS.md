@@ -69,11 +69,11 @@ Take the first that applies.
    ```sh
    gh issue list --repo MacosPorters/betterxen --state open --label handoff --label "stage: <current>" --json number,title,labels
    ```
-   A handoff is something a collaborator found and could not finish. The current stage is named on the pinned issue labelled `ladder`. Take the lowest-numbered one that no open pull request mentions, and follow Step 3.
+   A handoff is something a collaborator found and could not finish. The current stage is named in [docs/ladder.md](docs/ladder.md). Take the lowest-numbered one that no open pull request mentions, and follow Step 3.
 
 4. **Run the target build and fix the first thing it stops on.** Run it under the [run protocol](docs/process/working-method.md#run-protocol) and read `bx-cli report`. Take the first signature in the report that no open pull request is titled with or mentions, and follow Step 3. A blocker you can see and fix needs **no issue**: the pull request is the record.
 
-5. **The run stops on nothing.** Make the stage's gate check (ten runs). If it passes, post the result on the ladder issue and label it `needs-human`; a person confirms the stage change. Then stop.
+5. **The run stops on nothing.** Make the stage's gate check (ten runs). Record the result in [docs/ladder.md](docs/ladder.md) by pull request; if it passes, label that pull request `needs-human`, and a person confirms the stage change. Then stop.
 
 **Stop and label `needs-human`** whenever the next step is a decision that is not yours: a decision gate, a licence or provenance question, sources of truth that disagree, or a rule change.
 

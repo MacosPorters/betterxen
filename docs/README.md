@@ -4,6 +4,8 @@
 
 - [Project README](../README.md) — Overview, quick start, `bx-cli` commands, and verified scope.
 - [Roadmap](roadmap.md) — Single authoritative plan: the foundation milestones (M0–M2) and the stages the target build reaches (Boot, Picture, Menus, World, Fidelity, Playable), with exit gates and decision gates.
+- [Ladder](ladder.md) — The current stage, its gate, the latest gate result and dated status notes (replaces the pinned ladder issue).
+- [Running on a Mullion build with BetterXen's fixes](testing/mullion-patched-build.md) — The upstream Mullion fixes BetterXen needs until they are merged, and how to install the patched build.
 - [Working Method](process/working-method.md) — What an agent does when told "work" — the blocker queue, run protocol, source ranks, pull-request shape and the starting queue.
 - [Parallel Track Architecture](architecture/parallel-tracks.md) — Which track owns which directories, and how the tracks stay apart (one blocker per pull request, ABI first, self-contained tests). The rules themselves are in `AGENTS.md`.
 - [Wave 1 Parallel Backlog](issues/wave-1-backlog.md) — Non-overlapping starter issues across Tracks A–F.
@@ -18,7 +20,7 @@
 - [ADR 0007: API-set win32_bridge shims under CrossOver](adr/0007-api-set-shims-under-crossover.md) — Accepted: CrossOver answers the six API-set import names itself, so the shims are not loaded for static imports.
 - [ADR 0008: M2 Shader Format Gate](adr/0008-m2-shader-format-gate.md) — Proposed: Branch D1 (DXIL through the host layer; the wave64 and 64-bit-atomic refusals it describes were removed by ADR 0012); ACCC-only containers refused with `E_NOTIMPL` until a lawful format source exists.
 - [ADR 0010: The GDK's own libraries at run time](adr/0010-gdk-texture-libraries.md) — Accepted: console texture layouts and BCPack come from the GDK's own PC libraries (`xg_xs.dll`, `BCPack.dll`), and translated shaders are compiled with its PC `dxcompiler.dll`; all are staged by `bx-cli run` for the target build from each machine's GDK, and never reimplemented, committed or shipped.
-- [ADR 0011: Unified title memory](adr/0011-unified-title-memory.md) — Proposed: where the host can wrap existing memory in a buffer, a buffer in title memory is that memory (a host buffer over the pages it touches, the title's range at a bias in it), found by trying the host call and never by a layer's name; the copy path stays as the fallback; on by default since ADR 0012.
+- [ADR 0011: Unified title memory](adr/0011-unified-title-memory.md) — Accepted (with ADR 0012): where the host can wrap existing memory in a buffer, a buffer in title memory is that memory (a host buffer over the pages it touches, the title's range at a bias in it), found by trying the host call and never by a layer's name; the copy path stays as the fallback; on by default since ADR 0012.
 - [ADR 0012: Mullion replaces D3DMetal](adr/0012-mullion-replaces-d3dmetal.md) — Accepted: Mullion, installed into a CrossOver bottle, is the graphics layer; D3DMetal and the rules that only steered around it are removed; unified title memory is on by default.
 - [ADR 0009: Xbox-layout D3D12 objects](adr/0009-xbox-layout-d3d12-objects.md) — Proposed: `d3d12_xs` gives titles objects with the Xbox object layout and function-table order (generated from the Xbox header), hosting the PC proxies; Phase 1 covers the device chain and the objects it creates.
 
