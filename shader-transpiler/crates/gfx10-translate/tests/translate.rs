@@ -1551,7 +1551,7 @@ fn a_scalar_load_ends_a_registers_mask() {
 }
 
 /// `v_mad_u32_u24`, `v_mad_i32_i24` and `v_perm_b32` (RDNA 2 ISA VOP3 323, 322, 836): the
-/// expressions each instruction becomes. The values they give are checked on the GPU by
+/// expressions each instruction becomes (`v_mad_u32_u24` and `v_perm_b32` came with #848). The values they give are checked on the GPU by
 /// test_d3d12_console_alu_ops. Encodings from llvm-mc (gfx1030).
 #[test]
 fn twenty_four_bit_mads_and_byte_permute() {
@@ -1574,7 +1574,7 @@ fn twenty_four_bit_mads_and_byte_permute() {
     for expected in [
         // v_perm_b32 v10, v2, v3, v4: bytes of {S0, S1} chosen by S2.
         "v10 = bx_perm(v2, v3, v4);",
-        "uint bx_perm(uint hi, uint lo, uint s)",
+        "uint bx_perm(uint s0, uint s1, uint sel)",
         // v_mad_u32_u24 v12, v2, v3, 7: S0[23:0] * S1[23:0] + S2.
         "v12 = (((v2 & 0xffffffu) * (v3 & 0xffffffu)) + 7u);",
         // v_mad_i32_i24 v13, v2, 5, 0x64: the 24-bit sources sign-extended.
@@ -1602,4 +1602,135 @@ fn pixel_permlanes_read_other_lanes_outside_exec() {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
     assert!(!h.contains("if (exec) {\n                {"), "{h}");
+}
+
+/// A mesh shader of the project's own in the form the console compiler gives every mesh shader
+/// of the target build (`Translator::with_mesh`): thread index from `v_mbcnt` and the wave index
+/// in `s3`, group index from `v5`, thread 0 sends GS_ALLOC_REQ (`m0 = 1 << 12 | 3`: three
+/// vertices, one triangle), thread 0 exports triangle (0, 1, 2) and threads 0..2 a vertex each.
+/// Encodings from llvm-mc (gfx1030, +wavefrontsize64).
+const MESH_TRIANGLE: &str = "d7650000 020100c1 d7660000 020200c1 9381ff03 00040018 d7460000 \
+04010c01 7e000505 90008700 b0021003 be84047e 7da40080 bf880002 befc0302 bf900009 befe0404 \
+7d880081 be86246a bf880004 7e0202ff 00200400 f8000941 00000001 befe0404 7da80083 bf880008 \
+7e040d00 7e060c00 7e080280 7e0c02f2 f80008cf 06040302 f800020f 06040203 bf810000";
+
+/// v_interp_p1/p2 of attr0.x, exported to mrt0 (llvm-mc, gfx1030).
+const PS_ATTR0: &str = "c8080000 c8090001 f800180f 02020202 bf810000";
+
+#[test]
+fn mesh_shader_entry_registers_allocation_and_exports() {
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let ms = decode(&words(MESH_TRIANGLE)).unwrap();
+    let ps = decode(&words(PS_ATTR0)).unwrap();
+    let t = translate_mesh_pair_rooted(&ms, &ps, [128, 1, 1], 128, 128, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ms_hlsl;
+    for expected in [
+        "struct MSOut { float4 pos : SV_Position; float4 param0 : PARAM0; };",
+        "[outputtopology(\"triangle\")]",
+        "[numthreads(128, 1, 1)]",
+        "void main(uint bx_gi : SV_GroupIndex, uint3 bx_gid : SV_GroupID, out vertices MSOut bx_verts[128], out indices uint3 bx_tris[128]) {",
+        // Entry: wave index in s3 bits 27:24, group index above bit 7 of v5.
+        "uint s3 = (bx_gi >> 6) << 24;",
+        "uint v5 = (bx_gid.x << 7) | (bx_gi & 127u);",
+        // GS_ALLOC_REQ takes m0.
+        "bx_m0 = s2;",
+        "bx_ms_alloc = bx_m0;",
+        // Exports only from lanes in exec.
+        "if (exec) { bx_ms_prim = v1; bx_ms_has_prim = true; }",
+        "if (exec) { exp_pos0 = float4(asfloat(v2), asfloat(v3), asfloat(v4), asfloat(v6)); }",
+        "if (exec) { exp_param0 = float4(asfloat(v3), asfloat(v2), asfloat(v4), asfloat(v6)); }",
+        // s_and_saveexec_b64: a wave not at this block keeps its saved mask and SCC.
+        "{ bool old_exec = exec; bool bx_ne = exec && vcc; bool bx_sc = bx_any64(bx_ne, bx_gi); if (bx_run) { exec = bx_ne; m6 = old_exec; scc = bx_sc; } }",
+        // Counts: vertices in bits 11:0, primitives from bit 12.
+        "uint bx_nv = min(bx_ms_alloc & 0xfffu, 128u);",
+        "uint bx_np = min((bx_ms_alloc >> 12) & 0xfffu, 128u);",
+        "SetMeshOutputCounts(bx_nv, bx_np);",
+        "bx_verts[bx_gi].pos = float4(exp_pos0.x, exp_pos0.y, exp_pos0.z, exp_pos0.w);",
+        "bx_verts[bx_gi].param0 = float4(exp_param0.x, exp_param0.y, exp_param0.z, exp_param0.w);",
+        // Indices in bits 8:0, 18:10 and 28:20; bit 31 a null primitive.
+        "uint3 bx_idx = uint3(bx_ms_prim & 0x1ffu, (bx_ms_prim >> 10) & 0x1ffu, (bx_ms_prim >> 20) & 0x1ffu);",
+        "bool bx_null = !bx_ms_has_prim || (bx_ms_prim >> 31) != 0u || any(bx_idx >= bx_nv);",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
+    // The allocation is set and outputs written after the group has run, in uniform control flow.
+    let run_end = h.rfind("GroupMemoryBarrierWithGroupSync();").unwrap();
+    assert!(h.find("SetMeshOutputCounts").unwrap() > run_end, "{h}");
+    assert!(h.find("bx_verts[bx_gi]").unwrap() > run_end, "{h}");
+    assert!(t.ps_hlsl.contains("float4 attr0 : PARAM0"), "{}", t.ps_hlsl);
+    assert_eq!(t.layout, "");
+}
+
+#[test]
+fn mesh_shader_refusals() {
+    use gfx10_translate::translate::build_ms;
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let ms = decode(&words(MESH_TRIANGLE)).unwrap();
+    let ps = decode(&words(PS_ATTR0)).unwrap();
+    // GS_ALLOC_REQ outside a mesh shader.
+    assert_eq!(
+        refusal(Stage::Vertex, "befc0302 bf900009 bf810000").as_deref(),
+        Some("instruction 's_sendmsg 9'")
+    );
+    // A message other than GS_ALLOC_REQ (3: GS done).
+    let other = decode(&words("befc0302 bf900003 bf810000")).unwrap();
+    let mut t = Translator::with_mesh([128, 1, 1], 128, 128, None);
+    assert_eq!(
+        t.run(&other).unwrap_err().0,
+        "instruction 's_sendmsg 3'".to_string()
+    );
+    // exp pos1 (the misc vector) is not modelled: v_mov_b32 v0, 0; exp pos1 v0, v0, v0, v0 done.
+    let pos1 = decode(&words("7e000280 f80008df 00000000 bf810000")).unwrap();
+    let mut t = Translator::with_mesh([128, 1, 1], 128, 128, None);
+    assert!(
+        t.run(&pos1)
+            .unwrap_err()
+            .0
+            .starts_with("mesh export to pos1")
+    );
+    // No allocation sent: exp pos0 and prim only.
+    let no_alloc = decode(&words(
+        "7e000280 f80008cf 00000000 f8000941 00000000 bf810000",
+    ))
+    .unwrap();
+    let mut t = Translator::with_mesh([128, 1, 1], 128, 128, None);
+    t.run(&no_alloc).unwrap();
+    assert!(build_ms(&t).unwrap_err().0.contains("no output allocation"));
+    // More threads than D3D12 allows, and more outputs than threads.
+    assert!(
+        translate_mesh_pair_rooted(&ms, &ps, [256, 1, 1], 128, 128, None)
+            .unwrap_err()
+            .0
+            .contains("D3D12 allows 128")
+    );
+    assert!(
+        translate_mesh_pair_rooted(&ms, &ps, [64, 1, 1], 128, 128, None)
+            .unwrap_err()
+            .0
+            .contains("from 64 threads")
+    );
+}
+
+/// Instructions the target build's mesh shaders use, from the RDNA 2 ISA definitions (encodings
+/// from llvm-mc, gfx1030): v_mad_u32_u24 (24-bit operands, low 32 bits of the sum), v_perm_b32
+/// (byte select), and the data forms of s_bitset1_b32 and s_not_b32.
+#[test]
+fn mad_u24_perm_bitset1_and_not() {
+    let h = pixel_hlsl(
+        "d5430000 040e0501 d7440000 03fe0501 0c060500 be801d01 be800701 f800180f 00000000 bf810000",
+    );
+    for expected in [
+        "v0 = (((v1 & 0xffffffu) * (v2 & 0xffffffu)) + v3);",
+        "v0 = bx_perm(v1, v2, 0xc060500u);",
+        "s0 = s0 | (1u << (s1 & 31u));",
+        "s0 = ~s1;",
+        // Selectors 0-3 read S1, 4-7 S0; 8-11 replicate bit 15 or 31 of S1 or S0; 12 is zero.
+        "uint bx_perm_byte(uint s0, uint s1, uint b) { if (b < 4u) return (s1 >> (b * 8u)) & 0xffu;",
+        "if (b < 8u) return (s0 >> ((b - 4u) * 8u)) & 0xffu;",
+        "if (b < 12u) return (((b < 10u ? s1 : s0) >> (((b - 8u) & 1u) * 16u + 15u)) & 1u) * 0xffu;",
+        "return (b == 12u) ? 0u : 0xffu; }",
+    ] {
+        assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
+    }
 }

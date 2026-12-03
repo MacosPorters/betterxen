@@ -24,9 +24,42 @@ pub mod translate;
 
 pub use decode::{Format, Inst, Operand, decode};
 pub use translate::{
-    ComputeTranslation, RootKind, RootLayout, RootParameter, Stage, Translation, Unsupported,
-    translate_compute_rooted, translate_pair, translate_pair_rooted,
+    ComputeTranslation, MeshTranslation, RootKind, RootLayout, RootParameter, Stage, Translation,
+    Unsupported, translate_compute_rooted, translate_mesh_pair_rooted, translate_pair,
+    translate_pair_rooted,
 };
+
+/// The `[numthreads]` and outputs (most vertices, most primitives) of a console mesh shader
+/// container, from its `PSV0` part. Refused unless it is a mesh shader writing triangles.
+pub fn mesh_shape(ms: &[u8]) -> Result<([u32; 3], u32, u32), Unsupported> {
+    let (vertices, primitives, triangles) = container::psv0_mesh_outputs(ms)
+        .ok_or_else(|| Unsupported("MS: missing mesh outputs in PSV0".to_string()))?;
+    if !triangles {
+        return Err(Unsupported(
+            "MS: output topology other than triangles".to_string(),
+        ));
+    }
+    let numthreads = container::psv0_numthreads(ms)
+        .ok_or_else(|| Unsupported("MS: missing [numthreads] in PSV0".to_string()))?;
+    Ok((numthreads, vertices, primitives))
+}
+
+/// Decodes and translates a mesh shader + pixel shader pipeline given as console containers
+/// (the mesh shader's `PSV0` part gives its group size and outputs), with the layout of the
+/// pipeline's root signature when the caller knows it.
+pub fn translate_mesh_blobs_rooted(
+    ms: &[u8],
+    ps: &[u8],
+    root: Option<&RootLayout>,
+) -> Result<MeshTranslation, Unsupported> {
+    let (numthreads, vertices, primitives) = mesh_shape(ms)?;
+    let words = |blob: &[u8], what: &str| {
+        container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
+    };
+    let msi = decode(&words(ms, "MS")?).map_err(|e| Unsupported(format!("MS decode: {e}")))?;
+    let psi = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
+    translate_mesh_pair_rooted(&msi, &psi, numthreads, vertices, primitives, root)
+}
 
 /// Decodes and translates a compute shader blob (console `DXBC` container with `PSV0` and
 /// `ACCC`/`XBCH`, or raw code with explicit `numthreads`).
