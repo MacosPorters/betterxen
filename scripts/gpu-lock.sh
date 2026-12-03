@@ -35,7 +35,8 @@ until mkdir "$LOCK" 2>/dev/null; do
                 echo "gpu-lock: took over a stale lock (pid ${owner:-none})" >&2
                 rm -rf "$aside"
             else
-                mv "$aside" "$LOCK" 2>/dev/null || rm -rf "$aside"   # not the lock we judged: put it back
+                # not the lock we judged (its holder just wrote a pid): put it back, never into another lock
+                mv -n "$aside" "$LOCK" 2>/dev/null; [ -d "$aside" ] && rm -rf "$aside"
             fi
         fi
         continue
@@ -48,12 +49,16 @@ until mkdir "$LOCK" 2>/dev/null; do
 done
 echo $$ > "$LOCK/pid"
 printf '%s ' "$@" > "$LOCK/command"
+# A waiter may have renamed the fresh lock aside before the pid was written: hold it only if the
+# pid file is ours, else start over.
+if [ "$(cat "$LOCK/pid" 2>/dev/null)" != "$$" ]; then exec "$0" "$@"; fi
 child=
 forward() { [ -n "$child" ] && kill -"$1" "$child" 2>/dev/null; }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
 trap 'forward HUP' HUP
 trap 'rm -rf "$LOCK"' EXIT
+set -m   # job control: the background command keeps SIGINT, so Ctrl-C (forwarded) still stops it
 BX_GPU_LOCK_HELD=1 "$@" &
 child=$!
 status=0
