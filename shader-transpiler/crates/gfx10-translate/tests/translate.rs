@@ -2086,3 +2086,32 @@ fn constant_samplers_read_the_inline_bank() {
          SMP0 sampler words built from values not known at translation\n"
     );
 }
+
+/// A sampler whose words differ between the two paths into a join is not a constant (#750
+/// review). Word 0 is wrap (0) before the branch and clamp (0x92) only on the fall-through path,
+/// so the sample after the join keeps `smp0` and reports why. Encodings from llvm-mc (gfx1030):
+///   s_load_dwordx8 s[20:27], s[8:9], 0x20; s_mov_b32 s36, 0; s_mov_b32 s37, 0xf00000;
+///   s_brev_b32 s38, 0xa90; s_mov_b32 s39, 0; s_cmp_eq_u32 s5, 0; s_cbranch_scc1 1;
+///   s_movk_i32 s36, 0x92; s_waitcnt lgkmcnt(0);
+///   image_sample v0, v[4:5], s[20:27], s[36:39] dmask:0x1 dim:SQ_RSRC_IMG_2D;
+///   exp mrt0, v0, v0, v0, v0 done; s_endpgm
+#[test]
+fn constant_sampler_differing_at_a_join_keeps_the_fallback() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    let ps = decode(&words(
+        "f40c0504 fa000020 bea40380 bea503ff 00f00000 bea60bff 00000a90 bea70380 bf068005 \
+         bf850001 b0240092 bf8cc07f f0800108 01250004 f800080f 00000000 bf810000",
+    ))
+    .unwrap();
+    let t = translate_pair(&vs, &ps).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.ps_hlsl;
+    assert!(h.contains("Sample(smp0,"), "{h}");
+    assert!(!h.contains("smp_inline"), "{h}");
+    assert!(
+        t.layout
+            .contains("SMP0 sampler words built from values not known at translation\n"),
+        "{}",
+        t.layout
+    );
+    assert!(!t.layout.contains("USE ISMP"), "{}", t.layout);
+}

@@ -1467,12 +1467,50 @@ impl Translator {
         // Register provenance is followed in program order. A block that only forward branches
         // reach (the code before it ends in s_branch or s_endpgm) starts with the provenance those
         // branches carried, where they agree, rather than with that of the code before it.
+        // A block reached both by falling through and by forward branches keeps only the
+        // provenance every path agrees on; a register that differs is Unknown (#750: a sampler
+        // word set on one path only must not be taken as a constant). A loop head (a backward
+        // branch target) keeps no constant in an SGPR the loop's instructions name, since a later
+        // iteration may arrive with another value.
         let mut carried: HashMap<usize, HashMap<u16, Prov>> = HashMap::new();
+        let mut loop_regs: HashMap<usize, BTreeSet<u16>> = HashMap::new();
+        for back in insts {
+            if let Some(head) = branch_target(back).filter(|&t| t <= back.at) {
+                let regs = loop_regs.entry(head).or_default();
+                for i in insts.iter().filter(|i| i.at >= head && i.at <= back.at) {
+                    for op in &i.ops {
+                        if let Some((n, count)) = op.sgpr() {
+                            regs.extend(n..n + u16::from(count));
+                        }
+                    }
+                }
+            }
+        }
         for (k, inst) in insts.iter().enumerate() {
             let next = insts.get(k + 1).map(|i| i.at);
             if starts.contains(&inst.at) {
-                if !open && let Some(prov) = carried.remove(&inst.at) {
-                    self.sprov = prov;
+                if let Some(prov) = carried.remove(&inst.at) {
+                    if open {
+                        let at = |m: &HashMap<u16, Prov>, r: u16| {
+                            m.get(&r).cloned().unwrap_or(Prov::Sgpr(r))
+                        };
+                        let regs: BTreeSet<u16> =
+                            self.sprov.keys().chain(prov.keys()).copied().collect();
+                        for r in regs {
+                            if at(&self.sprov, r) != at(&prov, r) {
+                                self.sprov.insert(r, Prov::Unknown);
+                            }
+                        }
+                    } else {
+                        self.sprov = prov;
+                    }
+                }
+                if let Some(regs) = loop_regs.get(&inst.at) {
+                    for (r, p) in self.sprov.iter_mut() {
+                        if regs.contains(r) && matches!(p, Prov::Imm(_)) {
+                            *p = Prov::Unknown;
+                        }
+                    }
                 }
                 self.vconst.clear();
                 if open {
