@@ -789,6 +789,7 @@ fn mixed_layout(memory_based: bool) -> RootLayout {
             p(RootKind::Cbv, 0, 2, 1),
         ],
         memory_based,
+        flags: 0,
     }
 }
 
@@ -850,6 +851,7 @@ fn root_layout_decides_what_a_register_holds() {
     let tables = RootLayout {
         parameters: vec![p(RootKind::Table); 7],
         memory_based: false,
+        flags: 0,
     };
     assert!(translate_pair_rooted(&vs, &ps, Some(&tables)).is_err());
     // A shader that reads past the root signature is refused: here s9 and s10 are beyond a
@@ -857,6 +859,7 @@ fn root_layout_decides_what_a_register_holds() {
     let short = RootLayout {
         parameters: vec![p(RootKind::Table)],
         memory_based: false,
+        flags: 0,
     };
     assert!(translate_pair_rooted(&vs, &ps, Some(&short)).is_err());
 }
@@ -921,6 +924,7 @@ fn root_buffer_byte_offsets_and_the_vertex_index() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let t = translate_pair_rooted(&vs, &ps, Some(&layout)).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.vs_hlsl;
@@ -1207,6 +1211,7 @@ fn typed_buffer_load_in_a_compute_shader() {
     let root = RootLayout {
         parameters: vec![param(RootKind::Table), param(RootKind::Uav)],
         memory_based: false,
+        flags: 0,
     };
     let t = translate_compute_rooted(&cs, [2, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(t.layout, "USE CB 0\nUSE FMT 0 0\nUSE ROOT 1\n");
@@ -1249,6 +1254,7 @@ fn sampler_table_offsets_use_sixteen_byte_descriptors() {
             2
         ],
         memory_based: false,
+        flags: 0,
     };
     for (entry, byte_offset) in [(0, 0xfa00_0000u32), (1, 0xfa00_0010)] {
         // GFX10.3: copy the sampler table pointer, load the texture and then the sampler.
@@ -1289,6 +1295,7 @@ fn compute_root_uav_store_and_system_ids() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let t =
         translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
@@ -1323,6 +1330,7 @@ fn compute_table_image_store_and_uav_buffer_store() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.cs_hlsl;
@@ -1365,6 +1373,7 @@ fn compute_lds_atomics_and_wave64_ops() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let t =
         translate_compute_rooted(&cs, [64, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
@@ -1400,6 +1409,7 @@ fn compute_a16_image_load_and_store() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let t = translate_compute_rooted(&cs, [8, 8, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
     let h = &t.cs_hlsl;
@@ -1514,6 +1524,7 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
             },
         ],
         memory_based: false,
+        flags: 0,
     };
     let t =
         translate_compute_rooted(&cs, [128, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
@@ -1567,6 +1578,7 @@ fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
             },
         ],
         memory_based: false,
+        flags: 0,
     };
     // s_mov_b32 s8, s4; s_mov_b32 s9, 0; s_lshl_b32 s10, s5, 5; s_load_dwordx8 s[12:19], s[8:9], s10;
     // v_mov_b32 v1, 0; v_mov_b32 v2, 0; image_load v[4:7], v[1:2], s[12:19] dmask:0xf dim:2D unorm;
@@ -1625,6 +1637,7 @@ fn buffers_at_computed_table_entries_are_read_from_an_array() {
             },
         ],
         memory_based: false,
+        flags: 0,
     };
     let cs = decode(&words(
         "be980304 be990380 8f0a8505 8f0b8506 f40c030c 14000000 f408050c 16000000 7e020280 7e040280 \
@@ -1750,6 +1763,7 @@ fn twenty_four_bit_mads_and_byte_permute() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     let cs = decode(&words(
         "d744000a 04120702 d543000c 021e0702 d542000d 03fd0b02 00000064 bf810000",
@@ -2007,6 +2021,7 @@ fn compute_saveexec_writes_only_the_waves_at_its_block() {
             space: 0,
         }],
         memory_based: false,
+        flags: 0,
     };
     // s_mov_b64 s[12:13], exec; v_cmp_gt_u32 vcc, 64, v0; s_and_saveexec_b64 s[10:11], vcc;
     // s_cbranch_execz 3; v_cmp_gt_u32 vcc, 32, v0; s_and_saveexec_b64 s[12:13], vcc;
@@ -2042,4 +2057,110 @@ fn code_reached_only_by_a_branch_keeps_the_branch_provenance() {
          80030100 bf810000",
     );
     assert_eq!(err, None);
+}
+
+/// SM 6.6 directly indexed heaps in a pixel shader (#715): the heap pointers follow the root values
+/// (docs/research/console-shader-abi.md). Encodings from llvm-mc -show-encoding (gfx1030):
+///   s_mov_b32 s16, s10; s_mov_b32 s18, s11; s_mov_b32 s17, 0; s_mov_b32 s19, 0;
+///   s_lshl_b32 s0, s8, 5; s_load_dwordx8 s[20:27], s[16:17], s0 offset:0x20;
+///   s_lshl_b32 s0, s9, 4; s_load_dwordx4 s[28:31], s[18:19], s0;
+///   v_mov_b32_e32 v4, 0.5; v_mov_b32_e32 v5, 0.5;
+///   image_sample_lz v[0:3], v[4:5], s[20:27], s[28:31] dmask:0xf dim:SQ_RSRC_IMG_2D;
+///   exp mrt0, v0, v1, v2, v3 done; s_endpgm
+/// The masked form zeroes v[0:3], then `v_cmp_gt_f32_e32 vcc_lo, 0.5, v2;
+/// s_and_saveexec_b32 s32, vcc_lo` before the sample and `s_or_b32 exec_lo, exec_lo, s32` after.
+/// The memory-based form: `s_and_b32 s3, s1, 0xff; s_mov_b32 s2, s0; s_mov_b32 s11, 0;
+/// s_load_dwordx4 s[4:7], s[2:3], null; s_mov_b32 s3, 0; s_mov_b32 s10, s7; s_mov_b32 s2, s6;
+/// s_lshl_b32 s0, s4, 5; s_lshl_b32 s9, s5, 4; s_load_dwordx8 s[0:7], s[2:3], s0;
+/// s_load_dwordx4 s[12:15], s[10:11], s9`, then the same sample and export.
+#[test]
+fn directly_indexed_pixel_heaps_use_the_captured_descriptor_indices() {
+    let vs = decode(&words("be842104 f80008cf 07060504 bf810000")).unwrap();
+    // Two root constants, followed by resource and sampler heap pointers in s10 and s11.
+    // The pointers are copied into temporary pairs with zero high halves. LLVM gfx1030
+    // encodings use s0 for both byte offsets, so the resource index must be captured first.
+    // The resource instruction adds 32 bytes to its register offset.
+    let ps = decode(&words(
+        "be90030a be92030b be910380 be930380 8f008508 f40c0508 00000020 \
+         8f008409 f4080709 00000000 7e0802f0 7e0a02f0 f09c0f08 00e50004 \
+         f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let mut root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Constants,
+            values: 2,
+            register: 0,
+            space: 0,
+        }],
+        flags: 0xc00,
+        ..RootLayout::default()
+    };
+    let result = translate_pair_rooted(&vs, &ps, Some(&root)).unwrap();
+    for line in [
+        "uint s8 = rootc0_0;",
+        "uint s9 = rootc0_1;",
+        "bx_heap_index0 = (s0 + 32u) >> 5u;",
+        "bx_heap_index1 = s0 >> 4u;",
+        "cbuffer BXHEAP : register(b0, space301) { uint2 bx_heap_count; };",
+        // Each read checks its index against the bound heap's count before any descriptor is
+        // touched, and reads zero otherwise.
+        "{ float4 r = 0.0f; if (bx_heap_index0 < bx_heap_count.x && bx_heap_index1 < bx_heap_count.y) { \
+         Texture2D<float4> bx_texture = ResourceDescriptorHeap[NonUniformResourceIndex(bx_heap_index0)]; \
+         SamplerState bx_sampler = SamplerDescriptorHeap[NonUniformResourceIndex(bx_heap_index1)]; \
+         r = bx_texture.SampleLevel(bx_sampler,",
+    ] {
+        assert!(
+            result.ps_hlsl.contains(line),
+            "missing {line}: {}",
+            result.ps_hlsl
+        );
+    }
+    assert_eq!(result.layout, "FETCH 1\nUSE ROOT 0\nUSE HEAPS\n");
+
+    // Under an exec mask the read also needs an active lane in the quad: a console wave with no
+    // active lane reads no descriptor, whatever its index holds.
+    let masked = decode(&words(
+        "be90030a be92030b be910380 be930380 8f008508 f40c0508 00000020 8f008409 f4080709 \
+         00000000 7e0802f0 7e0a02f0 7e000280 7e020280 7e040280 7e060280 7c0804f0 bea03c6a \
+         f09c0f08 00e50004 887e207e f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let h = translate_pair_rooted(&vs, &masked, Some(&root))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .ps_hlsl;
+    assert!(
+        h.contains(
+            "{ float4 r = 0.0f; if (bx_quad_any(exec) && bx_heap_index0 < bx_heap_count.x && \
+             bx_heap_index1 < bx_heap_count.y) {"
+        ),
+        "{h}"
+    );
+    assert!(h.contains("bool bx_quad_any(bool e)"), "{h}");
+    // The read is not wrapped in a per-lane `if (exec)`: its register writes are selected.
+    assert!(h.contains("v0 = exec ? (asuint(r.x)) : v0;"), "{h}");
+
+    root.flags = 0;
+    assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
+    root.flags = 0xc00;
+    root.memory_based = true;
+    assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
+
+    // The memory-based form loads both constants and both heap pointers in one x4.
+    let ps = decode(&words(
+        "8703ff01 000000ff be820300 be8b0380 f4080101 fa000000 be830380 \
+         be8a0307 be820306 8f008504 8f098405 f40c0001 00000000 f4080305 \
+         12000000 7e0802f0 7e0a02f0 f09c0f08 00600004 f800080f 03020100 bf810000",
+    ))
+    .unwrap();
+    let result = translate_pair_rooted(&vs, &ps, Some(&root)).unwrap();
+    assert!(result.ps_hlsl.contains("s4 = rootc0_0;"));
+    assert!(result.ps_hlsl.contains("s5 = rootc0_1;"));
+    assert!(
+        result
+            .ps_hlsl
+            .contains("bx_texture.SampleLevel(bx_sampler,")
+    );
+    root.flags = 0x400;
+    assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
 }

@@ -203,6 +203,12 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
             if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
                 bx_console_record_draw(list, console);
                 bx_console_set_buffer_formats(list, console, false);
+                const UINT heap_param = bx_console_pipeline_heap_param(console.get());
+                if (heap_param != UINT_MAX) {
+                    UINT counts[2];
+                    bx_xbox_list_heap_counts(list, counts);
+                    list->SetGraphicsRoot32BitConstants(heap_param, 2, counts, 0);
+                }
                 list->SetPipelineState(host);
                 bx_xbox_rect_note_pipeline(list, host);
                 static std::atomic<uint64_t> drawn{0};
@@ -481,6 +487,7 @@ void bx_xbox_list_forget(IUnknown* host) {
     bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_descriptors_reset(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
+    bx_xbox_list_heaps_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     std::lock_guard<std::mutex> guard(g_lock);
     g_list_console.erase(host);
     erase(g_lists, g_list_count, static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
@@ -560,6 +567,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     set_list_null(list, is_null, std::move(console));
     bx_xbox_gpu_writes_reset(list);
     bx_console_descriptors_reset(list);
+    bx_xbox_list_heaps_forget(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
     bx_xbox_list_note_allocator(list, bx_xbox_unwrap_as(allocator));
