@@ -17,8 +17,18 @@
  * Direct3D's own copies (CopyDescriptors, CopyDescriptorsSimple) copy the title-side bytes as
  * well as the host descriptors, as they do on the console: the title goes on to copy from their
  * destinations by hand.
- * A constant buffer's bytes are copied from title memory into an upload ring at that moment, so
- * the host sees what the title had written by submission whatever backs the title's address.
+ * A constant buffer at a 256-byte-aligned address in unified title memory (ADR 0011) is read in
+ * place: the host view points at the host buffer that is the title's memory, and nothing is
+ * copied (BX_UNIFIED_CONSTANTS=0 turns this off). Any other constant buffer's bytes are copied from
+ * title memory into the upload ring at that moment, so the host sees what the title had written by
+ * submission whatever backs the title's address.
+ *
+ * Limit of reading in place: the host view names a cover (unified_memory.h). When the title maps
+ * other pages under that range, the cover is retired and released 64 queue submissions later.
+ * Views are resolved again at every submission, so a submission after the remap gets a new cover
+ * over the new pages. Work submitted before the remap and still running reads the old pages (on
+ * the console it would read the new ones); it would name a released buffer only if it were still
+ * running 64 submissions later. Memory bound by address has the same limit.
  *
  * The marker is BetterXen's own format, not the console's descriptor encoding (which is not
  * known here): a title that reads its descriptors back, rather than only copying them, would
@@ -38,7 +48,8 @@
  * recorded list holds is not given to another table until the list is reset (RingState).
  *
  * The upload ring that holds those copies and the constant copies is fenced per submission
- * (ring_put): a copy never goes over bytes a submission still in flight may read.
+ * (ring_put): a copy never goes over bytes a submission still in flight may read. It grows by 4 MiB
+ * buffers when a submission needs more, up to 128 MiB, and shrinks back when they go unused.
  *
  * Limits, logged when met: a registered texture is kept referenced until the shim releases it
  * (placed_x.cpp releases implicit shadows the title has replaced; their markers then resolve to null
@@ -50,6 +61,7 @@
 
 #include "bx_log.h"
 #include "title_memory.h"
+#include "unified_memory.h"
 
 #include <algorithm>
 #include <array>
@@ -150,11 +162,15 @@ bool readable(uint64_t address, uint64_t size) {
     return bx_title_memory_present(address, size);
 }
 
-/* The upload ring's bytes are fenced per submission: each bx_console_submit that copies into it gets
-   a value of its queue's ring fence, signaled after the submission's lists (bx_console_submitted),
-   and a copy never goes over bytes a submission whose value has not completed may read. When the
-   ring has no room, a copy waits up to 2 s for the oldest such submission and is refused (logged)
-   after that, or at once when its own submission fills the ring. Copies happen only inside a
+/* The upload ring: 4 MiB upload buffers, and the one copies go to now. A buffer holds the ring-fence
+   values (per queue) of the submissions that copied into it, and is written again only once each of
+   them has completed: each bx_console_submit that copies gets a value of its queue's ring fence,
+   signaled after the submission's lists (bx_console_submitted), so a copy never goes over bytes a
+   submission still in flight, or the one being prepared, may read. When no buffer is free another
+   is made, up to 128 MiB; past that a copy waits, without holding the ring, up to 2 s in all for a
+   buffer only earlier submissions read, and is refused (logged) after that, or at once when only
+   the copy's own submission reads them all. A buffer free and unused for 30 s is released (the
+   current one is kept), so the ring shrinks back after a burst. Copies happen only inside a
    submission (t_token). */
 struct RingToken {
     ID3D12Fence* fence = nullptr;   // the queue's ring fence; null outside a submission
@@ -173,17 +189,20 @@ struct QueueRing {
 std::mutex g_queue_ring_lock;
 std::unordered_map<const void*, std::unique_ptr<QueueRing>> g_queue_rings;
 
-struct RingUse {
-    uint64_t begin, end;   // linear byte positions (position % kRing is the offset)
-    ID3D12Fence* fence;
-    uint64_t value;
+struct UploadBuffer {
+    ID3D12Resource* buffer = nullptr;
+    uint8_t* mapped = nullptr;
+    std::vector<std::pair<ID3D12Fence*, uint64_t>> until;   // per queue fence: the last value that copied into it
+    uint64_t last_used = 0;                                 // GetTickCount64 when it last became current
 };
-constexpr uint64_t kRing = 16ull << 20;
+constexpr uint64_t kUploadBuffer = 4ull << 20;
+constexpr size_t kUploadBuffers = 32;   // 128 MiB
+constexpr uint64_t kUploadIdleMs = 30000;
 std::mutex g_upload_ring_lock;
-ID3D12Resource* g_upload_ring = nullptr;
-uint8_t* g_upload_mapped = nullptr;
-uint64_t g_upload_head = 0;
-std::deque<RingUse> g_upload_uses;   // oldest first
+std::vector<std::unique_ptr<UploadBuffer>> g_upload_buffers;
+UploadBuffer* g_upload_current = nullptr;
+uint64_t g_upload_cursor = 0;
+uint64_t g_upload_last_trim = 0;
 
 void log_ring_refusal(const char* why, uint64_t size) {
     static std::atomic<uint64_t> refused{0};
@@ -194,9 +213,70 @@ void log_ring_refusal(const char* why, uint64_t size) {
     }
 }
 
-/* `size` bytes at `src`, copied to the upload ring at a 256-byte-aligned offset: the ring, the offset
-   and the bytes taken (`size` rounded up to 256, zero-filled). False (logged) when the ring has no
-   room the GPU is done with. */
+bool upload_free_locked(const UploadBuffer& b) {
+    for (const auto& [fence, value] : b.until) {
+        if (fence->GetCompletedValue() < value) return false;
+    }
+    return true;
+}
+
+bool upload_own_locked(const UploadBuffer& b) {   // read by the submission being prepared on this thread
+    for (const auto& [fence, value] : b.until) {
+        if (fence == t_token.fence && value == t_token.value) return true;
+    }
+    return false;
+}
+
+UploadBuffer* upload_make_locked(ID3D12Device* device) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = kUploadBuffer;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    auto b = std::make_unique<UploadBuffer>();
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               __uuidof(ID3D12Resource), reinterpret_cast<void**>(&b->buffer))) ||
+        FAILED(b->buffer->Map(0, nullptr, reinterpret_cast<void**>(&b->mapped)))) {
+        if (b->buffer) b->buffer->Release();
+        return nullptr;
+    }
+    g_upload_buffers.push_back(std::move(b));
+    const size_t n = g_upload_buffers.size();
+    if (n > 1 && (n & (n - 1)) == 0) {
+        log(BX_LOG_INFO, "console_upload_ring", "the upload ring grew to %zu buffers (%llu MiB): the work in flight needs that much", n,
+            static_cast<unsigned long long>(n * (kUploadBuffer >> 20)));
+    }
+    return g_upload_buffers.back().get();
+}
+
+// Releases buffers that are free and unused for kUploadIdleMs, keeping the current one. Checked at
+// most every 10 s.
+void upload_trim_locked() {
+    const uint64_t now = GetTickCount64();
+    if (now - g_upload_last_trim < 10000) return;
+    g_upload_last_trim = now;
+    size_t released = 0;
+    for (size_t i = 0; i < g_upload_buffers.size();) {
+        UploadBuffer* b = g_upload_buffers[i].get();
+        if (b != g_upload_current && now - b->last_used >= kUploadIdleMs && upload_free_locked(*b)) {
+            b->buffer->Release();
+            g_upload_buffers.erase(g_upload_buffers.begin() + static_cast<std::ptrdiff_t>(i));
+            ++released;
+        } else {
+            ++i;
+        }
+    }
+    if (released) {
+        log(BX_LOG_INFO, "console_upload_ring", "the upload ring released %zu idle buffer(s); %zu left", released, g_upload_buffers.size());
+    }
+}
+
+/* `size` bytes at `src`, copied to the upload ring at a 256-byte-aligned offset: the ring buffer,
+   the offset and the bytes taken (`size` rounded up to 256, zero-filled). False (logged) when the
+   ring has no room the GPU is done with. */
 bool ring_put(ID3D12Device* device, const void* src, uint64_t size, ID3D12Resource** out_ring, uint64_t* out_offset,
               uint64_t* out_bytes) {
     if (!size || size > 65536) return false;
@@ -204,61 +284,72 @@ bool ring_put(ID3D12Device* device, const void* src, uint64_t size, ID3D12Resour
         log_ring_refusal("there is no submission fence for it", size);
         return false;
     }
+    const uint64_t aligned = (size + 255) & ~255ull;
+    const uint64_t deadline = GetTickCount64() + 2000;
     std::unique_lock<std::mutex> guard(g_upload_ring_lock);
-    if (!g_upload_ring) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC d{};
-        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        d.Width = kRing;
-        d.Height = d.DepthOrArraySize = d.MipLevels = 1;
-        d.SampleDesc.Count = 1;
-        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                   __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_upload_ring))) ||
-            FAILED(g_upload_ring->Map(0, nullptr, reinterpret_cast<void**>(&g_upload_mapped)))) {
-            g_upload_ring = nullptr;
+    while (!g_upload_current || g_upload_cursor + aligned > kUploadBuffer) {
+        upload_trim_locked();
+        UploadBuffer* next = nullptr;
+        for (auto& b : g_upload_buffers) {
+            if (b.get() != g_upload_current && upload_free_locked(*b)) {
+                next = b.get();
+                break;
+            }
+        }
+        if (!next && g_upload_buffers.size() < kUploadBuffers) next = upload_make_locked(device);
+        if (next) {
+            next->until.clear();
+            next->last_used = GetTickCount64();
+            g_upload_current = next;
+            g_upload_cursor = 0;
+            break;
+        }
+        // Full: wait for a buffer only earlier submissions read, 2 s at most in all.
+        std::vector<std::pair<ID3D12Fence*, uint64_t>> until;
+        for (auto& b : g_upload_buffers) {
+            if (b.get() != g_upload_current && !upload_own_locked(*b)) {
+                until = b->until;
+                break;
+            }
+        }
+        const uint64_t now = GetTickCount64();
+        if (until.empty()) {
+            log_ring_refusal("this submission's own copies fill the 128 MiB upload ring", size);
             return false;
         }
-    }
-    const uint64_t aligned = (size + 255) & ~255ull;
-    uint64_t pos = 0;
-    for (;;) {
-        while (!g_upload_uses.empty() && g_upload_uses.front().fence->GetCompletedValue() >= g_upload_uses.front().value) {
-            g_upload_uses.pop_front();
-        }
-        pos = g_upload_head;
-        if (pos % kRing + aligned > kRing) pos += kRing - pos % kRing;   // never split across the end
-        const uint64_t tail = g_upload_uses.empty() ? pos : g_upload_uses.front().begin;
-        if (pos + aligned - tail <= kRing) break;
-        const RingUse oldest = g_upload_uses.front();
-        if (oldest.fence == t_token.fence && oldest.value == t_token.value) {
-            log_ring_refusal("this submission's own copies fill the 16 MiB upload ring", size);
+        if (now >= deadline) {
+            log_ring_refusal("the upload ring is full, and no earlier submission still reading it finished in 2 s", size);
             return false;
         }
         static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        guard.unlock();
-        const bool done = event && SUCCEEDED(oldest.fence->SetEventOnCompletion(oldest.value, event)) &&
-                          WaitForSingleObject(event, 2000) == WAIT_OBJECT_0;
-        guard.lock();
-        if (!done && oldest.fence->GetCompletedValue() < oldest.value) {
-            log_ring_refusal("the upload ring is full, and an earlier submission still reading it has not finished in 2 s", size);
-            return false;
+        guard.unlock();   // other submissions go on while this one waits
+        for (const auto& [fence, value] : until) {
+            const uint64_t t = GetTickCount64();
+            if (fence->GetCompletedValue() >= value) continue;
+            if (t >= deadline || !event || FAILED(fence->SetEventOnCompletion(value, event)) ||
+                WaitForSingleObject(event, static_cast<DWORD>(deadline - t)) != WAIT_OBJECT_0) {
+                break;
+            }
         }
+        guard.lock();   // and looks again: another submission may have taken it meanwhile
     }
-    uint8_t* at = g_upload_mapped + pos % kRing;
+    UploadBuffer* b = g_upload_current;
+    uint8_t* at = b->mapped + g_upload_cursor;
     std::memset(at, 0, aligned);
     std::memcpy(at, src, size);
-    if (!g_upload_uses.empty() && g_upload_uses.back().fence == t_token.fence && g_upload_uses.back().value == t_token.value) {
-        g_upload_uses.back().end = pos + aligned;
-    } else {
-        g_upload_uses.push_back({pos, pos + aligned, t_token.fence, t_token.value});
+    bool updated = false;
+    for (auto& entry : b->until) {
+        if (entry.first == t_token.fence) {
+            if (entry.second < t_token.value) entry.second = t_token.value;
+            updated = true;
+        }
     }
-    g_upload_head = pos + aligned;
+    if (!updated) b->until.emplace_back(t_token.fence, t_token.value);
     t_token.used = true;
-    *out_ring = g_upload_ring;
-    *out_offset = pos % kRing;
+    *out_ring = b->buffer;
+    *out_offset = g_upload_cursor;
     *out_bytes = aligned;
+    g_upload_cursor += aligned;
     return true;
 }
 
@@ -301,6 +392,32 @@ bool constant_copy(ID3D12Device* device, uint64_t title_va, uint64_t size, D3D12
     if (!ring_copy(device, title_va, size, &ring, &offset, &bytes)) return false;
     out->BufferLocation = ring->GetGPUVirtualAddress() + offset;
     out->SizeInBytes = static_cast<UINT>(bytes);
+    return true;
+}
+
+bool unified_constants() {
+    static const bool on = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_UNIFIED_CONSTANTS", v, sizeof(v)) == 1 && v[0] == '0');
+    }();
+    return on;
+}
+
+/* A view of the constant data at `title_va` in title memory itself: only at a 256-byte-aligned
+   address (the PC contract for a constant buffer view's location) in unified title memory. */
+bool constant_in_place(uint64_t title_va, uint64_t size, D3D12_CONSTANT_BUFFER_VIEW_DESC* out) {
+    if (!size || size > 65536 || (title_va & 255) || !unified_constants() || !bx_unified_enabled()) return false;
+    const uint64_t aligned = (size + 255) & ~255ull;
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    if (!bx_unified_gpu_va(title_va, aligned, &host) || (host & 255)) return false;
+    out->BufferLocation = host;
+    out->SizeInBytes = static_cast<UINT>(aligned);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        log(BX_LOG_INFO, "console_upload_ring",
+            "constant buffers at 256-byte-aligned addresses in unified title memory are read in place, not copied "
+            "(BX_UNIFIED_CONSTANTS=0 copies them)");
+    }
     return true;
 }
 
@@ -488,7 +605,8 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
     if (ok && use.kind == BxConsoleUseKind::Cb && view.kind == ViewKind::Cbv) {
         bx_xbox_survey_cbv(view.title_va, true);   // diagnostic (unified-memory survey)
         D3D12_CONSTANT_BUFFER_VIEW_DESC copy{};
-        if (constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
+        if (constant_in_place(view.title_va, view.cbv.SizeInBytes, &copy) ||
+            constant_copy(device, view.title_va, view.cbv.SizeInBytes, &copy)) {
             device->CreateConstantBufferView(&copy, host);
         } else {
             device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
