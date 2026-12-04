@@ -20,6 +20,7 @@ pub mod decode;
 pub mod inflate;
 #[rustfmt::skip]
 pub mod opcodes;
+pub mod sampler;
 pub mod translate;
 
 pub use decode::{Format, Inst, Operand, decode};

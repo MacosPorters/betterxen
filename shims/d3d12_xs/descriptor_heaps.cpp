@@ -468,6 +468,46 @@ struct XboxSamplerPrefix {
 };
 static_assert(sizeof(XboxSamplerPrefix) == 21 * 4, "D3D12XBOX_SAMPLER_DESC prefix layout");
 
+/* D3D12XBOX_SAMPLER_FLAGS (authorized GDK header). None has a D3D12_SAMPLER_DESC counterpart (#750):
+ * they set GFX10 sampler bits (coordinate truncation, degamma, LOD preclamp, cube wrap, the min-mip
+ * filter, the anisotropy override) that PC samplers do not expose. UNNORMALIZED_COORDINATES changes
+ * which texel a sample reads; a translated shader could divide its coordinates by the texture size,
+ * but a sampler taken from a descriptor table is only known at the draw, after the shader is
+ * compiled, so it stays a known limit. Each flag is logged the first time it is met. */
+struct SamplerFlagName {
+    UINT bit;
+    const char* name;
+};
+constexpr SamplerFlagName kSamplerFlags[] = {
+    {0x0001, "ENABLE_UNNORMALIZED_COORDINATES (texel coordinates are sampled as normalized ones)"},
+    {0x0002, "TRUNCATE_COORDINATES"},
+    {0x0004, "TRUNCATE_COORDINATES_MC"},
+    {0x0008, "ENABLE_DEGAMMA_OVERRIDE"},
+    {0x0010, "DISABLE_PRECLAMP_BIAS"},
+    {0x0020, "DISABLE_CUBEMAP_WRAP"},
+    {0x0100, "ENABLE_MINMIP_FILTER"},
+    {0x0200, "ENABLE_ANISO_OVERRIDE"},
+};
+
+void note_sampler_flags(UINT flags) {
+    static std::atomic<UINT> seen{0};
+    const UINT fresh = flags & ~seen.fetch_or(flags);
+    if (!fresh) return;
+    UINT known = 0;
+    for (const SamplerFlagName& f : kSamplerFlags) {
+        known |= f.bit;
+        if (!(fresh & f.bit)) continue;
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "CreateSamplerX: Xbox sampler flag %s has no PC sampler form and is ignored", f.name);
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
+    }
+    if (fresh & ~known) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "CreateSamplerX ignores unknown Xbox sampler flags 0x%x", fresh & ~known);
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
+    }
+}
+
 D3D12_FILTER_TYPE xy_type(UINT filter) { return (filter & 1) ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT; }
 
 } // namespace
@@ -485,14 +525,7 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, co
     if (!xbox_desc) return;
     XboxSamplerPrefix x{};
     std::memcpy(&x, xbox_desc, sizeof(x));
-    if (x.flags && bx_console_shaders_enabled()) {
-        static std::atomic<bool> noted{false};
-        if (!noted.exchange(true)) {
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), "CreateSamplerX ignores Xbox-only sampler flags 0x%x", x.flags);
-            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
-        }
-    }
+    if (x.flags && bx_console_shaders_enabled()) note_sampler_flags(x.flags);
     // A comparison function other than NEVER selects comparison filtering (inference: the console
     // description has no separate comparison filter, so the function is the only signal).
     const bool compare = x.comparison > D3D12_COMPARISON_FUNC_NEVER;

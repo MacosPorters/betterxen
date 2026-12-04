@@ -22,6 +22,7 @@
 
 use crate::decode::{Dpp8, Dpp16, Extension, Format, Inst, Operand, Sdwa};
 use crate::opcodes::BUF_FORMATS;
+use crate::sampler::{INLINE_SAMPLER_SPACE, bank_register, decode_sampler};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
@@ -881,6 +882,10 @@ pub struct Translator {
     pub cbs: BTreeSet<(u32, u32)>,
     pub textures: BTreeSet<(u32, u32)>,
     samplers: BTreeSet<(u32, u32)>,
+    /// Bank registers of constant samplers (crate::sampler, #750).
+    inline_samplers: BTreeSet<u32>,
+    /// Why samples used the fallback sampler `smp0` (`SMP0` layout lines).
+    smp0_reasons: BTreeSet<String>,
     /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
     texture_dims: BTreeMap<(u32, u32), u8>,
     /// (root parameter, MIMG dim) of every texture array read by a computed index.
@@ -974,6 +979,8 @@ impl Translator {
             cbs: BTreeSet::new(),
             textures: BTreeSet::new(),
             samplers: BTreeSet::new(),
+            inline_samplers: BTreeSet::new(),
+            smp0_reasons: BTreeSet::new(),
             texture_dims: BTreeMap::new(),
             texture_arrays: BTreeSet::new(),
             buffer_arrays: BTreeSet::new(),
@@ -1460,12 +1467,50 @@ impl Translator {
         // Register provenance is followed in program order. A block that only forward branches
         // reach (the code before it ends in s_branch or s_endpgm) starts with the provenance those
         // branches carried, where they agree, rather than with that of the code before it.
+        // A block reached both by falling through and by forward branches keeps only the
+        // provenance every path agrees on; a register that differs is Unknown (#750: a sampler
+        // word set on one path only must not be taken as a constant). A loop head (a backward
+        // branch target) keeps no constant in an SGPR the loop's instructions name, since a later
+        // iteration may arrive with another value.
         let mut carried: HashMap<usize, HashMap<u16, Prov>> = HashMap::new();
+        let mut loop_regs: HashMap<usize, BTreeSet<u16>> = HashMap::new();
+        for back in insts {
+            if let Some(head) = branch_target(back).filter(|&t| t <= back.at) {
+                let regs = loop_regs.entry(head).or_default();
+                for i in insts.iter().filter(|i| i.at >= head && i.at <= back.at) {
+                    for op in &i.ops {
+                        if let Some((n, count)) = op.sgpr() {
+                            regs.extend(n..n + u16::from(count));
+                        }
+                    }
+                }
+            }
+        }
         for (k, inst) in insts.iter().enumerate() {
             let next = insts.get(k + 1).map(|i| i.at);
             if starts.contains(&inst.at) {
-                if !open && let Some(prov) = carried.remove(&inst.at) {
-                    self.sprov = prov;
+                if let Some(prov) = carried.remove(&inst.at) {
+                    if open {
+                        let at = |m: &HashMap<u16, Prov>, r: u16| {
+                            m.get(&r).cloned().unwrap_or(Prov::Sgpr(r))
+                        };
+                        let regs: BTreeSet<u16> =
+                            self.sprov.keys().chain(prov.keys()).copied().collect();
+                        for r in regs {
+                            if at(&self.sprov, r) != at(&prov, r) {
+                                self.sprov.insert(r, Prov::Unknown);
+                            }
+                        }
+                    } else {
+                        self.sprov = prov;
+                    }
+                }
+                if let Some(regs) = loop_regs.get(&inst.at) {
+                    for (r, p) in self.sprov.iter_mut() {
+                        if regs.contains(r) && matches!(p, Prov::Imm(_)) {
+                            *p = Prov::Unknown;
+                        }
+                    }
                 }
                 self.vconst.clear();
                 if open {
@@ -3362,8 +3407,11 @@ impl Translator {
                 }
             }
             "s_brev_b32" => {
+                // A constant source stays a known constant (sampler words built inline, #750).
+                let folded = self.const_operand(&ops[1]).map(u32::reverse_bits);
                 if let Some((n, _)) = ops[0].sgpr() {
-                    self.sprov.insert(n, Prov::Unknown);
+                    self.sprov
+                        .insert(n, folded.map_or(Prov::Unknown, Prov::Imm));
                 }
                 let a = self.source(inst, 0, false)?;
                 let d = self.dst(&ops[0])?;
@@ -4349,6 +4397,20 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         }
     }
 
+    /// The value of a scalar source known at translation time: an inline or literal constant,
+    /// or an SGPR last set from one.
+    fn const_operand(&self, op: &Operand) -> Option<u32> {
+        match *op {
+            Operand::Int(v) => Some(v as u32),
+            Operand::Literal(v) => Some(v),
+            Operand::Sgpr { n, count: 1 } => match self.sprov.get(&n) {
+                Some(&Prov::Imm(v)) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn image_sampler(&mut self, inst: &Inst) -> Result<String, Unsupported> {
         if self.root.is_some()
             && let Some((n, _)) = inst.ops.get(3).and_then(Operand::sgpr)
@@ -4360,9 +4422,48 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             let entry = off / 16;
             self.samplers.insert((table, entry));
             Ok(format!("smp_table{table}_{entry}"))
+        } else if let Some(words) = self.const_sampler_words(inst) {
+            // Sampler words built from constants (#750): the bank's static sampler of the same
+            // state, or the fallback with the reason in a `SMP0` layout line.
+            match decode_sampler(words).and_then(|s| bank_register(&s)) {
+                Ok(reg) => {
+                    self.inline_samplers.insert(reg);
+                    Ok(format!("smp_inline{reg}"))
+                }
+                Err(why) => {
+                    self.smp0_reasons
+                        .insert(format!("constant sampler outside the bank: {why}"));
+                    Ok("smp0".into())
+                }
+            }
         } else {
+            // Words the shader builds itself, not all of them constants: logged once by d3d12_xs.
+            // (Words loaded from memory of unmodelled origin are a different case.)
+            if let Some((n, _)) = inst.ops.get(3).and_then(Operand::sgpr)
+                && (0..4)
+                    .any(|i| matches!(self.sprov.get(&(n + i)), Some(Prov::Imm(_) | Prov::Unknown)))
+            {
+                self.smp0_reasons
+                    .insert("sampler words built from values not known at translation".into());
+            }
             Ok("smp0".into())
         }
+    }
+
+    /// The four sampler words of an image instruction when each is a constant.
+    fn const_sampler_words(&self, inst: &Inst) -> Option<[u32; 4]> {
+        let (n, count) = inst.ops.get(3).and_then(Operand::sgpr)?;
+        if count != 4 {
+            return None;
+        }
+        let mut words = [0u32; 4];
+        for (i, w) in words.iter_mut().enumerate() {
+            match self.sprov.get(&(n + i as u16)) {
+                Some(&Prov::Imm(v)) => *w = v,
+                _ => return None,
+            }
+        }
+        Some(words)
     }
 
     /// image_sample* on 1D, 2D, 3D, 1D-array and 2D-array textures (MIMG `dim` 0, 1, 2, 4, 5), with
@@ -5075,6 +5176,11 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
                 "SamplerState smp_table{table}_{entry} : register(s{entry}, space{space});"
             ));
         }
+        for &reg in &self.inline_samplers {
+            out.push(format!(
+                "SamplerState smp_inline{reg} : register(s{reg}, space{INLINE_SAMPLER_SPACE});"
+            ));
+        }
         if self.uses_class_f16 {
             out.push(
                 "bool bx_class_f16(uint u, uint m) { uint h = u & 0xffffu; bool n = (h >> 15) != 0u; uint e = (h >> 10) & 0x1fu; \
@@ -5326,6 +5432,7 @@ pub fn translate_pair_rooted(
     for &(table, entry) in vt.samplers.union(&pt.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
+    layout.push_str(&inline_sampler_lines(&[&vt, &pt]));
     for &(table, dim) in vt.texture_arrays.union(&pt.texture_arrays) {
         layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
     }
@@ -5467,6 +5574,24 @@ pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
     Ok((src.join("\n") + "\n", params))
 }
 
+/// `USE ISMP <register>` for each inline-sampler bank entry the stages sample through, and
+/// `SMP0 <reason>` for each reason a sample used the fallback sampler instead (#750).
+fn inline_sampler_lines(stages: &[&Translator]) -> String {
+    let regs: BTreeSet<u32> = stages
+        .iter()
+        .flat_map(|t| t.inline_samplers.iter().copied())
+        .collect();
+    let reasons: BTreeSet<&String> = stages.iter().flat_map(|t| t.smp0_reasons.iter()).collect();
+    let mut lines = String::new();
+    for reg in regs {
+        lines.push_str(&format!("USE ISMP {reg}\n"));
+    }
+    for why in reasons {
+        lines.push_str(&format!("SMP0 {why}\n"));
+    }
+    lines
+}
+
 /// The host layout lines of a translation's stages: `USE CB`, `USE TEX`, `USE SMP`, `USE TEXARR`,
 /// `USE UAVBUF`, `USE UAVTEX`, `USE ROOT`.
 fn use_lines(stages: &[&Translator]) -> String {
@@ -5490,6 +5615,7 @@ fn use_lines(stages: &[&Translator]) -> String {
     for (table, entry) in union(|t| &t.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
+    layout.push_str(&inline_sampler_lines(stages));
     let arrays: BTreeSet<(u32, u8)> = stages
         .iter()
         .flat_map(|t| t.texture_arrays.iter().copied())
@@ -5622,6 +5748,7 @@ pub fn translate_compute_rooted(
     for &(table, entry) in &ct.typed_buffers {
         layout.push_str(&format!("USE FMT {table} {entry}\n"));
     }
+    layout.push_str(&inline_sampler_lines(&[&ct]));
     for param in ct.root_uses() {
         layout.push_str(&format!("USE ROOT {param}\n"));
     }

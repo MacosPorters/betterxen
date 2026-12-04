@@ -91,7 +91,7 @@ This is where the shader translator becomes the critical path, and where the hos
 4. **The first pipelines.** The clear pipeline, the display-mapping compute shader, and whatever the first reference screen draws with, created on the host on first use.
    *State (2026-11-30):* vertex/pixel pipelines are translated at first draw (opt-in, `BX_CONSOLE_SHADERS=1`), and every one the build draws with in its first two minutes translates. Compute pipelines are not translated; their dispatches are skipped (#746).
 5. **Descriptors and memory the shaders read.** The descriptor model the translated shaders expect; contents of textures placed in title memory (today a logged stub); title-written constant and vertex data reaching the GPU.
-   *State (2026-11-30):* descriptors the title copies itself are followed, and root signature layouts are passed to the translator. Open: texture contents (#745), and why the first screen shows only its background bars (#744). Known simplification: shaders whose sampler is not taken from a descriptor table sample with one fixed sampler (#750). Descriptor tables are widened to 256 entries (#751).
+   *State (2026-11-30):* descriptors the title copies itself are followed, and root signature layouts are passed to the translator. Open: texture contents (#745), and why the first screen shows only its background bars (#744). Known simplification: shaders whose sampler is neither taken from a descriptor table nor built from constants in the bank of common sampler states sample with one fixed sampler (#750). Descriptor tables are widened to 256 entries (#751).
 
 ### Menus to Playable — known work and unknowns
 
