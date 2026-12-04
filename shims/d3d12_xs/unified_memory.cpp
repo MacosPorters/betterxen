@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -95,7 +96,28 @@ struct Counters {
     std::atomic<uint64_t> dropped{0}, kept_before{0}, released{0};
     std::atomic<uint64_t> absent{0}, refused_heap{0}, refused_buffer{0}, too_large{0}, no_start{0};
     std::atomic<uint64_t> not_asked{0};                       // uses of a range the host refused shortly before
+    std::atomic<uint64_t> changed{0};                         // the title's mapping changed while the host wrapped it
 } g_counts;
+
+// Wraps in progress (wrap): the host calls run without xmem's remap guard, so the mapping
+// listener marks each one a change overlaps, and its buffer is not kept. g_lock held.
+struct Wrapping {
+    uint64_t base, len;
+    bool changed;
+};
+std::vector<Wrapping*> g_wrapping;
+
+// BX_TEST_UNIFIED_WRAP_DELAY_MS: milliseconds the host calls of each wrap are made to take longer,
+// for the conformance test of #879 (a host call that blocks must not hold up the title's remaps).
+// Off unless set.
+DWORD wrap_delay_ms() {
+    static const DWORD ms = [] {
+        char v[16] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_TEST_UNIFIED_WRAP_DELAY_MS", v, sizeof(v));
+        return n > 0 && n < sizeof(v) ? static_cast<DWORD>(std::strtoul(v, nullptr, 10)) : 0ul;
+    }();
+    return ms;
+}
 
 void log(bx_log_level_t level, const char* detail) { bx_log_emit(level, "d3d12_xs", "unified_memory", detail); }
 
@@ -117,39 +139,72 @@ uint64_t page_end(uint64_t address) { return (address + kPage - 1) & ~(kPage - 1
 // The host buffer over [base, base + len) of memory, handed to `keep` while the title's mappings
 // of the range cannot change: what `keep` records is told of every later change by the mapping
 // listener, with none missed between the wrapping and the recording. No lock of this file is held
-// by the caller: the remap guard is taken first (bx_xmem_internal.h), and the title's pages are
-// mapped under it. `keep` returns false to have the buffer released (E_ABORT, no reason counted).
+// by the caller. xmem's remap guard is held only to map the title's pages and register the wrap,
+// and again to decide and run `keep`; never across the host's calls (#879): a host call that
+// blocks would otherwise hold up every remap of the title's memory, and with it the title. A change
+// of the range while the host wraps it is seen by the listener (g_wrapping), and the buffer is then
+// released: the caller copies instead. `keep` returns false to have the buffer released (E_ABORT,
+// no reason counted).
 template <typename Keep>
 HRESULT wrap(uint64_t base, uint64_t len, D3D12_RESOURCE_FLAGS flags, std::atomic<uint64_t>** why, Keep keep) {
     *why = nullptr;
+    Wrapping wrapping{base, len, false};
     bx_xmem_remap_guard_enter();
     bx_xmem_map_range(base, len);   // slots xmem has recorded and not mapped yet
-    HRESULT hr = E_FAIL;
-    if (!bx_title_memory_present(base, len)) {
+    const bool present = bx_title_memory_present(base, len);
+    if (present) {
+        std::lock_guard<std::mutex> guard(g_lock);
+        g_wrapping.push_back(&wrapping);
+    }
+    bx_xmem_remap_guard_leave();
+    if (!present) {
         *why = &g_counts.absent;
+        return E_FAIL;
+    }
+
+    if (const DWORD delay = wrap_delay_ms()) Sleep(delay);
+    ID3D12Resource* buffer = nullptr;
+    ID3D12Heap* heap = nullptr;
+    HRESULT hr = g_device13->OpenExistingHeapFromAddress1(reinterpret_cast<const void*>(static_cast<uintptr_t>(base)),
+                                                          static_cast<SIZE_T>(len), __uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap));
+    if (FAILED(hr) || !heap) {
+        *why = &g_counts.refused_heap;
+        hr = FAILED(hr) ? hr : E_FAIL;
     } else {
-        ID3D12Heap* heap = nullptr;
-        hr = g_device13->OpenExistingHeapFromAddress1(reinterpret_cast<const void*>(static_cast<uintptr_t>(base)),
-                                                      static_cast<SIZE_T>(len), __uuidof(ID3D12Heap), reinterpret_cast<void**>(&heap));
-        if (FAILED(hr) || !heap) {
-            *why = &g_counts.refused_heap;
+        const D3D12_RESOURCE_DESC desc = buffer_desc(len, flags);
+        hr = g_device->CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                            reinterpret_cast<void**>(&buffer));
+        heap->Release();   // the buffer keeps its heap
+        if (FAILED(hr) || !buffer) {
+            *why = &g_counts.refused_buffer;
             hr = FAILED(hr) ? hr : E_FAIL;
-        } else {
-            ID3D12Resource* buffer = nullptr;
-            const D3D12_RESOURCE_DESC desc = buffer_desc(len, flags);
-            hr = g_device->CreatePlacedResource(heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
-                                                reinterpret_cast<void**>(&buffer));
-            heap->Release();   // the buffer keeps its heap
-            if (FAILED(hr) || !buffer) {
-                *why = &g_counts.refused_buffer;
-                hr = FAILED(hr) ? hr : E_FAIL;
-            } else if (!keep(buffer)) {
-                buffer->Release();
-                hr = E_ABORT;
+            buffer = nullptr;
+        }
+    }
+
+    bool kept = false;
+    bx_xmem_remap_guard_enter();
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        changed = wrapping.changed;
+        for (size_t i = 0; i < g_wrapping.size(); ++i) {
+            if (g_wrapping[i] == &wrapping) {
+                g_wrapping[i] = g_wrapping.back();
+                g_wrapping.pop_back();
+                break;
             }
         }
     }
+    if (buffer && changed) {
+        *why = &g_counts.changed;
+        hr = E_ABORT;
+    } else if (buffer) {
+        kept = keep(buffer);
+        if (!kept) hr = E_ABORT;
+    }
     bx_xmem_remap_guard_leave();
+    if (buffer && !kept) buffer->Release();   // a host call too: after the guard
     return hr;
 }
 
@@ -160,6 +215,7 @@ void note_failure(std::atomic<uint64_t>* why, uint64_t base, uint64_t len, HRESU
     const char* reason = why == &g_counts.absent ? "not all of it is mapped memory"
                          : why == &g_counts.refused_heap ? "the host refused the memory"
                          : why == &g_counts.refused_buffer ? "the host refused a buffer on it"
+                         : why == &g_counts.changed        ? "the title's mapping changed while it was wrapped"
                                                            : "larger than this layer wraps";
     char detail[200];
     std::snprintf(detail, sizeof(detail), "title memory 0x%llx..0x%llx is copied, not shared: %s (hr=0x%08lx); total=%llu",
@@ -253,6 +309,9 @@ void mapping_changed(uint64_t begin, uint64_t end) {
             } else {
                 ++i;
             }
+        }
+        for (Wrapping* w : g_wrapping) {
+            if (w->base < end && w->base + w->len > begin) w->changed = true;
         }
         for (size_t i = 0; i < g_refused.size();) {
             if (g_refused[i].base < end && g_refused[i].base + g_refused[i].len > begin) {
@@ -406,6 +465,7 @@ bool bx_unified_cover(uint64_t va, uint64_t size, UINT element, bool earlier_sta
     }
     if (!*host) {
         note_failure(why, base, len, hr);
+        if (why == &g_counts.changed) return false;   // the memory is new: it may be asked for again
         std::lock_guard<std::mutex> guard(g_lock);
         if (g_refused.size() >= kRefusedMax) g_refused.clear();
         g_refused.push_back({base, len, g_submissions.load()});
@@ -476,15 +536,16 @@ void bx_unified_note_submission() {
     uint64_t due = next.load();
     if (tick < due || !next.compare_exchange_strong(due, tick + 10000)) return;
     auto n = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load()); };
-    char detail[640];
+    char detail[768];
     std::snprintf(detail, sizeof(detail),
                   "shared with the title: %llu placed buffers (%.1f MiB of title memory); covers for views and bound memory: %zu live "
                   "(%.1f MiB), %llu made, used by %llu views and %llu bindings; dropped after a remap or free %llu (kept, the change "
                   "lay before what is read: %llu), released %llu, waiting %zu; copied instead: memory absent %llu, heap refused "
-                  "%llu, buffer refused %llu, too large %llu, no start fits the elements %llu, refused shortly before %llu",
+                  "%llu, buffer refused %llu, too large %llu, no start fits the elements %llu, refused shortly before %llu, mapping "
+                  "changed while wrapped %llu",
                   n(g_counts.buffers), g_counts.buffer_bytes.load() / 1048576.0, live, g_counts.cover_bytes.load() / 1048576.0,
                   n(g_counts.covers), n(g_counts.for_views), n(g_counts.for_bound), n(g_counts.dropped), n(g_counts.kept_before),
                   n(g_counts.released), waiting, n(g_counts.absent), n(g_counts.refused_heap), n(g_counts.refused_buffer),
-                  n(g_counts.too_large), n(g_counts.no_start), n(g_counts.not_asked));
+                  n(g_counts.too_large), n(g_counts.no_start), n(g_counts.not_asked), n(g_counts.changed));
     log(BX_LOG_INFO, detail);
 }
