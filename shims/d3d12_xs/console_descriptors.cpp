@@ -421,23 +421,22 @@ bool constant_in_place(uint64_t title_va, uint64_t size, D3D12_CONSTANT_BUFFER_V
     return true;
 }
 
-/* An array slice (descriptor indexing, #822): host descriptors past the title's in the heap of the
-   table, holding the table's first `span` entries for a draw or dispatch that reads it at computed
-   entries (gfx10-translate ARRAY_META_SPACE). Slot 0 is unused, slot 1 the metadata, slot 2 + 2e
-   entry e as a texture and slot 3 + 2e as a raw buffer; entry `span` is always null. */
+/* An array slice holds the table's first `span` entries past the title's host descriptors.
+   Metadata is followed by typed slots for each entry, including a trailing null entry. */
 struct Slice {
     const ID3D12DescriptorHeap* heap;   // host heap, not referenced: checked again at submission
     uint64_t table;                     // the title's table
     UINT index;                         // the slice's first descriptor in the host heap
     UINT at;                            // its position in the ring (index - the title's descriptors)
     UINT span;
-    bool textures, buffers;
+    uint32_t texture_dims;
+    bool buffers;
 };
 
 constexpr UINT kSliceAlign = 8;   // slices start at multiples of this past the title's descriptors
 
 UINT slice_size(UINT span) {
-    const UINT n = 2 + 2 * (span + 1);
+    const UINT n = 2 + kBxSliceStride * (span + 1);
     return (n + kSliceAlign - 1) / kSliceAlign * kSliceAlign;
 }
 
@@ -809,7 +808,7 @@ static void record_work(ID3D12GraphicsCommandList* list, const std::shared_ptr<B
             const D3D12_GPU_DESCRIPTOR_HANDLE gpu{ring.host_gpu + static_cast<UINT64>(index) * ring.increment};
             if (compute) list->SetComputeRootDescriptorTable(arrays[a].host_param, gpu);
             else list->SetGraphicsRootDescriptorTable(arrays[a].host_param, gpu);
-            draw.slices.push_back({ring.heap, table, index, index - ring.title_count, arrays[a].span, arrays[a].textures, arrays[a].buffers});
+            draw.slices.push_back({ring.heap, table, index, index - ring.title_count, arrays[a].span, arrays[a].texture_dims, arrays[a].buffers});
         }
     }
     std::lock_guard<std::mutex> guard(g_list_lock);
@@ -1024,12 +1023,44 @@ namespace {
    from wrapping onto copies of the same submission. */
 constexpr uint64_t kSliceCopyBudget = 8ull << 20;
 
-void null_texture(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE host) {
+struct ArrayTexture {
+    uint32_t mask;
+    UINT slot;
+    D3D12_SRV_DIMENSION view;
+};
+
+constexpr ArrayTexture kArrayTextures[] = {
+    {1u << 0, kBxSlice1d, D3D12_SRV_DIMENSION_TEXTURE1D},
+    {1u << 1, kBxSlice2d, D3D12_SRV_DIMENSION_TEXTURE2D},
+    {1u << 5, kBxSlice2dArray, D3D12_SRV_DIMENSION_TEXTURE2DARRAY},
+};
+
+D3D12_SRV_DIMENSION array_texture_dimension(const View& view) {
+    if (view.kind != ViewKind::Srv || !view.resource) return D3D12_SRV_DIMENSION_UNKNOWN;
+    if (view.has_srv_desc) return view.srv.ViewDimension;
+    const auto desc = view.resource->GetDesc();
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && desc.DepthOrArraySize == 1) {
+        return D3D12_SRV_DIMENSION_TEXTURE1D;
+    }
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1) {
+        return desc.DepthOrArraySize > 1 ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
+    }
+    return D3D12_SRV_DIMENSION_UNKNOWN;
+}
+
+void null_texture(ID3D12Device* device, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE host) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.ViewDimension = dim;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    d.Texture2D.MipLevels = 1;
+    if (dim == D3D12_SRV_DIMENSION_TEXTURE1D) {
+        d.Texture1D.MipLevels = 1;
+    } else if (dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+        d.Texture2DArray.MipLevels = 1;
+        d.Texture2DArray.ArraySize = 1;
+    } else {
+        d.Texture2D.MipLevels = 1;
+    }
     device->CreateShaderResourceView(nullptr, &d, host);
 }
 
@@ -1157,20 +1188,25 @@ void fill_slice(ID3D12Device* device, const Slice& slice, BxTextureUploads* uplo
                 }
             }
         }
-        if (slice.textures) {
-            const bool texture = ok && view.kind == ViewKind::Srv && view.resource &&
-                                 !(view.has_srv_desc && view.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER);
-            if (texture) {
-                ID3D12Resource* contents = bx_xbox_texture_contents(view.resource, uploads);
-                device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, host(2 + 2 * e));
-                ++g_resolved;
-            } else {
-                null_texture(device, host(2 + 2 * e));
+        const UINT first = kBxSliceStride * e;
+        if (slice.texture_dims) {
+            const auto dim = ok ? array_texture_dimension(view) : D3D12_SRV_DIMENSION_UNKNOWN;
+            for (const auto& texture : kArrayTextures) {
+                if (!(slice.texture_dims & texture.mask)) continue;
+                const auto dst = host(first + texture.slot);
+                ID3D12Resource* contents = dim == texture.view ? bx_xbox_texture_contents(view.resource, uploads) : nullptr;
+                if (contents) {
+                    device->CreateShaderResourceView(contents, view.has_srv_desc ? &view.srv : nullptr, dst);
+                    ++g_resolved;
+                } else {
+                    null_texture(device, texture.view, dst);
+                }
             }
         }
         if (slice.buffers) {
-            if (ok) fill_buffer(device, view, owner, e, host(3 + 2 * e), &meta[1 + 2 * static_cast<size_t>(e)], copied);
-            else raw_buffer(device, nullptr, 0, 0, host(3 + 2 * e));
+            const auto dst = host(first + kBxSliceBuffer);
+            if (ok) fill_buffer(device, view, owner, e, dst, &meta[1 + 2 * static_cast<size_t>(e)], copied);
+            else raw_buffer(device, nullptr, 0, 0, dst);
         }
         if (view.resource && ok) view.resource->Release();
         if (owner) owner->Release();
@@ -1178,13 +1214,15 @@ void fill_slice(ID3D12Device* device, const Slice& slice, BxTextureUploads* uplo
     ID3D12Resource* buffer = nullptr;
     uint64_t offset = 0, taken = 0;
     if (ring_put(device, meta.data(), meta.size() * sizeof(uint32_t), &buffer, &offset, &taken)) {
-        raw_buffer(device, buffer, offset, (meta.size() * sizeof(uint32_t) + 3) & ~3ull, host(1));
+        raw_buffer(device, buffer, offset, (meta.size() * sizeof(uint32_t) + 3) & ~3ull, host(kBxSliceMeta));
     } else {
         // A null metadata view reads n = 0, so every index reads entry 0: entry 0 is made null too,
         // and the slice reads only zeros (logged).
-        raw_buffer(device, nullptr, 0, 0, host(1));
-        null_texture(device, host(2));
-        raw_buffer(device, nullptr, 0, 0, host(3));
+        raw_buffer(device, nullptr, 0, 0, host(kBxSliceMeta));
+        for (const auto& texture : kArrayTextures) {
+            if (slice.texture_dims & texture.mask) null_texture(device, texture.view, host(texture.slot));
+        }
+        if (slice.buffers) raw_buffer(device, nullptr, 0, 0, host(kBxSliceBuffer));
         uint64_t total = 0;
         if (sampled(g_slice_misses, &total)) {
             log(BX_LOG_WARN, "console_array_slice",
@@ -1297,7 +1335,10 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
         }
     }
     std::unordered_set<uint64_t> done;   // entries written for this submission
-    std::set<std::pair<const void*, UINT>> filled;   // slices written for it: (host heap, first descriptor)
+    // Draws using the same slice may request different view types. Merge their requirements
+    // before filling it once, in the order the submission first uses each slice.
+    std::map<std::pair<const void*, UINT>, size_t> slice_indices;
+    std::vector<std::pair<ID3D12Device*, Slice>> submission_slices;
     uint64_t copied = 0;                 // bytes of buffers copied into slices for it
     for (const Draw& draw : draws) {
         ID3D12Device* device = nullptr;
@@ -1316,9 +1357,18 @@ void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host
             else resolve(device, key, uses[u], entry, uploads.list ? &uploads : nullptr);
         }
         for (const Slice& slice : draw.slices) {
-            if (!filled.insert({slice.heap, slice.index}).second) continue;
-            fill_slice(device, slice, uploads.list ? &uploads : nullptr, &copied);
+            const auto [it, inserted] = slice_indices.try_emplace({slice.heap, slice.index}, submission_slices.size());
+            if (inserted) {
+                submission_slices.emplace_back(device, slice);
+            } else {
+                Slice& merged = submission_slices[it->second].second;
+                merged.texture_dims |= slice.texture_dims;
+                merged.buffers |= slice.buffers;
+            }
         }
+    }
+    for (const auto& [device, slice] : submission_slices) {
+        fill_slice(device, slice, uploads.list ? &uploads : nullptr, &copied);
     }
     if (uploads.list) {
         ctx->list->Close();

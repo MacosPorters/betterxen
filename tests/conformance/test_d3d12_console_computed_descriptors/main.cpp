@@ -39,6 +39,9 @@
  *   and a as c / 3 (UNORM results may differ from the correctly rounded quotient by one unit in the
  *   last place); an entry that holds no buffer view, or none, reads (0, 0, 0, 0);
  *   a raw load and a scalar load: the buffer's first dword, or 0.
+ * With BX_TEST_TEXTURE1D=1, entry 3 is a 1D texture. The shader reads texel 1 as 1D
+ * and texel (0,0) as 2D from the same computed entry. Only the matching view has
+ * a nonzero result. A byte-address buffer and both texture types share the slice.
  * The descriptor heap's GetDesc reports the 16 descriptors it was created with (the shim's host heap
  * holds more, for array slices).
  *
@@ -61,6 +64,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -96,6 +100,13 @@ const uint32_t kIndexedCs[] = {
     0xe0701020u, 0x80070c0du, 0xe0701024u, 0x80070e0du,
     0xf408080cu, 0xfa0000a0u, 0x7e020281u, 0x7e040283u, 0xbf8cc07fu, 0xe0303001u, 0x80080f01u,
     0xbf8c3f70u, 0xe0701028u, 0x80070f0du, 0xbf810000u};
+
+/* llvm-mc for gfx1030: image_load (1D, x=1) through the same s[12:19]
+ * descriptor as the 2D load, then write xyzw at byte 44 of the output. */
+const uint32_t kRead1d[] = {
+    0x7e200281, 0xf0001f00, 0x00031010, 0xbf8c3f70, 0xe078102c, 0x8007100d,
+};
+const uint8_t kTexels1d[8] = {0, 0, 0, 0, 153, 51, 102, 204};
 
 /* The texture's texel, R G B A bytes. */
 const uint8_t kTexel[4] = {0, 51, 255, 102};
@@ -387,6 +398,8 @@ const Work kWork[] = {
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    char mode[2] = {};
+    const bool test_1d = GetEnvironmentVariableA("BX_TEST_TEXTURE1D", mode, sizeof(mode)) == 1 && mode[0] == '1';
     char temp[MAX_PATH] = {};
     char cache[MAX_PATH + 64] = {};
     GetTempPathA(sizeof(temp), temp);
@@ -468,7 +481,9 @@ int main() {
               static_cast<unsigned long>(hr));
     }
 
-    const std::vector<uint8_t> cs = compute_container(kIndexedCs, sizeof(kIndexedCs) / 4, 1, 1, 1);
+    std::vector<uint32_t> shader(std::begin(kIndexedCs), std::end(kIndexedCs));
+    if (test_1d) shader.insert(shader.end() - 1, std::begin(kRead1d), std::end(kRead1d));
+    const std::vector<uint8_t> cs = compute_container(shader.data(), shader.size(), 1, 1, 1);
     void* pso = nullptr;
     {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
@@ -483,7 +498,8 @@ int main() {
 
     // The texture (entry 0), filled from an upload buffer that also backs the constant buffer view.
     constexpr UINT kRowPitch = 256;
-    void* upload = make_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, 2 * kRowPitch, D3D12_RESOURCE_FLAG_NONE,
+    constexpr UINT kUpload1dOffset = 2 * kRowPitch;
+    void* upload = make_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, (test_1d ? 3 : 2) * kRowPitch, D3D12_RESOURCE_FLAG_NONE,
                                D3D12_RESOURCE_STATE_GENERIC_READ);
     void* upload_ptr = nullptr;
     if (upload) slot<MapFn>(upload, kResMap)(upload, 0, nullptr, &upload_ptr);
@@ -501,8 +517,19 @@ int main() {
     slot<CreateCommittedFn>(dev, kDevCreateCommittedResource)(dev, &default_hp, D3D12_HEAP_FLAG_NONE, &tex_desc,
                                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                               __uuidof(ID3D12Resource), &tex);
+    void* tex1d = nullptr;
+    if (test_1d) {
+        tex_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        tex_desc.Width = 2;
+        hr = slot<CreateCommittedFn>(dev, kDevCreateCommittedResource)(dev, &default_hp, D3D12_HEAP_FLAG_NONE, &tex_desc,
+                                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                       __uuidof(ID3D12Resource), &tex1d);
+        CHECK(hr == S_OK && tex1d, "Texture1D creation hr=0x%08lx", static_cast<unsigned long>(hr));
+        if (!tex1d) return 1;
+    }
     if (upload_ptr) {
         std::memcpy(upload_ptr, kTexel, 4);
+        if (test_1d) std::memcpy(static_cast<uint8_t*>(upload_ptr) + kUpload1dOffset, kTexels1d, sizeof(kTexels1d));
         std::memset(static_cast<uint8_t*>(upload_ptr) + kRowPitch, 0x5a, kRowPitch);   // the constant buffer
     }
     void* uav_buffer = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -538,6 +565,7 @@ int main() {
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels = 1;
         slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, tex, &srv, entry(0));
+        if (test_1d) slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, tex1d, nullptr, entry(3));
         D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
         cbv.BufferLocation = slot<GetGpuVaFn>(upload, kResGetGpuVirtualAddress)(upload) + kRowPitch;
         cbv.SizeInBytes = 256;
@@ -583,6 +611,13 @@ int main() {
         src.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, kRowPitch};
         slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
         transition(list, tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (test_1d) {
+            dst.pResource = static_cast<ID3D12Resource*>(tex1d);
+            src.PlacedFootprint.Offset = kUpload1dOffset;
+            src.PlacedFootprint.Footprint.Width = 2;
+            slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
+            transition(list, tex1d, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
     }
     void* heaps[] = {heap};
     slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps);
@@ -616,6 +651,15 @@ int main() {
                 const float want = w.texture == 0 ? kTexel[c] / 255.0f : 0.0f;
                 CHECK(std::fabs(have - want) < 1e-3f, "dispatch %zu: texture entry %u component %c: %f, expected %f", k, w.texture,
                       "xyzw"[c], static_cast<double>(have), static_cast<double>(want));
+            }
+            if (test_1d) {
+                for (int c = 0; c < 4; ++c) {
+                    float have = 0;
+                    std::memcpy(&have, &got[11 + c], 4);
+                    const float want = w.texture == 3 ? kTexels1d[4 + c] / 255.0f : 0.0f;
+                    CHECK(std::fabs(have - want) < 1e-3f, "dispatch %zu: Texture1D entry %u component %c: %f, expected %f", k,
+                          w.texture, "xyzw"[c], static_cast<double>(have), static_cast<double>(want));
+                }
             }
             // The buffer reads. Entry 1, a constant buffer view, is a buffer of no format: its typed
             // load reads raw dwords (0x5a5a5a5a) and its raw loads its first dword.
@@ -653,6 +697,7 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
+    if (tex1d) slot<ReleaseFn>(tex1d, kRelease)(tex1d);
     for (void* obj : {rb, out, heap, uav_buffer, tex, upload, pso, root, fence, list, allocator, queue, dev}) {
         slot<ReleaseFn>(obj, kRelease)(obj);
     }
