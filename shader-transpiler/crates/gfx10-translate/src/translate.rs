@@ -5532,11 +5532,6 @@ pub fn build_vs(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
     let mut params = params;
     params.sort();
     let mut outs = vec!["float4 pos : SV_Position".to_string()];
-    let clip = t.exports.get("pos1").zip(t.ms_clip_distances);
-    if let Some((_, count)) = clip {
-        let ty = ["float", "float2", "float3", "float4"][(count - 1) as usize];
-        outs.push(format!("{ty} clip : SV_ClipDistance0"));
-    }
     outs.extend(
         params
             .iter()
@@ -5606,6 +5601,33 @@ pub fn build_ps(t: &Translator, vs_params: &[String]) -> Result<String, Unsuppor
     Ok(src.join("\n") + "\n")
 }
 
+fn share_graphics_format_slots(
+    first: &mut Translator,
+    pixel: &mut Translator,
+) -> Result<(), Unsupported> {
+    // The two stages share the pipeline's format codes: one slot per typed buffer of either.
+    let slots: Vec<(u32, u32)> = first
+        .typed_buffers
+        .union(&pixel.typed_buffers)
+        .copied()
+        .collect();
+    if slots.len() > FORMAT_SLOTS {
+        return refuse(format!(
+            "more than {FORMAT_SLOTS} typed buffers in one pipeline"
+        ));
+    }
+    first.format_slots = slots.clone();
+    pixel.format_slots = slots;
+    Ok(())
+}
+
+fn write_format_uses(layout: &mut String, slots: &[(u32, u32)]) {
+    // Format-code slot k is the k-th USE FMT line.
+    for &(table, entry) in slots {
+        layout.push_str(&format!("USE FMT {table} {entry}\n"));
+    }
+}
+
 /// Translates a VS/PS pair of decoded instructions.
 pub fn translate_pair(vs: &[Inst], ps: &[Inst]) -> Result<Translation, Unsupported> {
     translate_pair_rooted(vs, ps, None)
@@ -5626,15 +5648,7 @@ pub fn translate_pair_rooted(
     let mut pt = translator(Stage::Pixel);
     vt.run(vs)?;
     pt.run(ps)?;
-    // The two stages share the pipeline's format codes: one slot per typed buffer of either.
-    let slots: Vec<(u32, u32)> = vt.typed_buffers.union(&pt.typed_buffers).copied().collect();
-    if slots.len() > FORMAT_SLOTS {
-        return refuse(format!(
-            "more than {FORMAT_SLOTS} typed buffers in one pipeline"
-        ));
-    }
-    vt.format_slots = slots.clone();
-    pt.format_slots = slots.clone();
+    share_graphics_format_slots(&mut vt, &mut pt)?;
     let (vs_hlsl, params) = build_vs(&vt)?;
     let ps_hlsl = build_ps(&pt, &params)?;
     let mut layout = String::new();
@@ -5675,10 +5689,7 @@ pub fn translate_pair_rooted(
     for table in vt.buffer_arrays.union(&pt.buffer_arrays) {
         layout.push_str(&format!("USE BUFARR {table}\n"));
     }
-    // Format-code slot k is the k-th `USE FMT` line.
-    for &(table, entry) in &slots {
-        layout.push_str(&format!("USE FMT {table} {entry}\n"));
-    }
+    write_format_uses(&mut layout, &vt.format_slots);
     // Root descriptors and constants a stage reads, declared at the title's own registers.
     for param in vt.root_uses().union(&pt.root_uses()) {
         layout.push_str(&format!("USE ROOT {param}\n"));
@@ -5896,20 +5907,22 @@ pub fn translate_mesh_pair_rooted(
 ) -> Result<MeshTranslation, Unsupported> {
     let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
     mt.run(ms)?;
-    finish_mesh_pair(&mt, ps, root)
+    finish_mesh_pair(&mut mt, ps, root)
 }
 
 pub(crate) fn finish_mesh_pair(
-    mt: &Translator,
+    mt: &mut Translator,
     ps: Option<&[Inst]>,
     root: Option<&RootLayout>,
 ) -> Result<MeshTranslation, Unsupported> {
     let Some(ps) = ps else {
         let (ms_hlsl, _) = build_ms_for_attrs(mt, Some(&BTreeSet::new()))?;
+        let mut layout = use_lines(&[mt]);
+        write_format_uses(&mut layout, &mt.format_slots());
         return Ok(MeshTranslation {
             ms_hlsl,
             ps_hlsl: String::new(),
-            layout: use_lines(&[mt]),
+            layout,
         });
     };
     let mut pt = match root {
@@ -5917,12 +5930,15 @@ pub(crate) fn finish_mesh_pair(
         None => Translator::new(Stage::Pixel),
     };
     pt.run(ps)?;
+    share_graphics_format_slots(mt, &mut pt)?;
     let (ms_hlsl, params) = build_ms_for_attrs(mt, Some(&pt.attrs))?;
     let ps_hlsl = build_ps(&pt, &params)?;
+    let mut layout = use_lines(&[mt, &pt]);
+    write_format_uses(&mut layout, &mt.format_slots);
     Ok(MeshTranslation {
         ms_hlsl,
         ps_hlsl,
-        layout: use_lines(&[mt, &pt]),
+        layout,
     })
 }
 

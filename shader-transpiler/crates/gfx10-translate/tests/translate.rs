@@ -1918,6 +1918,46 @@ fn mesh_shader_without_pixel_shader() {
     assert!(with_ps.ps_hlsl.contains("float4 attr0 : PARAM0"));
 }
 
+/// The mesh stage reads table entry 1 (s16); the pixel stage reads entry 0 (s8).
+/// Both use an unformatted descriptor and take the format from the pipeline's root constants.
+#[test]
+fn mesh_pipeline_shares_typed_buffer_format_slots() {
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let load = |table, offset| {
+        format!("{table} be930380 f4080509 {offset} 7e280280 bf8cc07f e0002000 80051514 bf8c3f70")
+    };
+    let ms = decode(&words(&format!(
+        "{} {MESH_TRIANGLE}",
+        load("be920310", "fa000020")
+    )))
+    .unwrap();
+    let ps = decode(&words(&format!(
+        "{} f800180f 15151515 bf810000",
+        load("be920308", "fa000000")
+    )))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    let translate = |ps| translate_mesh_pair_rooted(&ms, ps, [128, 1, 1], 128, 128, Some(&root));
+    let linked = translate(Some(&ps)).unwrap();
+    assert_eq!(
+        linked.layout,
+        "USE CB 0\nUSE CB 1\nUSE FMT 0 0\nUSE FMT 0 1\n"
+    );
+    assert!(linked.ms_hlsl.contains("uint c = bx_fmt[0][1];"));
+    assert!(linked.ps_hlsl.contains("uint c = bx_fmt[0][0];"));
+    let depth = translate(None).unwrap();
+    assert_eq!(depth.layout, "USE CB 1\nUSE FMT 0 1\n");
+    assert!(depth.ms_hlsl.contains("uint c = bx_fmt[0][0];"));
+}
+
 #[test]
 fn mesh_shader_entry_registers_allocation_and_exports() {
     use gfx10_translate::translate_mesh_pair_rooted;

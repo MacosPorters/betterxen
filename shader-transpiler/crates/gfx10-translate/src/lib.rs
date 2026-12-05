@@ -68,7 +68,7 @@ pub fn translate_mesh_blobs_rooted(
     } else {
         Some(decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?)
     };
-    translate::finish_mesh_pair(&mt, psi.as_deref(), root)
+    translate::finish_mesh_pair(&mut mt, psi.as_deref(), root)
 }
 
 /// Decodes and translates a compute shader blob (console `DXBC` container with `PSV0` and

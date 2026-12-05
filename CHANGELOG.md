@@ -143,6 +143,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **Mesh pipelines bind the typed-buffer formats used by their shaders.** The mesh and pixel stages use one shared slot order for their format constants. A linked draw checks that two differently formatted buffers reach the correct stages and verifies the pixels passed through PresentX.
 - Translate mesh shaders that use packed half-floats, carry and borrow masks, 64-bit comparisons, clip-distance exports, or embedded constants. Mesh pipelines emit only the interpolants the linked pixel shader reads.
 - **Host memory for title memory (#782): committed buffers are shared, mapped buffer copies are synced by changed pages, and texture memory goes when the title frees its memory.**
   - **Committed buffers** (`committed.cpp`): a committed buffer whose XMemAlloc memory the host can wrap is now that memory, as a placed buffer is (unified memory, ADR 0011). No host copy is kept and nothing is copied at Map, Unmap or submission. Logged as `committed_unified` (count and bytes). When the title releases one, its host buffer is released first and its XMemFree waits 64 submissions (`committed_unified_freed`), so no host buffer still wraps memory that xmem hands out again.
