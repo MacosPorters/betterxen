@@ -673,7 +673,7 @@ pub fn decode_one(words: &[u32], at: usize) -> Result<Inst, DecodeError> {
                 let nsrc = if op < 256 {
                     2
                 } else if op < 320 {
-                    if name.starts_with("v_cndmask") { 3 } else { 2 }
+                    if matches!(op, 257 | 296..=298) { 3 } else { 2 }
                 } else if (384..512).contains(&op) {
                     1
                 } else if three_sources(name) {

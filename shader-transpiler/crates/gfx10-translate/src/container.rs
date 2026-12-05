@@ -185,6 +185,41 @@ pub fn psv0_mesh_outputs(blob: &[u8]) -> Option<(u32, u32, bool)> {
     Some((half(12), half(14), info[27] == 2))
 }
 
+/// A single clip-distance vector at semantic index zero, with no other
+/// position-related system outputs. The OSG1 element layout is defined by
+/// DXC's DxilProgramSignatureElement (32 bytes).
+pub(crate) fn mesh_clip_distances(blob: &[u8]) -> Option<u32> {
+    let sig = dxbc_chunk(blob, b"OSG1")?;
+    let count = u32_at(sig, 0)? as usize;
+    let offset = u32_at(sig, 4)? as usize;
+    if offset < 8 {
+        return None;
+    }
+    let end = offset.checked_add(count.checked_mul(32)?)?;
+    let mut clip = None;
+    for entry in sig.get(offset..end)?.chunks_exact(32) {
+        match u32_at(entry, 12)? {
+            2 => {
+                let mask = entry[24];
+                if clip.is_some()
+                    || u32_at(entry, 0)? != 0
+                    || u32_at(entry, 8)? != 0
+                    || u32_at(entry, 16)? != 3
+                    || !matches!(mask, 1 | 3 | 7 | 15)
+                {
+                    return None;
+                }
+                clip = Some(mask.count_ones());
+            }
+            // Cull distance, render target/viewport array index, and shading rate
+            // require additional information to place the hardware position exports.
+            3..=5 | 24 => return None,
+            _ => {}
+        }
+    }
+    clip
+}
+
 /// Extract section 6 (RDNA 2 machine code) from an `ACCC` chunk carrying an `FSPX` v1 section
 /// table (either 16-byte `{id, offset, size, 0}` entries or 12-byte `{id, offset, size}` entries).
 fn extract_accc_fspx_code(blob: &[u8]) -> Option<Result<Vec<u8>, ContainerError>> {
