@@ -28,6 +28,7 @@ remains unsupported.
 
 ### Added
 - **Console shaders translate `v_ffbh_u32`.** The instruction counts leading zeros and returns all-one bits on zero input.
+- **Translated shaders can load 1D textures from indexed descriptor tables.** Array slices give 1D, 2D and 2D-array textures dimension-specific slots with matching null views. The descriptor ring reserves four slots per entry to keep its slice capacity.
 - **Console shaders translate `s_mulk_i32`.** The signed immediate multiplies the destination modulo 2³² and preserves the scalar condition flag.
 - **Raw buffer loads with an index and a byte offset use the bound view stride at fixed table entries.** The translator obtains the stride from existing descriptor-table metadata.
 - **Console shaders translate `v_bcnt_u32_b32`.** It counts the set bits in a dword and adds the accumulator with 32-bit wraparound.

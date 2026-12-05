@@ -207,25 +207,21 @@ pub const FORMAT_SLOTS: usize = 8;
 ///   ARRAY_META_SPACE + i)`. Word 0 is the number of entries of the table the slice holds (n);
 ///   words 1 + 2e and 2 + 2e are entry e's format code (as [`FORMAT_KIND_32`] and its neighbours, 0
 ///   when it is not a typed buffer view) and its element stride in bytes (slot 0 is unused);
-/// * slot 2 + 2e: entry e as a texture, or a null texture view when it holds no texture;
-/// * slot 3 + 2e: entry e as a raw buffer, or a null buffer view when it holds no buffer.
+/// * slot 2 + 4e: entry e as a 2D texture.
+/// * slot 3 + 4e: entry e as a raw buffer.
+/// * slot 4 + 4e: entry e as a 1D texture.
+/// * slot 5 + 4e: entry e as a 2D array texture.
 ///
-/// Even slots of a ring only ever hold texture views and odd ones buffer views, whichever slice
-/// they belong to at the moment.
-///
-/// Textures are read from `Texture2D<float4> texarr{i}_2d[] : register(t0, space
-/// TEXTURE_ARRAY_SPACE_2D + i)` (and `Texture2DArray` in TEXTURE_ARRAY_SPACE_2D_ARRAY + i), buffers
-/// from `ByteAddressBuffer bxbufarr{i}[] : register(t0, space BUFFER_ARRAY_SPACE + i)`, all three
-/// starting at slot 2. The slice holds n + 1 entries, the last always null, and a computed index
-/// is clamped to n: a shader never reads past the slice, an index past the table reads 0, and a
-/// slot only ever holds its own kind of view or a null one, so an entry that holds another kind of
-/// view (a constant buffer read as a texture) or none reads 0. Named in `USE TEXARR
-/// <root parameter> <dim>` (dim as the MIMG field: 1 2D, 5 2D array) and `USE BUFARR <root
-/// parameter>` layout lines.
+/// Every range starts at its own first slot and advances four slots per entry. The slice holds
+/// n + 1 entries, the last always null, and a computed index is clamped to n. Each range contains
+/// only views of its own kind or matching null views. The layout uses `USE TEXARR <root parameter>
+/// <dim>` (the MIMG field: 0 1D, 1 2D, 5 2D array) and `USE BUFARR <root parameter>`.
 pub const TEXTURE_ARRAY_SPACE_2D: u32 = 400;
 pub const TEXTURE_ARRAY_SPACE_2D_ARRAY: u32 = 500;
 pub const BUFFER_ARRAY_SPACE: u32 = 600;
 pub const ARRAY_META_SPACE: u32 = 700;
+pub const TEXTURE_ARRAY_SPACE_1D: u32 = 800;
+const ARRAY_DESCRIPTOR_STRIDE: u32 = 4;
 
 /// tbuffer formats with a host input format: (buffer format, DXGI name, components, float).
 const TBUF_FORMATS: &[(&str, &str, usize, bool)] = &[
@@ -452,6 +448,15 @@ if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r;",
     )
 }
 
+fn texture_array_kind(dim: u8) -> Option<(&'static str, &'static str, u32)> {
+    match dim {
+        0 => Some(("Texture1D", "1d", TEXTURE_ARRAY_SPACE_1D)),
+        1 => Some(("Texture2D", "2d", TEXTURE_ARRAY_SPACE_2D)),
+        5 => Some(("Texture2DArray", "2darray", TEXTURE_ARRAY_SPACE_2D_ARRAY)),
+        _ => None,
+    }
+}
+
 /// HLSL for the array slice of root parameter `t`'s table (see [`ARRAY_META_SPACE`]): the clamped
 /// entry (`bx_arre{t}`) and, with `buffers`, the buffer array and its reads: an aligned dword
 /// (`bx_arrw{t}`), a dword at any byte address (`bx_arrb{t}`), the entry's stride
@@ -471,7 +476,7 @@ fn array_helpers(t: u32, buffers: bool) -> Vec<String> {
                 BUFFER_ARRAY_SPACE + t
             ),
             format!(
-                "uint bx_arrw{t}(uint i, uint a) {{ return bxbufarr{t}[bx_arre{t}(i) * 2u + 1u].Load(a & ~3u); }}"
+                "uint bx_arrw{t}(uint i, uint a) {{ return bxbufarr{t}[bx_arre{t}(i) * {ARRAY_DESCRIPTOR_STRIDE}u].Load(a & ~3u); }}"
             ),
             format!(
                 "uint bx_arrb{t}(uint i, uint a) {{ uint lo = bx_arrw{t}(i, a); uint s = (a & 3u) * 8u; \
@@ -4694,18 +4699,17 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         let tex = match self.sprov.get(&rsrc) {
             Some(Prov::Texture(table, t)) => (*table, *t),
             Some(&Prov::TextureAt(table, index)) => {
-                let tag = match inst.mods.dim {
-                    1 => "2d",
-                    5 => "2darray",
-                    dim => {
-                        return refuse(format!(
-                            "a texture of dimension {dim} at a computed table entry in '{inst}'"
-                        ));
-                    }
+                let Some((_, tag, _)) = texture_array_kind(inst.mods.dim) else {
+                    return refuse(format!(
+                        "a texture of dimension {} at a computed table entry in '{inst}'",
+                        inst.mods.dim
+                    ));
                 };
                 self.texture_arrays.insert((table, inst.mods.dim));
                 self.used_s.insert(index);
-                return Ok(format!("arr{table}_{tag}[bx_arre{table}(s{index}) * 2u]"));
+                return Ok(format!(
+                    "arr{table}_{tag}[bx_arre{table}(s{index}) * {ARRAY_DESCRIPTOR_STRIDE}u]"
+                ));
             }
             other => return refuse(format!("image read through {other:?} in '{inst}'")),
         };
@@ -5058,15 +5062,9 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             ));
         }
         for &(table, dim) in &self.texture_arrays {
-            let (kind, tag, space) = if dim == 5 {
-                (
-                    "Texture2DArray",
-                    "2darray",
-                    TEXTURE_ARRAY_SPACE_2D_ARRAY + table,
-                )
-            } else {
-                ("Texture2D", "2d", TEXTURE_ARRAY_SPACE_2D + table)
-            };
+            let (kind, tag, base_space) =
+                texture_array_kind(dim).expect("texture array dimension validated at the read");
+            let space = base_space + table;
             out.push(format!(
                 "{kind}<float4> texarr{table}_{tag}[] : register(t0, space{space});"
             ));

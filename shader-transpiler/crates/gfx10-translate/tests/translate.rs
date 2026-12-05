@@ -1540,7 +1540,7 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
 
 /// Descriptor indexing: an 8-dword texture descriptor loaded from a root table at a byte offset the
 /// shader computes (`s_load_dwordx8 s[12:19], s[8:9], s10`) is entry `s10 / 32` of that table (a
-/// console CBV/SRV/UAV descriptor is 32 bytes), read from the texture slots (2 + 2e) of the
+/// console CBV/SRV/UAV descriptor is 32 bytes), read from the texture slots (2 + 4e) of the
 /// table's array slice, with the entry clamped to the slice's trailing null entry, and named in a
 /// `USE TEXARR` layout line. Encodings from llvm-mc (gfx1030).
 #[test]
@@ -1583,7 +1583,7 @@ fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
         "ByteAddressBuffer bxarrmeta0 : register(t0, space700);",
         "uint bx_arre0(uint i) { uint n = bxarrmeta0.Load(0u); return min(i, n); }",
         "s12 = s10 >> 5;",
-        "texarr0_2d[bx_arre0(s12) * 2u].Load(",
+        "texarr0_2d[bx_arre0(s12) * 4u].Load(",
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
@@ -1641,14 +1641,14 @@ fn buffers_at_computed_table_entries_are_read_from_an_array() {
         "s20 = s11 >> 5;",
         "s12 = s10 >> 5;",
         // Buffer slot 3 + 2e is element 2e + 1 of the array, which starts at slot 2.
-        "bxbufarr0[bx_arre0(i) * 2u + 1u].Load(a & ~3u)",
+        "bxbufarr0[bx_arre0(i) * 4u].Load(a & ~3u)",
         // Entry e's format code and stride: metadata words 1 + 2e and 2 + 2e.
         "bxarrmeta0.Load(4u + 8u * bx_arre0(i))",
         "bxarrmeta0.Load(8u + 8u * bx_arre0(i))",
         "bx_arrfmt0(s20, (v3), (0u))",
         "bx_arrb0(s20, (0u) * bx_arrstride0(s20) + (v13 + 0u) + 0u)",
         "s26 = bx_arrw0(s20, ((0u) & ~3u) + 0u);",
-        "texarr0_2d[bx_arre0(s12) * 2u].Load(",
+        "texarr0_2d[bx_arre0(s12) * 4u].Load(",
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
