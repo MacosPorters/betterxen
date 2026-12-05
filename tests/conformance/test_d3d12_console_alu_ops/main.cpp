@@ -5,7 +5,7 @@
  * The shader is an original GFX10.3 program assembled with public llvm-mc, wrapped in a DXBC
  * container with an FSPX v1 ACCC chunk and a PSV0 chunk ([numthreads(64,1,1)]), as in
  * test_d3d12_console_compute. Root signature: one root UAV (u0) in s[4:5]. Every lane stores the
- * same seven dwords at the start of u0.
+ * same eleven dwords at the start of u0.
  *
  * Expected values, worked from the AMD "RDNA 2" ISA reference guide's pseudo-code:
  *   0. v_perm_b32 S0=0x8899aabb S1=0x11223344 S2=0x0c0b0705: bytes in[0..7] = 44 33 22 11 bb aa 99 88;
@@ -19,6 +19,14 @@
  *      S2=0x00003800 (op_sel_hi 1: f16 0x3800 = 0.5): 1.0 * 3.0 + 0.5 = 3.5 = 0x40600000.
  *   6. v_fma_mix_f32 |S0| with S0=0x0000c000 (f16 -2.0, NEG_HI as absolute value), S1=3.0,
  *      S2=1.0: 2.0 * 3.0 + 1.0 = 7.0 = 0x40e00000.
+ *   7. v_bcnt_u32_b32 of all ones plus UINT32_MAX: 32 + UINT32_MAX wraps to 31.
+ *   8. s_mulk_i32 uses a signed immediate: -11 * -3 = 33. SCC remains false.
+ *   9. v_ffbh_u32 of zero returns 0xffffffff.
+ *  10. v_ffbh_u32 of 0x100000ff counts 3 bits before the highest one.
+ *
+ * BX_TEST_WRITE_LANE=1 runs a 128-thread shader. It enables only lane 1 in each
+ * wave's EXEC and writes to selectors 64 and 95. The writes update inactive lanes
+ * 0 and 31 in both waves. It restores EXEC and stores every lane's value separately.
  *
  * Slots (Xbox-layout tables, ADR 0009): 2 Release; device 9 CreateCommandAllocator,
  * 16 CreateRootSignature, 27 CreateCommittedResource, 36 CreateFence, 48 CreateCommandQueueX,
@@ -52,7 +60,11 @@ constexpr int kQueueExecuteCommandLists = 10, kQueueSignal = 16, kFenceSetEventO
 
 /* llvm-mc -arch=amdgcn -mcpu=gfx1030 of the program in the header: the moves, v_perm_b32 v10/v11,
  * v_mad_u32_u24 v12, v_mad_i32_i24 v13/v14, v_fma_mix_f32 v15/v16, then s[0:3] = {s4, s5, -1,
- * 0x31014fac} and buffer_store_dword v10..v16 at byte offsets 0..24 of u0. */
+ * 0x31014fac} and buffer_store_dword v10..v16 at byte offsets 0..24 of u0.
+ * Then v_bcnt_u32_b32 v17, -1, -1 and a store to offset 28.
+ * Then s_cmp_lg_u32 0,0; s_mov_b32 s6,-11; s_mulk_i32 s6,-3; s_cselect_b32 s7,0,s6;
+ * move s7 to v18 and store to offset 32. Finally, v_ffbh_u32 of zero and
+ * 0x100000ff, stored to offsets 36 and 40. */
 const uint32_t kAluCs[] = {
     0x7e0402ffu, 0x8899aabbu, 0x7e0602ffu, 0x11223344u, 0x7e0802ffu, 0x0c0b0705u, 0xd744000au, 0x04120702u,
     0x7e0802ffu, 0x0d080a00u, 0xd744000bu, 0x04120702u, 0x7e0402ffu, 0x01000003u, 0x7e0602ffu, 0xff000005u,
@@ -61,12 +73,24 @@ const uint32_t kAluCs[] = {
     0x00003800u, 0xcc20480fu, 0x0c120702u, 0x7e0402ffu, 0x0000c000u, 0xcc200110u, 0x0bca0702u, 0xbe800304u,
     0xbe810305u, 0xbe8203c1u, 0xbe8303ffu, 0x31014facu, 0x7e020280u, 0xe0701000u, 0x80000a01u, 0xe0701004u,
     0x80000b01u, 0xe0701008u, 0x80000c01u, 0xe070100cu, 0x80000d01u, 0xe0701010u, 0x80000e01u, 0xe0701014u,
-    0x80000f01u, 0xe0701018u, 0x80001001u, 0xbf810000u};
+    0x80000f01u, 0xe0701018u, 0x80001001u, 0xd7640011u, 0x020182c1u, 0xe070101cu, 0x80001101u,
+    0xbf078080u, 0xbe8603cbu, 0xb806fffdu, 0x85070680u, 0x7e240207u, 0xe0701020u, 0x80001201u,
+    0x7e267280u, 0x7e2872ffu, 0x100000ffu, 0xe0701024u, 0x80001301u, 0xe0701028u, 0x80001401u, 0xbf810000u};
 
-const uint32_t kExpected[] = {0x00ff88aau, 0xff00ff44u, 22u, 90u, 0xff000000u, 0x40600000u, 0x40e00000u};
+// llvm-mc, gfx1030 wave64: initialize v10 to 22, narrow EXEC, write 33 to lane
+// 64 and 37 to lane 95, restore EXEC and store v10 at 4 * SV_GroupThreadID.x.
+const uint32_t kWriteLaneCs[] = {
+    0x7e140296, 0x360400bf, 0xbe88047e, 0x7da40481, 0xbe8203c0,
+    0xd761000a, 0x020004a1, 0xbe8203ff, 0x0000005f, 0xd761000a,
+    0x020004a5, 0xbefe0408, 0x34020082, 0xbe800304, 0xbe810305,
+    0xbe8203c1, 0xbe8303ff, 0x31014fac, 0xe0701000, 0x80000a01, 0xbf810000,
+};
+
+const uint32_t kExpected[] = {0x00ff88aau, 0xff00ff44u, 22u, 90u, 0xff000000u, 0x40600000u, 0x40e00000u, 31u, 33u, 0xffffffffu, 3u};
 const char* const kNames[] = {"v_perm_b32 (sign bytes, zero)", "v_perm_b32 (byte, 0xff)", "v_mad_u32_u24",
                               "v_mad_i32_i24", "v_mad_i32_i24 (negative 24-bit)", "v_fma_mix_f32 (f16 high, f16 low)",
-                              "v_fma_mix_f32 (NEG_HI as abs)"};
+                              "v_fma_mix_f32 (NEG_HI as abs)", "v_bcnt_u32_b32 (wrapping accumulator)",
+                              "s_mulk_i32 (signed immediate, unchanged SCC)", "v_ffbh_u32 (zero)", "v_ffbh_u32 (leading zeros)"};
 
 int g_checks = 0;
 int g_failed = 0;
@@ -238,6 +262,9 @@ bool execute_and_wait(void* queue, void* list, void* fence, UINT64& fence_val) {
 }  // namespace
 
 int main() {
+    char mode[2] = {};
+    const bool write_lane = GetEnvironmentVariableA("BX_TEST_WRITE_LANE", mode, sizeof(mode)) == 1 && mode[0] == '1';
+
     setvbuf(stdout, nullptr, _IONBF, 0);
     char temp[MAX_PATH] = {};
     char cache[MAX_PATH + 64] = {};
@@ -307,7 +334,9 @@ int main() {
         CHECK(hr == S_OK && root, "CreateRootSignature(root UAV) hr=0x%08lx", static_cast<unsigned long>(hr));
     }
 
-    const std::vector<uint8_t> cs = compute_container(kAluCs, sizeof(kAluCs) / 4, 64, 1, 1);
+    const std::vector<uint8_t> cs = write_lane
+        ? compute_container(kWriteLaneCs, sizeof(kWriteLaneCs) / 4, 128, 1, 1)
+        : compute_container(kAluCs, sizeof(kAluCs) / 4, 64, 1, 1);
     void* pso = nullptr;
     {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
@@ -319,10 +348,10 @@ int main() {
     }
     if (!root || !pso) return 1;
 
-    constexpr UINT64 kBufBytes = 256;
-    void* buf = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, kBufBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    const UINT64 buffer_bytes = write_lane ? 128 * sizeof(uint32_t) : 256;
+    void* buf = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, buffer_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    void* rb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, kBufBytes, D3D12_RESOURCE_FLAG_NONE,
+    void* rb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, buffer_bytes, D3D12_RESOURCE_FLAG_NONE,
                            D3D12_RESOURCE_STATE_COPY_DEST);
     CHECK(buf && rb, "buffers created");
     if (!buf || !rb) return 1;
@@ -333,7 +362,7 @@ int main() {
     slot<SetObjectFn>(list, kListSetPipelineState)(list, pso);
     slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
     transition(list, buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb, 0, buf, 0, kBufBytes);
+    slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb, 0, buf, 0, buffer_bytes);
     UINT64 fence_val = 0;
     CHECK(execute_and_wait(queue, list, fence, fence_val), "dispatch and readback completed");
 
@@ -342,9 +371,18 @@ int main() {
     CHECK(mapped != nullptr, "readback mapped");
     if (mapped) {
         const auto* got = static_cast<const uint32_t*>(mapped);
-        for (size_t i = 0; i < sizeof(kExpected) / 4; ++i) {
-            CHECK(got[i] == kExpected[i], "%s: got 0x%08lx, expected 0x%08lx", kNames[i],
-                  static_cast<unsigned long>(got[i]), static_cast<unsigned long>(kExpected[i]));
+        if (write_lane) {
+            for (size_t i = 0; i < 128; ++i) {
+                const size_t lane = i % 64;
+                const uint32_t want = lane == 0 ? 33 : lane == 31 ? 37 : 22;
+                CHECK(got[i] == want, "wave %zu lane %zu: got %u, expected %u", i / 64, lane,
+                      static_cast<unsigned>(got[i]), static_cast<unsigned>(want));
+            }
+        } else {
+            for (size_t i = 0; i < sizeof(kExpected) / 4; ++i) {
+                CHECK(got[i] == kExpected[i], "%s: got 0x%08lx, expected 0x%08lx", kNames[i],
+                      static_cast<unsigned long>(got[i]), static_cast<unsigned long>(kExpected[i]));
+            }
         }
     }
 
