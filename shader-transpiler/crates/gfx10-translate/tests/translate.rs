@@ -42,6 +42,50 @@ golden_case!(textured_pair_matches_the_prototype, "textured");
 golden_case!(alu_families_match_the_prototype, "alu");
 golden_case!(vertex_buffers_match_the_prototype, "buffers");
 
+#[test]
+fn converts_and_packs_half_words() {
+    // llvm-mc, gfx1030: convert v1, convert -v2, then pack the two low halves.
+    let insts = decode(&words(
+        "7e001501 d58a0003 22010102 d7110004 02020700 bf810000",
+    ))
+    .unwrap();
+    let hlsl = translate_compute_rooted(&insts, [32, 1, 1], None)
+        .unwrap()
+        .cs_hlsl;
+    assert!(hlsl.contains("v0 = f32tof16(asfloat(v1));"), "{hlsl}");
+    assert!(
+        hlsl.contains("v3 = f32tof16(asfloat((asuint(-asfloat(v2)))));"),
+        "{hlsl}"
+    );
+    assert!(hlsl.contains("v4 = (v0 & 0xffffu) | (v3 << 16);"), "{hlsl}");
+}
+
+#[test]
+fn preserves_vector_carry_inputs_and_scalar_xor_condition() {
+    // llvm-mc, gfx1030: e32 carry in/out, e64 reversed subtraction with carry,
+    // e64 add without carry-in, and XOR of a scalar pair with a sign-extended -1.
+    let insts = decode(&words(
+        "50060501 d52a0200 01aa0501 d70f0403 02020501 8986c108 bf810000",
+    ))
+    .unwrap();
+    let hlsl = translate_compute_rooted(&insts, [64, 1, 1], None)
+        .unwrap()
+        .cs_hlsl;
+    assert!(hlsl.contains("bool bx_ci = vcc;"), "{hlsl}");
+    assert!(hlsl.contains("uint bx_a = v2; uint bx_b = v1;"), "{hlsl}");
+    assert!(
+        hlsl.contains("m2 = exec && (bx_b > bx_a || (bx_ci && bx_a == bx_b));"),
+        "{hlsl}"
+    );
+    assert!(
+        hlsl.contains("m4 = exec && (bx_r < bx_a || (bx_ci && bx_r == 0xffffffffu));"),
+        "{hlsl}"
+    );
+    assert!(hlsl.contains("s6 = s8 ^ 4294967295u;"), "{hlsl}");
+    assert!(hlsl.contains("s7 = s9 ^ 4294967295u;"), "{hlsl}");
+    assert!(hlsl.contains("scc = (s6 | s7) != 0u;"), "{hlsl}");
+}
+
 /// Translates one stage given as instruction words, returning the refusal if any.
 fn refusal(stage: Stage, hex: &str) -> Option<String> {
     let insts = decode(&words(hex)).unwrap();
@@ -1869,10 +1913,9 @@ fn mesh_shader_without_pixel_shader() {
         None,
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(
-        t.ms_hlsl, with_ps.ms_hlsl,
-        "the mesh shader does not depend on the pixel shader"
-    );
+    assert!(!t.ms_hlsl.contains("float4 param0 : PARAM0"));
+    assert!(with_ps.ms_hlsl.contains("float4 param0 : PARAM0"));
+    assert!(with_ps.ps_hlsl.contains("float4 attr0 : PARAM0"));
 }
 
 #[test]

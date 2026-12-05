@@ -508,6 +508,10 @@ fn needs_structure(name: &str) -> bool {
         || name.starts_with("s_cbranch")
         || name == "s_branch"
         || name.starts_with("v_cndmask")
+        || name.starts_with("v_add_co_")
+        || name.starts_with("v_sub_co_")
+        || name.starts_with("v_subrev_co_")
+        || matches!(name, "s_xor_b64" | "s_addc_u32")
         || name.starts_with("s_cselect")
         || name.contains("saveexec")
         || name.contains("wrexec")
@@ -552,6 +556,9 @@ fn is_lane_instruction(inst: &Inst, stage: Stage) -> bool {
     );
     if !lane_format
         || inst.name.starts_with("v_cmp")
+        || inst.name.starts_with("v_add_co_")
+        || inst.name.starts_with("v_sub_co_")
+        || inst.name.starts_with("v_subrev_co_")
         || inst.name.starts_with("v_readfirstlane")
         || inst.name.starts_with("v_readlane")
         || inst.name == "v_writelane_b32"
@@ -953,6 +960,8 @@ pub struct Translator {
     /// Pending write condition for the current compute DPP64 instruction.
     dpp64_conds: Vec<String>,
     /// Mesh shader: the most vertices and primitives one group outputs (`PSV0`).
+    pub(crate) ms_clip_distances: Option<u32>,
+    pub(crate) mesh_code: crate::mesh_code::MeshCode,
     ms_max_vertices: u32,
     ms_max_primitives: u32,
     /// Mesh shader: reads `s3` (wave index in bits 27:24) or `v5` (group index above bit 7)
@@ -1016,6 +1025,8 @@ impl Translator {
             format_slots: Vec::new(),
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
+            ms_clip_distances: None,
+            mesh_code: crate::mesh_code::MeshCode::default(),
             ms_max_vertices: 0,
             ms_max_primitives: 0,
             reads_entry_s3: false,
@@ -1119,6 +1130,23 @@ impl Translator {
 
     fn emit(&mut self, s: impl AsRef<str>) {
         self.lines.push(format!("    {}", s.as_ref()));
+    }
+
+    /// Low and high dwords of an integer operand, in register order.
+    fn pair_words(&mut self, op: &Operand) -> Result<[String; 2], Unsupported> {
+        Ok(match *op {
+            Operand::Sgpr { n, count: 2 } => [
+                self.src(&Operand::Sgpr { n, count: 1 }, false, false)?,
+                self.src(&Operand::Sgpr { n: n + 1, count: 1 }, false, false)?,
+            ],
+            Operand::Vgpr { n, count: 2 } => [
+                self.src(&Operand::Vgpr { n, count: 1 }, false, false)?,
+                self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?,
+            ],
+            Operand::Int(v) => [format!("{}u", v as u32), format!("{}u", (v >> 31) as u32)],
+            Operand::Literal(v) => [format!("0x{v:x}u"), "0u".into()],
+            _ => return refuse(format!("integer pair operand {op}")),
+        })
     }
 
     /// HLSL uint expression for a 32-bit source operand; `float` wraps it in asfloat.
@@ -1650,8 +1678,9 @@ impl Translator {
             // means saturating integer arithmetic and abs has no meaning: those, and op_sel
             // (16-bit halves), are refused.
             let float_op = inst.name.contains("_f32");
-            let result_mods =
-                inst.format == Format::Vop3 && (inst.mods.clamp || inst.mods.omod != 0);
+            let result_mods = inst.format == Format::Vop3
+                && inst.name != "v_cvt_f16_f32_e64"
+                && (inst.mods.clamp || inst.mods.omod != 0);
             if inst.format == Format::Vop3 {
                 let m = &inst.mods;
                 // v_permlane16 / v_permlanex16 use op_sel bits 0..1 for fi and bc.
@@ -1742,7 +1771,7 @@ impl Translator {
             Operand::Special("vcc" | "vcc_lo") => "vcc".into(),
             Operand::Special("exec" | "exec_lo") => "exec".into(),
             Operand::Sgpr { n, .. } if self.masks.contains(&n) => format!("m{n}"),
-            Operand::Sgpr { n, count } if self.wave64() && count == 2 => {
+            Operand::Sgpr { n, .. } if self.wave64() && n & 1 == 0 => {
                 self.used_s.insert(n);
                 self.used_s.insert(n + 1);
                 self.uses_gi = true;
@@ -1824,6 +1853,17 @@ impl Translator {
                 let a = self.source(inst, 0, false)?;
                 let m = self.source(inst, 1, false)?;
                 format!("bx_class_f16({a}, {m})")
+            } else if matches!(ty, "u64" | "i64") && matches!(op, "eq" | "lg" | "ne") {
+                if inst.ext.is_some() || inst.mods.abs != 0 || inst.mods.neg != 0 {
+                    return refuse(format!("64-bit compare modifier in '{inst}'"));
+                }
+                let [alo, ahi] = self.pair_words(&ops[ops.len() - 2])?;
+                let [blo, bhi] = self.pair_words(&ops[ops.len() - 1])?;
+                if op == "eq" {
+                    format!("({alo} == {blo} && {ahi} == {bhi})")
+                } else {
+                    format!("({alo} != {blo} || {ahi} != {bhi})")
+                }
             } else {
                 let float = ty == "f32";
                 if !matches!(ty, "f32" | "u32" | "i32") {
@@ -1845,6 +1885,19 @@ impl Translator {
                 // that destination in ops[0].
                 self.emit(format!("{d} = exec && ({cond});"));
             }
+            return Ok(true);
+        }
+        let (base, _) = base_name(name);
+        if matches!(
+            base,
+            "v_add_co_u32"
+                | "v_add_co_ci_u32"
+                | "v_sub_co_u32"
+                | "v_sub_co_ci_u32"
+                | "v_subrev_co_u32"
+                | "v_subrev_co_ci_u32"
+        ) {
+            self.vector_carry(inst, base)?;
             return Ok(true);
         }
         match name {
@@ -1928,6 +1981,56 @@ impl Translator {
             }
             _ => self.mask_op(inst),
         }
+    }
+
+    /// Add or subtract with a per-lane carry or borrow. Capture all inputs before
+    /// writing either destination, since the outgoing mask can alias the incoming one.
+    fn vector_carry(&mut self, inst: &Inst, base: &str) -> Result<(), Unsupported> {
+        let mut a = self.source(inst, 0, false)?;
+        let mut b = self.source(inst, 1, false)?;
+        if base.starts_with("v_subrev") {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let carry = if base.contains("_ci_") {
+            let src = if inst.format == Format::Vop3 {
+                inst.first_src + 2
+            } else {
+                3
+            };
+            let op = inst
+                .ops
+                .get(src)
+                .ok_or_else(|| Unsupported(format!("missing carry input in '{inst}'")))?;
+            if *op == Operand::Special("null") {
+                "false".into()
+            } else {
+                self.mask_src(op)?
+            }
+        } else {
+            "false".into()
+        };
+        let d = self.dst(&inst.ops[0])?;
+        let mask = self.mask_dst(if inst.format == Format::Vop3 {
+            &inst.ops[1]
+        } else {
+            &Operand::Special("vcc")
+        })?;
+        let add = base.starts_with("v_add");
+        let op = if add { "+" } else { "-" };
+        self.emit(format!(
+            "{{ uint bx_a = {a}; uint bx_b = {b}; bool bx_ci = {carry}; uint bx_r = bx_a {op} bx_b;"
+        ));
+        self.emit(format!("if (exec) {d} = bx_r {op} uint(bx_ci);"));
+        if let Some(mask) = mask {
+            let carry_out = if add {
+                "bx_r < bx_a || (bx_ci && bx_r == 0xffffffffu)"
+            } else {
+                "bx_b > bx_a || (bx_ci && bx_a == bx_b)"
+            };
+            self.emit(format!("{mask} = exec && ({carry_out});"));
+        }
+        self.emit("}");
+        Ok(())
     }
 
     /// Scalar operations on per-lane masks: 64-bit forms (wave64), and 32-bit forms whose
@@ -2430,6 +2533,18 @@ impl Translator {
     }
 
     fn smem_load(&mut self, inst: &Inst, ndw: u16) -> Result<(), Unsupported> {
+        if self.mesh_code.loads.contains(&inst.at) {
+            let [lo, hi] = self.pair_words(&inst.ops[1])?;
+            let d = self.dst(&inst.ops[0])?;
+            if let Some((reg, _)) = inst.ops[0].sgpr() {
+                self.sprov.insert(reg, Prov::Unknown);
+            }
+            let segment = crate::mesh_code::CODE_SEGMENT;
+            self.emit(format!(
+                "{d} = {hi} == {segment}u ? bx_code_word({lo}) : 0u;"
+            ));
+            return Ok(());
+        }
         if self.root_data_load(inst, ndw)? {
             return Ok(());
         }
@@ -3190,6 +3305,46 @@ impl Translator {
                 }
                 self.fetch_call = true;
             }
+            "s_getpc_b64" if self.mesh_code.relocations.contains(&inst.at) => {
+                let (reg, _) = ops[0]
+                    .sgpr()
+                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                let lo = self.dst(&Operand::Sgpr { n: reg, count: 1 })?;
+                let hi = self.dst(&Operand::Sgpr {
+                    n: reg + 1,
+                    count: 1,
+                })?;
+                self.sprov.insert(reg, Prov::Unknown);
+                self.sprov.insert(reg + 1, Prov::Unknown);
+                let pc = (inst.at + inst.words.len()) * 4;
+                let segment = crate::mesh_code::CODE_SEGMENT;
+                self.emit(format!("{lo} = {pc}u; {hi} = {segment}u;"));
+            }
+            "s_addc_u32" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let d = self.dst(&ops[0])?;
+                if let Some((n, _)) = ops[0].sgpr() {
+                    self.sprov.insert(n, Prov::Unknown);
+                }
+                self.emit(format!(
+                    "{{ uint bx_a = {a}; uint bx_sum = bx_a + {b}; bool bx_ci = scc; {d} = bx_sum + uint(bx_ci); scc = bx_sum < bx_a || (bx_ci && bx_sum == 0xffffffffu); }}"
+                ));
+            }
+            "s_xor_b64" => {
+                let [alo, ahi] = self.pair_words(&ops[1])?;
+                let [blo, bhi] = self.pair_words(&ops[2])?;
+                let (d, _) = ops[0]
+                    .sgpr()
+                    .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+                let lo = self.dst(&Operand::Sgpr { n: d, count: 1 })?;
+                let hi = self.dst(&Operand::Sgpr { n: d + 1, count: 1 })?;
+                self.sprov.insert(d, Prov::Unknown);
+                self.sprov.insert(d + 1, Prov::Unknown);
+                self.emit(format!("{lo} = {alo} ^ {blo};"));
+                self.emit(format!("{hi} = {ahi} ^ {bhi};"));
+                self.emit(format!("scc = ({lo} | {hi}) != 0u;"));
+            }
             "s_mov_b64" => {
                 if matches!(ops[0], Operand::Special("exec"))
                     || matches!(ops[1], Operand::Special("exec"))
@@ -3285,6 +3440,20 @@ impl Translator {
                 let d = self.dst(&ops[0])?;
                 let op = if name == "s_mulk_i32" { "*" } else { "+" };
                 self.emit(format!("{d} = {a} {op} {v}u;"));
+            }
+            "v_cvt_f16_f32_e32" | "v_cvt_f16_f32_e64" => {
+                let a = self.source(inst, 0, true)?;
+                if inst.mods.omod != 0 || inst.mods.clamp {
+                    return refuse(format!("conversion output modifier in '{inst}'"));
+                }
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = f32tof16({a});"));
+            }
+            "v_pack_b32_f16" => {
+                let a = self.source(inst, 0, false)?;
+                let b = self.source(inst, 1, false)?;
+                let d = self.dst(&ops[0])?;
+                self.emit(format!("{d} = ({a} & 0xffffu) | ({b} << 16);"));
             }
             "v_cvt_f32_f16_e32" | "v_cvt_f32_f16_e64" => {
                 // The half is the low 16 bits of the source.
@@ -4079,6 +4248,26 @@ impl Translator {
         } else {
             (&inst.ops[0], &inst.ops[1], &inst.ops[2])
         };
+        if !store && self.mesh_code.loads.contains(&inst.at) {
+            let (reg, _) = vaddr_op
+                .vgpr()
+                .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+            let lo = self.src(&Operand::Vgpr { n: reg, count: 1 }, false, false)?;
+            let hi = self.src(
+                &Operand::Vgpr {
+                    n: reg + 1,
+                    count: 1,
+                },
+                false,
+                false,
+            )?;
+            let d = self.dst(vdata_op)?;
+            let segment = crate::mesh_code::CODE_SEGMENT;
+            self.emit(format!(
+                "{d} = {hi} == {segment}u ? bx_code_word({lo}) : 0u;"
+            ));
+            return Ok(());
+        }
         let Some((sbase, _)) = saddr_op.sgpr() else {
             return refuse(format!("instruction '{inst}'"));
         };
@@ -4927,7 +5116,13 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             self.exports.insert(target, vec!["bx_ms_prim".into()]);
             return Ok(());
         }
-        if target != "pos0" && !target.starts_with("param") {
+        let clip_export = target == "pos1"
+            && self.ms_clip_distances.is_some_and(|count| {
+                inst.ops[1..=count as usize]
+                    .iter()
+                    .all(|op| *op != Operand::Off)
+            });
+        if target != "pos0" && !target.starts_with("param") && !clip_export {
             return refuse(format!("mesh export to {target} in '{inst}'"));
         }
         let mut ex = Vec::new();
@@ -4983,6 +5178,23 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
 
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if !self.mesh_code.loads.is_empty() {
+            let words = self
+                .mesh_code
+                .data
+                .iter()
+                .map(|w| format!("0x{w:08x}u"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let start = self.mesh_code.start * 4;
+            let len = self.mesh_code.data.len();
+            out.push(format!(
+                "static const uint bx_code_data[{len}] = {{ {words} }};"
+            ));
+            out.push(format!(
+                "uint bx_code_word(uint at) {{ uint index = (at - {start}u) >> 2; if (index >= {len}u || (at & 3u) != 0u) return 0u; return bx_code_data[index]; }}"
+            ));
+        }
         if let Some(layout) = &self.root {
             let mut constants = self.root_constants.clone();
             constants.extend(self.register_constants().iter().map(|&(_, param, _)| param));
@@ -5320,6 +5532,11 @@ pub fn build_vs(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
     let mut params = params;
     params.sort();
     let mut outs = vec!["float4 pos : SV_Position".to_string()];
+    let clip = t.exports.get("pos1").zip(t.ms_clip_distances);
+    if let Some((_, count)) = clip {
+        let ty = ["float", "float2", "float3", "float4"][(count - 1) as usize];
+        outs.push(format!("{ty} clip : SV_ClipDistance0"));
+    }
     outs.extend(
         params
             .iter()
@@ -5494,6 +5711,13 @@ const MESH_OUTPUT_BYTES: u32 = 32 * 1024;
 /// i. A null primitive, or one with an index past the vertex count, becomes a degenerate
 /// triangle.
 pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
+    build_ms_for_attrs(t, None)
+}
+
+fn build_ms_for_attrs(
+    t: &Translator,
+    attrs: Option<&BTreeSet<u32>>,
+) -> Result<(String, Vec<String>), Unsupported> {
     let [nx, ny, nz] = t.numthreads;
     if nx == 0 || ny == 0 || nz == 0 {
         return refuse("mesh shader [numthreads] has a zero dimension");
@@ -5532,14 +5756,23 @@ pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
         .filter(|k| k.starts_with("param"))
         .cloned()
         .collect();
+    if let Some(attrs) = attrs {
+        params.retain(|p| p[5..].parse::<u32>().is_ok_and(|n| attrs.contains(&n)));
+    }
     params.sort();
-    let bytes = mv * 16 * (1 + params.len() as u32) + mp * 12;
+    let bytes =
+        mv * 16 * (1 + params.len() as u32 + u32::from(t.exports.contains_key("pos1"))) + mp * 12;
     if bytes > MESH_OUTPUT_BYTES {
         return refuse(format!(
             "mesh shader outputs {bytes} bytes (D3D12 allows {MESH_OUTPUT_BYTES})"
         ));
     }
     let mut outs = vec!["float4 pos : SV_Position".to_string()];
+    let clip = t.exports.get("pos1").zip(t.ms_clip_distances);
+    if let Some((_, count)) = clip {
+        let ty = ["float", "float2", "float3", "float4"][(count - 1) as usize];
+        outs.push(format!("{ty} clip : SV_ClipDistance0"));
+    }
     outs.extend(
         params
             .iter()
@@ -5571,6 +5804,13 @@ pub fn build_ms(t: &Translator) -> Result<(String, Vec<String>), Unsupported> {
         "        bx_verts[bx_gi].pos = float4({});",
         pos.join(", ")
     ));
+    if let Some((values, count)) = clip {
+        let ty = ["float", "float2", "float3", "float4"][(count - 1) as usize];
+        src.push(format!(
+            "        bx_verts[bx_gi].clip = {ty}({});",
+            values[..count as usize].join(", ")
+        ));
+    }
     for p in &params {
         src.push(format!(
             "        bx_verts[bx_gi].{p} = float4({});",
@@ -5656,12 +5896,20 @@ pub fn translate_mesh_pair_rooted(
 ) -> Result<MeshTranslation, Unsupported> {
     let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
     mt.run(ms)?;
-    let (ms_hlsl, params) = build_ms(&mt)?;
+    finish_mesh_pair(&mt, ps, root)
+}
+
+pub(crate) fn finish_mesh_pair(
+    mt: &Translator,
+    ps: Option<&[Inst]>,
+    root: Option<&RootLayout>,
+) -> Result<MeshTranslation, Unsupported> {
     let Some(ps) = ps else {
+        let (ms_hlsl, _) = build_ms_for_attrs(mt, Some(&BTreeSet::new()))?;
         return Ok(MeshTranslation {
             ms_hlsl,
             ps_hlsl: String::new(),
-            layout: use_lines(&[&mt]),
+            layout: use_lines(&[mt]),
         });
     };
     let mut pt = match root {
@@ -5669,11 +5917,12 @@ pub fn translate_mesh_pair_rooted(
         None => Translator::new(Stage::Pixel),
     };
     pt.run(ps)?;
+    let (ms_hlsl, params) = build_ms_for_attrs(mt, Some(&pt.attrs))?;
     let ps_hlsl = build_ps(&pt, &params)?;
     Ok(MeshTranslation {
         ms_hlsl,
         ps_hlsl,
-        layout: use_lines(&[&mt, &pt]),
+        layout: use_lines(&[mt, &pt]),
     })
 }
 
