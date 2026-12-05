@@ -19,6 +19,10 @@
  *   s_buffer_load_dword s26, s[20:23], null                   dword at byte 0
  *   stores v[4:7], v[8:11], v12 and s26 at bytes 0, 16, 32 and 36 of the root UAV in s[8:9]
  *   (parameter 2).
+ *   s_load_dwordx4 s[32:35], s[24:25], 0xa0                fixed buffer at entry 5
+ *   buffer_load_dword v15, v[1:2], s[32:35], 0 idxen offen offset:1
+ *       with v1=1 and v2=3, reads byte 12, from stride 8 plus 3 plus 1
+ *   store v15 at byte 40 of the root UAV.
  * A console CBV/SRV/UAV descriptor is 32 bytes, so byte offset 32 * k is entry k.
  *
  * The table (root parameter 0, 8 SRVs) holds: entry 0 a 1x1 R8G8B8A8_UNORM texture; entry 1 a
@@ -89,7 +93,9 @@ const uint32_t kIndexedCs[] = {
     0x7e020280u, 0x7e040280u, 0x7e060207u, 0x7e1a0280u, 0xbf8cc07fu, 0xf0001f08u, 0x00030401u, 0xe00c2000u,
     0x80050803u, 0xe0301000u, 0x80050c0du, 0xf420068au, 0xfa000000u, 0xbe9c0308u, 0xbe9d0309u, 0xbe9e03c1u,
     0xbe9f03ffu, 0x31014facu, 0xbf8c0070u, 0x7e1c021au, 0xe0781000u, 0x8007040du, 0xe0781010u, 0x8007080du,
-    0xe0701020u, 0x80070c0du, 0xe0701024u, 0x80070e0du, 0xbf810000u};
+    0xe0701020u, 0x80070c0du, 0xe0701024u, 0x80070e0du,
+    0xf408080cu, 0xfa0000a0u, 0x7e020281u, 0x7e040283u, 0xbf8cc07fu, 0xe0303001u, 0x80080f01u,
+    0xbf8c3f70u, 0xe0701028u, 0x80070f0du, 0xbf810000u};
 
 /* The texture's texel, R G B A bytes. */
 const uint8_t kTexel[4] = {0, 51, 255, 102};
@@ -629,6 +635,10 @@ int main() {
                   static_cast<unsigned>(got[8]), static_cast<unsigned>(first));
             CHECK(got[9] == first, "dispatch %zu: scalar load of buffer entry %u: 0x%08x, expected 0x%08x", k, w.buffer,
                   static_cast<unsigned>(got[9]), static_cast<unsigned>(first));
+            uint32_t fixed = 0;
+            std::memcpy(&fixed, reinterpret_cast<const uint8_t*>(cases[1].data) + 12, sizeof(fixed));
+            CHECK(got[10] == fixed, "dispatch %zu: fixed entry used the bound stride, got 0x%08x, expected 0x%08x", k,
+                  static_cast<unsigned>(got[10]), static_cast<unsigned>(fixed));
         }
     }
 

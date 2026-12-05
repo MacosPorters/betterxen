@@ -21,16 +21,26 @@
  *   4. the log: the pipeline is translated, no "is not drawn", no host refusal, and no
  *      "a mesh shader without a pixel shader" refusal.
  *
+ * With BX_TEST_MESH_SNORM=1, the same passes load one R16G16_SNORM pair from
+ * a root SRV and use both channels to compute depth. BX_TEST_MESH_UINT=1 instead
+ * reads R8G8B8A8_UINT, BX_TEST_MESH_UINT16=1 reads R16G16B16A16_UINT and
+ * BX_TEST_MESH_UNORM=1 reads R10G10B10A2_UNORM. All check every channel.
+ *
  * Slots (Xbox-layout tables, ADR 0009): as test_d3d12_console_mesh_pipeline, plus device
  * 21 CreateDepthStencilView and command list 51 ClearDepthStencilView.
  */
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -43,9 +53,10 @@ constexpr int kRelease = 2;
 constexpr int kDevCreateCommandAllocator = 9, kDevCreateDescriptorHeap = 14, kDevCreateRootSignature = 16;
 constexpr int kDevCreateRenderTargetView = 20, kDevCreateCommittedResource = 27, kDevCreateFence = 36;
 constexpr int kDevCreateCommandQueueX = 48, kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
-constexpr int kResMap = 8, kHeapGetCpuStart = 9;
+constexpr int kResMap = 8, kResUnmap = 9, kResGetGpuVirtualAddress = 11, kHeapGetCpuStart = 9;
 constexpr int kListClose = 9, kListCopyTextureRegion = 16, kListRSSetViewports = 21, kListRSSetScissorRects = 22;
 constexpr int kListSetPipelineState = 25, kListResourceBarrier = 26, kListSetGraphicsRootSignature = 34;
+constexpr int kListSetGraphicsRootShaderResourceView = 44;
 constexpr int kListOMSetRenderTargets = 50, kListClearDepthStencilView = 51;
 constexpr int kDevCreateDepthStencilView = 21;
 constexpr int kListDispatchMeshX = 100, kListDispatchMesh = 129;
@@ -66,6 +77,65 @@ const uint32_t kMs[] = {
     0xbefe0406, 0x7d880084, 0xbe88246a, 0xbf880014, 0x36040081, 0x2c060081, 0x4a080401, 0x7e080d04, 0xd54b0004,
     0x03cde104, 0x7e060d03, 0xd54b0005, 0x03c9eb03, 0x7e040d02, 0x80028101, 0x7e0c0c02, 0x100c0cff, 0x3e800000,
     0x7e0e0280, 0x7e1002f2, 0xf80008cf, 0x08070504, 0xf800020f, 0x08030602, 0xbefe0408, 0xbf810000};
+/* Before the position export, read the packed pair at SRV byte 8. v17 holds
+ * the address and receives X, while v18 receives Y. Set z = (1 + X) + Y.
+ * Assembled with llvm-mc for gfx1030, wave64:
+ *   s_mov_b32 s32, s16
+ *   s_mov_b32 s33, s17
+ *   s_bitset1_b32 s33, 16
+ *   v_mov_b32_e32 v17, 8
+ *   tbuffer_load_format_xy v[17:18], v17, s[32:35], 0 format:[BUF_FMT_16_16_SNORM] offen
+ *   s_waitcnt vmcnt(0)
+ *   v_add_f32_e32 v7, 1.0, v17
+ *   v_add_f32_e32 v7, v7, v18
+ */
+const uint32_t kLoadSnorm[] = {
+    0xbea00310, 0xbea10311, 0xbea11d90, 0x7e220288, 0xe8c11000,
+    0x80081111, 0xbf8c3f70, 0x060e22f2, 0x060e2507,
+};
+/* Same root SRV and byte offset as kLoadSnorm. Read four UINT bytes, place
+ * their values in disjoint base-8 positions, and divide by 4096 for depth.
+ * After the same four setup instructions, the llvm-mc listing is:
+ *   tbuffer_load_format_xyzw v[17:20], v17, s[32:35], 0 format:[BUF_FMT_8_8_8_8_UINT] offen
+ *   s_waitcnt vmcnt(0)
+ *   v_lshlrev_b32_e32 v18, 3, v18
+ *   v_lshlrev_b32_e32 v19, 6, v19
+ *   v_lshlrev_b32_e32 v20, 9, v20
+ *   v_or_b32_e32 v17, v18, v17
+ *   v_or_b32_e32 v17, v19, v17
+ *   v_or_b32_e32 v17, v20, v17
+ *   v_cvt_f32_u32_e32 v7, v17
+ *   v_mul_f32_e32 v7, 0x39800000, v7
+ */
+constexpr uint32_t kLoadUint[] = {
+    0xbea00310, 0xbea10311, 0xbea11d90, 0x7e220288, 0xe9e31000,
+    0x80081111, 0xbf8c3f70, 0x34242483, 0x34262686, 0x34282889,
+    0x38222312, 0x38222313, 0x38222314, 0x7e0e0d11, 0x100e0eff, 0x39800000,
+};
+constexpr auto kLoadUint16 = [] {
+    auto code = std::to_array(kLoadUint);
+    // Same instructions, except the MTBUF load's format field. Encoding from llvm-mc.
+    code[4] = 0xea2b1000;
+    return code;
+}();
+
+/* After the same four address setup instructions, the llvm-mc listing is:
+ *   tbuffer_load_format_xyzw v[17:20], v17, s[32:35], 0 format:[BUF_FMT_2_10_10_10_UNORM] offen
+ *   s_waitcnt vmcnt(0)
+ *   v_mul_f32_e32 v18, 2.0, v18
+ *   v_mul_f32_e32 v19, 4.0, v19
+ *   v_mul_f32_e32 v20, 0x41000000, v20
+ *   v_add_f32_e32 v7, v17, v18
+ *   v_add_f32_e32 v7, v7, v19
+ *   v_add_f32_e32 v7, v7, v20
+ *   v_mul_f32_e32 v7, 0x3d800000, v7
+ * The depth is (R + 2G + 4B + 8A) / 16.
+ */
+const uint32_t kLoadUnorm[] = {
+    0xbea00310, 0xbea10311, 0xbea11d90, 0x7e220288, 0xe9931000,
+    0x80081111, 0xbf8c3f70, 0x102424f4, 0x102626f6, 0x102828ff,
+    0x41000000, 0x060e2511, 0x060e2707, 0x060e2907, 0x100e0eff, 0x3d800000,
+};
 int g_checks = 0;
 int g_failed = 0;
 
@@ -108,6 +178,9 @@ using CreateRootFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_
 using CreateDsvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateStreamFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
 using MapFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*, void**);
+using UnmapFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*);
+using GetGpuVaFn = D3D12_GPU_VIRTUAL_ADDRESS(STDMETHODCALLTYPE*)(void*);
+using SetRootVaFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
 using CloseFn = HRESULT(STDMETHODCALLTYPE*)(void*);
 using CopyTextureFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
                                                const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
@@ -250,16 +323,17 @@ size_t count_of(const std::string& text, const char* needle) {
     return n;
 }
 
-/* Compares a read-back D32_FLOAT image with the expected one: 0.0 in the first `groups` columns,
+/* Compares a read-back D32_FLOAT image with the expected one: `drawn_depth` in the first `groups` columns,
  * 1.0 elsewhere. Every pixel is checked. Returns how many are wrong and prints the first few. */
-unsigned wrong_depths(const uint8_t* bytes, UINT groups, const char* what) {
+unsigned wrong_depths(const uint8_t* bytes, UINT groups, float drawn_depth, const char* what) {
     unsigned wrong = 0;
     for (UINT y = 0; y < kSize; ++y) {
         for (UINT x = 0; x < kSize; ++x) {
             float d = 0;
             std::memcpy(&d, bytes + static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4, 4);
-            const float want = x / kColumn < groups ? 0.0f : 1.0f;
-            if (!(d == want)) {
+            const float want = x / kColumn < groups ? drawn_depth : 1.0f;
+            const bool matches = d == want || (want > 0.0f && want < 1.0f && std::abs(d - want) <= 0.000001f);
+            if (!matches) {
                 if (wrong < 4) std::fprintf(stderr, "  %s: depth (%u, %u) = %f, want %f\n", what, x, y, d, want);
                 ++wrong;
             }
@@ -271,6 +345,12 @@ unsigned wrong_depths(const uint8_t* bytes, UINT groups, const char* what) {
 } // namespace
 
 int main() {
+    char mode[2] = {};
+    const bool snorm = GetEnvironmentVariableA("BX_TEST_MESH_SNORM", mode, sizeof(mode)) == 1 && mode[0] == '1';
+    const bool uint8 = GetEnvironmentVariableA("BX_TEST_MESH_UINT", mode, sizeof(mode)) == 1 && mode[0] == '1';
+    const bool unorm = GetEnvironmentVariableA("BX_TEST_MESH_UNORM", mode, sizeof(mode)) == 1 && mode[0] == '1';
+    const bool uint16 = GetEnvironmentVariableA("BX_TEST_MESH_UINT16", mode, sizeof(mode)) == 1 && mode[0] == '1';
+    const bool packed_load = snorm || uint8 || unorm || uint16;
     char temp[MAX_PATH] = {};
     char cache[MAX_PATH + 64] = {};
     GetTempPathA(sizeof(temp), temp);
@@ -316,9 +396,15 @@ int main() {
     slot<CreateListXFn>(dev, kDevCreateCommandListX)(dev, &ldesc, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList), &list);
     slot<CreateFenceFn>(dev, kDevCreateFence)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &fence);
 
-    // An empty root signature: the shaders read no resources.
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC root_desc{};
     root_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    D3D12_ROOT_PARAMETER source_parameter{};
+    if (packed_load) {
+        source_parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        source_parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        root_desc.Desc_1_0.NumParameters = 1;
+        root_desc.Desc_1_0.pParameters = &source_parameter;
+    }
     ID3DBlob* root_blob = nullptr;
     hr = serialize(&root_desc, &root_blob, nullptr);
     void* root = nullptr;
@@ -328,7 +414,20 @@ int main() {
     }
     CHECK(hr == S_OK && root, "CreateRootSignature hr=0x%08lx", static_cast<unsigned long>(hr));
 
-    const std::vector<uint8_t> ms = console_container(kMs, sizeof(kMs) / 4, 8, true);
+    std::vector<uint32_t> mesh(std::begin(kMs), std::end(kMs));
+    if (packed_load) {
+        const auto pos_export = std::find(mesh.begin(), mesh.end(), 0xf80008cf);
+        const auto skip_vertices = std::find(mesh.begin(), pos_export, 0xbf880014);
+        if (pos_export == mesh.end() || skip_vertices == pos_export) return 1;
+        // The s_cbranch_execz that skips all vertex exports crosses the inserted load.
+        std::span<const uint32_t> code = kLoadSnorm;
+        if (unorm) code = kLoadUnorm;
+        else if (uint16) code = kLoadUint16;
+        else if (uint8) code = kLoadUint;
+        *skip_vertices += static_cast<uint32_t>(code.size());
+        mesh.insert(pos_export, code.begin(), code.end());
+    }
+    const std::vector<uint8_t> ms = console_container(mesh.data(), mesh.size(), 8, true);
     // Two depth-only pipelines: one stream without a PS subobject, one whose PS subobject is empty
     // with a non-null pointer (a title may hand either).
     void* pipelines[2] = {};
@@ -418,9 +517,44 @@ int main() {
         slot<CreateDsvFn>(dev, kDevCreateDepthStencilView)(dev, targets[i], nullptr, dsvs[i]);
     }
 
+    void* source = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS source_va = 0;
+    if (packed_load) {
+        D3D12_HEAP_PROPERTIES upload_heap{};
+        upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC source_desc = buffer_desc;
+        source_desc.Width = 256;
+        hr = committed(dev, &upload_heap, D3D12_HEAP_FLAG_NONE, &source_desc,
+                       D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &source);
+        CHECK(hr == S_OK && source, "packed source buffer creation hr=0x%08lx", static_cast<unsigned long>(hr));
+        if (!source) return 1;
+        void* mapped = nullptr;
+        const D3D12_RANGE no_reads{0, 0};
+        hr = slot<MapFn>(source, kResMap)(source, 0, &no_reads, &mapped);
+        CHECK(hr == S_OK && mapped, "packed source buffer Map hr=0x%08lx", static_cast<unsigned long>(hr));
+        if (!mapped) return 1;
+        // Decoy at offset 0. The UNORM word encodes R=0, G=1023, B=512 and A=2.
+        const uint32_t unorm_word = (2u << 30) | (512u << 20) | (1023u << 10);
+        // UINT16 uses X=257, Y=2, Z=3 and W=4 across two aligned dwords.
+        uint32_t word = 0x40008000u;
+        if (unorm) word = unorm_word;
+        else if (uint16) word = 0x00020101u;
+        else if (uint8) word = 0x04030201u;
+        const uint32_t packed[] = {0, 0, word, uint16 ? 0x00040003u : 0u};
+        std::memcpy(mapped, packed, sizeof(packed));
+        const D3D12_RANGE written{0, sizeof(packed)};
+        slot<UnmapFn>(source, kResUnmap)(source, 0, &written);
+        source_va = slot<GetGpuVaFn>(source, kResGetGpuVirtualAddress)(source);
+        CHECK(source_va != 0, "packed source buffer VA");
+        if (source_va == 0) return 1;
+    }
+
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(kSize), static_cast<float>(kSize), 0, 1};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
     slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, root);
+    if (packed_load) {
+        slot<SetRootVaFn>(list, kListSetGraphicsRootShaderResourceView)(list, 0, source_va);
+    }
     slot<ViewportsFn>(list, kListRSSetViewports)(list, 1, &viewport);
     slot<ScissorsFn>(list, kListRSSetScissorRects)(list, 1, &scissor);
     for (int i = 0; i < kTargets; ++i) {
@@ -457,6 +591,11 @@ int main() {
     CHECK(WaitForSingleObject(done, 20000) == WAIT_OBJECT_0, "GPU work completes");
     CloseHandle(done);
 
+    float drawn_depth = 0.0f;
+    if (unorm) drawn_depth = (2.0f + (4.0f * 512.0f / 1023.0f) + (8.0f * 2.0f / 3.0f)) / 16.0f;
+    else if (uint16) drawn_depth = 2513.0f / 4096.0f;
+    else if (uint8) drawn_depth = 2257.0f / 4096.0f;
+    else if (snorm) drawn_depth = 16384.0f / 32767.0f;
     const UINT drawn_groups[kTargets] = {4, 2};
     const char* what[kTargets] = {"DispatchMeshX(4), no PS subobject", "DispatchMesh(2, 1, 1), an empty PS subobject"};
     for (int i = 0; i < kTargets; ++i) {
@@ -464,7 +603,7 @@ int main() {
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
         CHECK(hr == S_OK && result, "readback %d Map hr=0x%08lx", i, static_cast<unsigned long>(hr));
         if (!result) continue;
-        const unsigned wrong = wrong_depths(static_cast<const uint8_t*>(result), drawn_groups[i], what[i]);
+        const unsigned wrong = wrong_depths(static_cast<const uint8_t*>(result), drawn_groups[i], drawn_depth, what[i]);
         CHECK(wrong == 0, "%s: %u of %u depths differ from the expected image (%u columns drawn)", what[i], wrong, kSize * kSize,
               drawn_groups[i]);
     }
@@ -482,6 +621,7 @@ int main() {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
+    if (source) slot<ReleaseFn>(source, kRelease)(source);
     for (void* object : {dsv_heaps[1], dsv_heaps[0], readbacks[1], readbacks[0], targets[1], targets[0], pipelines[1], pipelines[0], root, fence,
                          list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
