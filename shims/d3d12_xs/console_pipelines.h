@@ -81,11 +81,17 @@ bool bx_console_pipeline_formats(BxConsolePipeline* pipeline, const BxConsoleUse
    parameter> <dim>` and `USE BUFARR <root parameter>` lines). Each draw or dispatch reads it through
    an array slice of `span` + 1 host entries (console_descriptors.cpp), bound to root parameter
    `host_param`, which widen() appended for the table. */
+inline constexpr UINT kBxSliceStride = 4;
+inline constexpr UINT kBxSliceMeta = 1;
+inline constexpr UINT kBxSlice2d = 2;
+inline constexpr UINT kBxSliceBuffer = 3;
+inline constexpr UINT kBxSlice1d = 4;
+inline constexpr UINT kBxSlice2dArray = 5;
 struct BxConsoleArray {
     UINT param;        // the title's root parameter of the table
     UINT span;         // entries of the table the slice holds (at most kArrayEntries)
     UINT host_param;   // the host root parameter of the slice
-    bool textures;     // read as textures
+    uint32_t texture_dims;  // bits indexed by the MIMG dimension field
     bool buffers;      // read as buffers
 };
 /* The tables a translated pipeline reads at computed entries. False before the pipeline is ready. */
