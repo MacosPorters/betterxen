@@ -10,10 +10,19 @@
  * submission waiting only for the one before the last. The parent points BX_STOP_FILE at a file of
  * its own, starts the child, lets it submit for 3 s, creates the file and expects:
  *   1. the child ends within 30 s, with exit code 143;
- *   2. the child's log has the stop request, the drain of its queue, and "no GPU work left".
+ *   2. the child's log has the stop request, the drain of its queue, and "no GPU work left";
+ *   3. no stall marker (BX_STOP_FILE + ".stalled") was written.
  * The parent never kills the child. If the child is still running after 30 s (no stop request
  * support), the parent creates a second file the child polls itself, so the child stops submitting,
  * waits for its own work and returns; the test then fails.
+ *
+ * Then a stalled queue: a second child submits one empty list, then makes its queue wait for a
+ * fence that only the child's own helper thread signals, once the quit file appears. A drain fence
+ * queued behind that wait cannot complete. The parent stops it the same way and expects:
+ *   4. the stall marker appears within 30 s of the stop request, while the child is still running
+ *      (d3d12_xs told the launcher the GPU is stalled and did not end the process);
+ *   5. once the parent creates the quit file, the child releases its queue and returns 0 itself;
+ *   6. the log says the GPU is stalled and that the stall was reported.
  *
  * Device: D3D12XboxCreateDevice with an all-zero parameter block gives the PC-layout device.
  */
@@ -128,11 +137,84 @@ int child(const char* quit_file) {
     return 1;
 }
 
+struct Gate {
+    ID3D12Fence* fence;
+    const char* quit_file;
+};
+
+DWORD WINAPI release_gate(void* param) {
+    const Gate* gate = static_cast<const Gate*>(param);
+    std::printf("stalled child: release thread running\n");
+    while (!exists(gate->quit_file)) Sleep(50);
+    std::printf("stalled child: quit file seen; signalling the gate fence\n");
+    gate->fence->Signal(1);   // from the CPU: the queue's wait ends
+    std::printf("stalled child: gate fence signalled\n");
+    return 0;
+}
+
+bool wait_fence(ID3D12Fence* fence, UINT64 value, HANDLE event, DWORD limit_ms) {
+    if (fence->GetCompletedValue() >= value) return true;
+    fence->SetEventOnCompletion(value, event);
+    return WaitForSingleObject(event, limit_ms) == WAIT_OBJECT_0;
+}
+
+/* The stalled child: its one queue waits for a fence nobody signals until the quit file appears,
+ * so a stop request cannot drain it. Returns 0 once it released and finished its queue itself. */
+int stalled_child(const char* quit_file) {
+    ID3D12Device* device = nullptr;
+    HRESULT hr = D3D12XboxCreateDevice(nullptr, kCreateParams, __uuidof(ID3D12Device), reinterpret_cast<void**>(&device));
+    if (FAILED(hr) || !device) {
+        std::printf("stalled child: device hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        return 2;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* allocator = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* done = nullptr;
+    ID3D12Fence* gate = nullptr;
+    hr = device->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue));
+    if (SUCCEEDED(hr)) hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&allocator));
+    if (SUCCEEDED(hr)) hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&list));
+    if (SUCCEEDED(hr)) hr = list->Close();
+    if (SUCCEEDED(hr)) hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&done));
+    if (SUCCEEDED(hr)) hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&gate));
+    if (FAILED(hr)) {
+        std::printf("stalled child: setup hr=0x%08lx\n", static_cast<unsigned long>(hr));
+        return 2;
+    }
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    // One submission, so d3d12_xs knows the queue and drains it on a stop request.
+    ID3D12CommandList* lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(done, 1);
+    if (!wait_fence(done, 1, event, 10000)) {
+        std::printf("stalled child: the first submission did not finish\n");
+        return 2;
+    }
+    Gate release{gate, quit_file};
+    HANDLE thread = CreateThread(nullptr, 0, release_gate, &release, 0, nullptr);
+    if (!thread) {
+        std::printf("stalled child: cannot start the release thread\n");
+        return 2;
+    }
+    queue->Wait(gate, 1);
+    std::printf("stalled child: the queue waits for a fence nobody signals until the quit file\n");
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    queue->Signal(done, 2);
+    const bool finished = wait_fence(done, 2, event, 30000);
+    std::printf("stalled child: queue released, %s\n", finished ? "its work finished" : "its work did not finish in 30 s");
+    return finished ? 0 : 3;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 3 && std::strcmp(argv[1], "child") == 0) return child(argv[2]);
+    if (argc >= 3 && std::strcmp(argv[1], "stalled") == 0) return stalled_child(argv[2]);
 
     int failed = 0, checks = 0;
     auto check = [&](bool ok, const char* what) {
@@ -194,8 +276,66 @@ int main(int argc, char** argv) {
     } else {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
+    check(!exists(stop_file + ".stalled"), "a drained stop writes no stall marker");
     DeleteFileA(stop_file.c_str());
     DeleteFileA(quit_file.c_str());
+
+    // A queue that cannot drain.
+    const std::string stall_stop = temp_file("stall-stop");
+    const std::string stall_marker = stall_stop + ".stalled";
+    const std::string stall_quit = temp_file("stall-quit");
+    DeleteFileA(stall_stop.c_str());
+    DeleteFileA(stall_marker.c_str());
+    DeleteFileA(stall_quit.c_str());
+    SetEnvironmentVariableA("BX_STOP_FILE", stall_stop.c_str());
+    command = std::string("\"") + self + "\" stalled \"" + stall_quit + "\"";
+    STARTUPINFOA ssi{};
+    ssi.cb = sizeof(ssi);
+    PROCESS_INFORMATION spi{};
+    if (!CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &ssi, &spi)) {
+        std::fprintf(stderr, "FAIL: test_d3d12_stop_request: cannot start the stalled child (%lu)\n", GetLastError());
+        return 1;
+    }
+    Sleep(2000);
+    GetExitCodeProcess(spi.hProcess, &code);
+    if (code != STILL_ACTIVE) {
+        std::fprintf(stderr, "FAIL: test_d3d12_stop_request: the stalled child ended before the stop request (exit %lu)\n", code);
+        return 1;
+    }
+    const ULONGLONG stall_requested = GetTickCount64();
+    if (FILE* f = std::fopen(stall_stop.c_str(), "wb")) {
+        std::fputs("stop\n", f);
+        std::fclose(f);
+    }
+    bool marked = false;
+    while (!(marked = exists(stall_marker)) && GetTickCount64() - stall_requested < kChildLimitMs &&
+           WaitForSingleObject(spi.hProcess, 100) == WAIT_TIMEOUT) {
+    }
+    const bool alive_when_marked = marked && WaitForSingleObject(spi.hProcess, 0) == WAIT_TIMEOUT;
+    std::printf("stall marker %s %llu ms after the stop request (stop file %s)\n", marked ? "written" : "not written",
+                static_cast<unsigned long long>(GetTickCount64() - stall_requested),
+                exists(stall_stop) ? "present" : "missing");
+    check(marked, "a stop that cannot drain its queue writes the stall marker within 30 s");
+    check(alive_when_marked, "the stalled child is still running when the marker appears (it did not end itself)");
+    if (FILE* f = std::fopen(stall_quit.c_str(), "wb")) std::fclose(f);
+    const bool stall_ended = WaitForSingleObject(spi.hProcess, kChildLimitMs) == WAIT_OBJECT_0;
+    check(stall_ended, "the stalled child ends itself within 30 s of its queue being released");
+    if (!stall_ended) WaitForSingleObject(spi.hProcess, INFINITE);   // never killed
+    GetExitCodeProcess(spi.hProcess, &code);
+    std::printf("stalled child exit code %lu\n", code);
+    check(code == 0, "the stalled child returns 0 itself once released (not 143: no drained stop)");
+    CloseHandle(spi.hThread);
+    CloseHandle(spi.hProcess);
+    if (n && n < sizeof(log_path)) {
+        const std::string log = read_file(log_path);
+        check(log.find("1 host queue(s), 1 not drained") != std::string::npos, "the log has the child's queue not drained");
+        check(log.find("the GPU is stalled") != std::string::npos, "the log says the GPU is stalled");
+        check(log.find("stall reported in the stop file's .stalled marker") != std::string::npos,
+              "the log says the stall was reported to the launcher");
+    }
+    DeleteFileA(stall_stop.c_str());
+    DeleteFileA(stall_marker.c_str());
+    DeleteFileA(stall_quit.c_str());
     if (failed) {
         std::fprintf(stderr, "FAIL: test_d3d12_stop_request (%d of %d checks failed)\n", failed, checks);
         return 1;

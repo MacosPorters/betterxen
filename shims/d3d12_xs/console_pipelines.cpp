@@ -36,11 +36,17 @@
  * the codes are written at each translated draw or dispatch (console_descriptors.cpp). A pipeline
  * reading typed buffers on a root signature without them is not drawn (logged).
  *
- * Descriptor indexing. A shader that loads a texture descriptor from a table at an entry it computes
- * reads it from an unbounded Texture2D (space 400 + i) or Texture2DArray (space 500 + i) array over
- * root parameter i's table, named in a `USE TEXARR <root parameter> <dim>` layout line. widen() adds
- * both ranges to every table, last in it, and at submission each entry of such a table that holds a
- * shader resource view is resolved (console_descriptors.cpp), up to kArrayEntries (logged beyond).
+ * Descriptor indexing. A shader that loads a texture or buffer descriptor from a table at an entry it
+ * computes reads it from an array slice (gfx10-translate ARRAY_META_SPACE): a run of host descriptors
+ * that holds, for each entry of the table, the entry as a texture and as a raw buffer (each a null
+ * view when the entry holds no view of that kind), and a metadata buffer with the entry count and
+ * each entry's buffer format. The title never sees those descriptors: they are in a ring past the
+ * title's in each shader-visible heap. widen() appends, for each of the first kTables tables, a root
+ * table of four ranges (the metadata at space 700 + i, and Texture2D[], Texture2DArray[] and
+ * ByteAddressBuffer[] at spaces 400, 500 and 600 + i) when the root signature has room. A pipeline
+ * naming a table in `USE TEXARR` or `USE BUFARR` lines gets a slice of that table per draw or
+ * dispatch, bound to that parameter and filled at submission (console_descriptors.cpp); a table
+ * spanning more than kArrayEntries entries is read up to there (logged).
  *
  * Mesh-shader pipelines (#814). A refused pipeline of a console mesh shader and a pixel shader is
  * kept the same way, its mesh shader in the vertex shader's place. It is translated by
@@ -71,6 +77,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace {
@@ -85,13 +92,23 @@ constexpr UINT kSamplerSpace = 200;      // space of root parameter 0's sampler 
 constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
 constexpr UINT kFormatSpace = 300;       // the typed buffers' format codes (gfx10-translate FORMAT_SPACE)
 constexpr UINT kFormatSlots = 8;         // format codes per pipeline (gfx10-translate FORMAT_SLOTS)
+/* SM 6.6 directly indexed heaps (#715): the descriptor counts of the bound resource and sampler
+ * heaps, root constants at b0 of this space (gfx10-translate HEAP_COUNT_SPACE), so a translated
+ * heap read never indexes past its heap. */
+constexpr UINT kHeapCountSpace = 301;
+constexpr UINT kHeapCountValues = 2;
+constexpr UINT kDirectlyIndexedHeaps = 0x400 | 0x800;   // CBV_SRV_UAV_ and SAMPLER_HEAP_DIRECTLY_INDEXED
 constexpr UINT kRootValueLimit = 64;     // D3D12: 32-bit values a root signature may hold
-/* Descriptor indexing: an unbounded SRV range over each table at register 0 of these spaces + the
- * root parameter (gfx10-translate TEXTURE_ARRAY_SPACE_2D, _2D_ARRAY), read as Texture2D[] and
- * Texture2DArray[]. At submission at most kArrayEntries entries of such a table are resolved. */
+/* Descriptor indexing: the register spaces of an array slice's ranges, + the root parameter
+ * (gfx10-translate TEXTURE_ARRAY_SPACE_2D, _2D_ARRAY, BUFFER_ARRAY_SPACE, ARRAY_META_SPACE). A slice
+ * holds at most kArrayEntries entries of a table. */
 constexpr UINT kArraySpace2d = 400;
 constexpr UINT kArraySpace2dArray = 500;
+constexpr UINT kArraySpaceBuffer = 600;
+constexpr UINT kArraySpaceMeta = 700;
+constexpr UINT kArraySpace1d = 800;
 constexpr UINT kArrayEntries = 4096;
+constexpr UINT kArrayTables = 8;         // tables that may have a slice (console_descriptors.cpp kTables)
 
 bool env_is_one(const char* name) {
     char value[8] = {};
@@ -99,10 +116,10 @@ bool env_is_one(const char* name) {
     return n == 1 && value[0] == '1';
 }
 
-/* BX_TEXTURE_ARRAYS=0 turns descriptor indexing (#855) off: no texture-array ranges are added to
- * widened root signatures, and a pipeline whose shaders read textures at computed table entries
- * is not drawn (logged), as before #855. On unless set to 0; for attributing a run (AGENTS.md
- * Section 10). */
+/* BX_TEXTURE_ARRAYS=0 turns descriptor indexing (#855, #822) off: no slice tables are added to
+ * widened root signatures, heaps get no ring, and a pipeline whose shaders read textures or buffers at
+ * computed table entries is not drawn (logged), as before #855. On unless set to 0; for attributing a
+ * run (AGENTS.md Section 10). */
 bool texture_arrays_enabled() {
     static const bool on = [] {
         char value[4] = {};
@@ -271,6 +288,15 @@ bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector
                       : stage == CompileStage::Pixel ? L"ps_6_0"
                       : stage == CompileStage::Mesh  ? L"ms_6_5"   // mesh shaders need shader model 6.5
                                                      : L"vs_6_0";
+    // Directly indexed descriptor heaps (#715) need shader model 6.6.
+    const std::string_view hlsl(reinterpret_cast<const char*>(source), size);
+    if (hlsl.find("ResourceDescriptorHeap[") != std::string_view::npos ||
+        hlsl.find("SamplerDescriptorHeap[") != std::string_view::npos) {
+        profile = stage == CompileStage::Compute ? L"cs_6_6"
+                  : stage == CompileStage::Pixel ? L"ps_6_6"
+                  : stage == CompileStage::Mesh  ? L"ms_6_6"
+                                                 : L"vs_6_6";
+    }
     char name[48];
     std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), ext);
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
@@ -371,6 +397,8 @@ struct RootLayout {
     std::vector<bx_shader_root_parameter_t> parameters;
     UINT flags = 0;
     UINT format_param = UINT_MAX;   // the host root parameter of the format codes, if appended
+    std::array<UINT, kArrayTables> array_params{};   // per title parameter: the host parameter of its slice, or UINT_MAX
+    UINT heap_param = UINT_MAX;     // the host root parameter of the heap counts, if appended
 };
 
 std::mutex g_root_lock;
@@ -428,9 +456,14 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
 
 /* The title's root signature with the translated shaders' ranges and sampler added, and the
    format-code constants when there is room for them (their parameter index in `*format_param`,
-   UINT_MAX otherwise), or nullptr. */
-ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
+   UINT_MAX otherwise), then an array slice's table for each of the first kArrayTables tables while
+   there is room (`array_params[i]`, UINT_MAX otherwise), or nullptr. A signature that indexes a heap
+   directly also gets the heap counts when there is room (`*heap_param`), before the slices. */
+ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UINT, kArrayTables>* array_params,
+                UINT* heap_param) {
     *format_param = UINT_MAX;
+    array_params->fill(UINT_MAX);
+    *heap_param = UINT_MAX;
     static const DeserializerFn deserialize = host_d3d12<DeserializerFn>("D3D12CreateVersionedRootSignatureDeserializer");
     static const SerializeFn serialize = host_d3d12<SerializeFn>("D3D12SerializeVersionedRootSignature");
     if (!deserialize || !serialize) return nullptr;
@@ -471,18 +504,6 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
                     r.OffsetInDescriptorsFromTableStart = 0;
                     ranges[i].push_back(r);
                 }
-                // Texture arrays over the whole table, last in it (descriptor indexing).
-                for (UINT space : {kArraySpace2d, kArraySpace2dArray}) {
-                    if (!texture_arrays_enabled()) break;
-                    D3D12_DESCRIPTOR_RANGE1 r{};
-                    r.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                    r.NumDescriptors = UINT_MAX;
-                    r.BaseShaderRegister = 0;
-                    r.RegisterSpace = space + static_cast<UINT>(i);
-                    r.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
-                    r.OffsetInDescriptorsFromTableStart = 0;
-                    ranges[i].push_back(r);
-                }
             }
             params[i].DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges[i].size());
             params[i].DescriptorTable.pDescriptorRanges = ranges[i].data();
@@ -503,6 +524,49 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
             codes.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             *format_param = static_cast<UINT>(params.size());
             params.push_back(codes);
+            values += kFormatSlots;
+        }
+        if ((src.Flags & kDirectlyIndexedHeaps) && values + kHeapCountValues <= kRootValueLimit) {
+            D3D12_ROOT_PARAMETER1 counts{};
+            counts.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            counts.Constants.ShaderRegister = 0;
+            counts.Constants.RegisterSpace = kHeapCountSpace;
+            counts.Constants.Num32BitValues = kHeapCountValues;
+            counts.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            *heap_param = static_cast<UINT>(params.size());
+            params.push_back(counts);
+            values += kHeapCountValues;
+        }
+        // Each texture dimension and the raw buffer range start at their own slice slot.
+        static const D3D12_DESCRIPTOR_RANGE1 kSliceRanges[] = {
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, kArraySpaceMeta, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSliceMeta},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace2d, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSlice2d},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace2dArray, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSlice2dArray},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpaceBuffer, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSliceBuffer},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace1d, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSlice1d},
+        };
+        constexpr size_t slice_range_count = sizeof(kSliceRanges) / sizeof(kSliceRanges[0]);
+        std::vector<std::array<D3D12_DESCRIPTOR_RANGE1, slice_range_count>> slice_ranges(kArrayTables);
+        const size_t title_params = src.NumParameters;
+        for (size_t i = 0; i < title_params && i < kArrayTables && texture_arrays_enabled(); ++i) {
+            const D3D12_ROOT_PARAMETER1& p = src.pParameters[i];
+            if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE || !p.DescriptorTable.NumDescriptorRanges ||
+                p.DescriptorTable.pDescriptorRanges[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+                continue;
+            }
+            if (values + 1 > kRootValueLimit) break;
+            for (size_t r = 0; r < slice_range_count; ++r) {
+                slice_ranges[i][r] = kSliceRanges[r];
+                slice_ranges[i][r].RegisterSpace += static_cast<UINT>(i);
+            }
+            D3D12_ROOT_PARAMETER1 table{};
+            table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            table.DescriptorTable.NumDescriptorRanges = static_cast<UINT>(slice_range_count);
+            table.DescriptorTable.pDescriptorRanges = slice_ranges[i].data();
+            table.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            (*array_params)[i] = static_cast<UINT>(params.size());
+            params.push_back(table);
+            values += 1;
         }
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers(src.pStaticSamplers, src.pStaticSamplers + src.NumStaticSamplers);
         D3D12_STATIC_SAMPLER_DESC s{};
@@ -525,6 +589,8 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param) {
         if (FAILED(serialize(&wide, &out, &errors))) {
             out = nullptr;
             *format_param = UINT_MAX;
+            array_params->fill(UINT_MAX);
+            *heap_param = UINT_MAX;
         }
         if (errors) errors->Release();
     }
@@ -550,9 +616,14 @@ bool bx_console_shaders_enabled() {
 
 namespace {
 /* Keeps the layout of the title's blob with the host root signature just created from it. */
-void remember_layout(void* host_root, const void* blob, size_t size, UINT format_param) {
+void remember_layout(void* host_root, const void* blob, size_t size, UINT format_param,
+                     const std::array<UINT, kArrayTables>& array_params, UINT heap_param) {
     std::shared_ptr<RootLayout> layout = read_layout(blob, size);
-    if (layout) layout->format_param = format_param;
+    if (layout) {
+        layout->format_param = format_param;
+        layout->array_params = array_params;
+        layout->heap_param = heap_param;
+    }
     std::lock_guard<std::mutex> guard(g_root_lock);
     if (layout) {
         g_root_layouts[host_root] = std::move(layout);
@@ -566,13 +637,14 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
                                          void** ppv) {
     if (bx_console_shaders_enabled() && blob && size) {
         static std::atomic<uint64_t> refused{0};
-        UINT format_param = UINT_MAX;
-        ID3DBlob* wide = widen(blob, size, &format_param);
+        UINT format_param = UINT_MAX, heap_param = UINT_MAX;
+        std::array<UINT, kArrayTables> array_params{};
+        ID3DBlob* wide = widen(blob, size, &format_param, &array_params, &heap_param);
         if (wide) {
             const HRESULT hr = device->CreateRootSignature(node_mask, wide->GetBufferPointer(), wide->GetBufferSize(), riid, ppv);
             wide->Release();
             if (SUCCEEDED(hr)) {
-                remember_layout(*ppv, blob, size, format_param);
+                remember_layout(*ppv, blob, size, format_param, array_params, heap_param);
                 return hr;
             }
         }
@@ -583,7 +655,9 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
                 wide ? "the host refused the widened form" : "it could not be read or serialized", static_cast<unsigned long long>(total));
         }
         const HRESULT hr = device->CreateRootSignature(node_mask, blob, size, riid, ppv);
-        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX);
+        std::array<UINT, kArrayTables> none{};
+        none.fill(UINT_MAX);
+        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX, none, UINT_MAX);
         return hr;
     }
     return device->CreateRootSignature(node_mask, blob, size, riid, ppv);
@@ -611,8 +685,9 @@ struct BxConsolePipeline {
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host input layout
     std::vector<BxConsoleUse> uses;                   // table entries the shaders read or write
     std::vector<BxConsoleUse> formats;                // typed buffers, in format-code slot order
-    std::vector<BxConsoleUse> arrays;                 // texture arrays: table and entries to resolve
+    std::vector<BxConsoleArray> arrays;               // tables read at computed entries
     UINT format_param = UINT_MAX;                     // host root parameter of the format codes
+    UINT heap_param = UINT_MAX;                       // host root parameter of the heap counts (USE HEAPS)
     std::unordered_map<std::string, ID3D12PipelineState*> variants;
     ID3D12PipelineState* host_compute = nullptr;
 
@@ -887,31 +962,59 @@ void parse_use_line(const std::string& line, const RootLayout* root, std::vector
     }
 }
 
-/* A `USE TEXARR <root parameter> <dim>` line: a texture array over the table. True when `line` was one. */
+/* A `USE TEXARR <root parameter> <dim>` or `USE BUFARR <root parameter>` line: the table is read at
+   computed entries, as textures or as buffers. True when `line` was one. */
 bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
     unsigned param = 0, dim = 0;
-    if (std::sscanf(line.c_str(), "USE TEXARR %u %u", &param, &dim) != 2) return false;
-    if (!texture_arrays_enabled()) {
-        if (why.empty()) why = "it reads textures at computed table entries, which BX_TEXTURE_ARRAYS=0 turns off";
+    bool buffers = false;
+    if (std::sscanf(line.c_str(), "USE TEXARR %u %u", &param, &dim) == 2) {
+        buffers = false;
+    } else if (std::sscanf(line.c_str(), "USE BUFARR %u", &param) == 1) {
+        buffers = true;
+    } else {
+        return false;
+    }
+    if (!buffers && dim != 0 && dim != 1 && dim != 5) {
+        if (why.empty()) why = "it uses an unsupported dimension at a computed table entry";
         return true;
     }
-    UINT span = root && param < root->table_entries.size() ? root->table_entries[param] : UINT_MAX;
+    if (!texture_arrays_enabled()) {
+        if (why.empty()) why = "it reads textures or buffers at computed table entries, which BX_TEXTURE_ARRAYS=0 turns off";
+        return true;
+    }
+    const UINT host_param = root && param < kArrayTables ? root->array_params[param] : UINT_MAX;
+    if (host_param == UINT_MAX) {
+        if (why.empty()) {
+            char text[160];
+            std::snprintf(text, sizeof(text),
+                          "it reads root parameter %u's table at computed entries, and its root signature has no array "
+                          "table for it (no room, or not one of the first %u parameters)",
+                          param, kArrayTables);
+            why = text;
+        }
+        return true;
+    }
+    UINT span = param < root->table_entries.size() ? root->table_entries[param] : UINT_MAX;
     if (span > kArrayEntries) {
         static std::atomic<uint64_t> capped{0};
         uint64_t total = 0;
         if (sampled(capped, &total)) {
             log(BX_LOG_WARN, "console_texture_array",
-                "pipeline reads textures at computed entries of root parameter %u, whose table spans %s entries; the "
-                "first %u are resolved at submission, the rest are left as the host heap has them; total=%llu",
+                "pipeline reads root parameter %u's table at computed entries, and it spans %s entries; its array "
+                "slices hold the first %u, and later entries read 0; total=%llu",
                 param, span == UINT_MAX ? "unbounded" : std::to_string(span).c_str(), kArrayEntries,
                 static_cast<unsigned long long>(total));
         }
         span = kArrayEntries;
     }
-    for (BxConsoleUse& a : p->arrays) {
-        if (a.param == param) return true;   // the 2D and 2D-array forms share the table
+    const uint32_t texture_dims = buffers ? 0 : 1u << dim;
+    for (BxConsoleArray& a : p->arrays) {
+        if (a.param != param) continue;
+        a.buffers |= buffers;
+        a.texture_dims |= texture_dims;
+        return true;
     }
-    p->arrays.push_back({BxConsoleUseKind::Tex, param, span});
+    p->arrays.push_back({param, span, host_param, texture_dims, buffers});
     return true;
 }
 
@@ -925,6 +1028,17 @@ bool parse_format_line(const std::string& line, BxConsolePipeline* p, const Root
         why = "it reads typed buffers, whose format codes need root constants its root signature has no room for";
     } else if (p->formats.size() > kFormatSlots) {
         why = "it reads more typed buffers than there are format codes";
+    }
+    return true;
+}
+
+/* A `USE HEAPS` line (#715): the pipeline indexes the bound heaps directly and reads their counts.
+   True when `line` was one. */
+bool parse_heaps_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
+    if (line != "USE HEAPS") return false;
+    p->heap_param = root ? root->heap_param : UINT_MAX;
+    if (p->heap_param == UINT_MAX && why.empty()) {
+        why = "it indexes the descriptor heaps directly, whose counts need root constants its root signature has no room for";
     }
     return true;
 }
@@ -989,7 +1103,8 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why)) {
+            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why) &&
+                       !parse_heaps_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
@@ -1115,6 +1230,49 @@ ID3D12PipelineState* bx_console_pipeline_for_dispatch(BxConsolePipeline* p, std:
     return p->host_compute;
 }
 
+void bx_host_rasterizer(ID3D12Device* device, D3D12_RASTERIZER_DESC& rasterizer, const char* where) {
+    if (!device) return;
+    if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+        const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+        if (FAILED(hr) || opts.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED ||
+            rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON ||
+            rasterizer.FillMode != D3D12_FILL_MODE_SOLID) {
+            static std::atomic<uint64_t> cleared_cons{0};
+            uint64_t total = 0;
+            if (sampled(cleared_cons, &total)) {
+                log(BX_LOG_WARN, "console_rasterizer",
+                    "%s: host does not support conservative rasterization (mode=%u, fill=%u, tier=%u); clearing to OFF; total=%llu",
+                    where ? where : "pipeline", static_cast<unsigned>(rasterizer.ConservativeRaster),
+                    static_cast<unsigned>(rasterizer.FillMode), static_cast<unsigned>(opts.ConservativeRasterizationTier),
+                    static_cast<unsigned long long>(total));
+            }
+            rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        }
+    }
+    if (rasterizer.ForcedSampleCount > 1) {
+        const bool valid_d3d = rasterizer.ForcedSampleCount == 4 || rasterizer.ForcedSampleCount == 8 ||
+                               rasterizer.ForcedSampleCount == 16;
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS msaa{
+            DXGI_FORMAT_R8G8B8A8_UNORM, rasterizer.ForcedSampleCount, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
+        const bool supported =
+            valid_d3d &&
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &msaa, sizeof(msaa))) &&
+            msaa.NumQualityLevels > 0;
+        if (!supported) {
+            static std::atomic<uint64_t> cleared_forced{0};
+            uint64_t total = 0;
+            if (sampled(cleared_forced, &total)) {
+                log(BX_LOG_WARN, "console_rasterizer",
+                    "%s: host does not support ForcedSampleCount=%u; clearing to 0; total=%llu",
+                    where ? where : "pipeline", static_cast<unsigned>(rasterizer.ForcedSampleCount),
+                    static_cast<unsigned long long>(total));
+            }
+            rasterizer.ForcedSampleCount = 0;
+        }
+    }
+}
+
 ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12GraphicsCommandList* list) {
     if (!p || p->is_compute) return nullptr;
     Targets bound;
@@ -1151,13 +1309,40 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
         std::memcpy(&stream[p->rt_at], &actual, sizeof(actual));
     }
     if (bound.known && p->ds_at != SIZE_MAX) std::memcpy(&stream[p->ds_at], &bound.dsv, sizeof(bound.dsv));
+    const size_t rast_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER);
+    D3D12_RASTERIZER_DESC rast{};
+    if (rast_at != SIZE_MAX) {
+        std::memcpy(&rast, &stream[rast_at], sizeof(rast));
+        bx_host_rasterizer(p->device, rast, "console_pipeline");
+        std::memcpy(&stream[rast_at], &rast, sizeof(rast));
+    }
     const D3D12_PIPELINE_STATE_STREAM_DESC desc{stream.size(), stream.data()};
     ID3D12PipelineState* host = nullptr;
-    const HRESULT hr = p->device->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&host));
+    HRESULT hr = p->device->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&host));
+    if (hr == E_INVALIDARG && rast_at != SIZE_MAX && rast.ForcedSampleCount > 1) {
+        const UINT orig_forced = rast.ForcedSampleCount;
+        rast.ForcedSampleCount = 0;
+        std::memcpy(&stream[rast_at], &rast, sizeof(rast));
+        host = nullptr;
+        hr = p->device->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&host));
+        if (SUCCEEDED(hr)) {
+            static std::atomic<uint64_t> retried_forced{0};
+            uint64_t total = 0;
+            if (sampled(retried_forced, &total)) {
+                log(BX_LOG_WARN, "console_rasterizer",
+                    "pipeline %s for formats %s: retried without ForcedSampleCount=%u; total=%llu", p->key, formats,
+                    static_cast<unsigned>(orig_forced), static_cast<unsigned long long>(total));
+            }
+        }
+    }
     if (FAILED(hr)) {
         host = nullptr;
-        log(BX_LOG_WARN, "console_pipeline", "pipeline %s for formats %s: the host refused the translated pipeline hr=0x%08lx", p->key,
-            formats, static_cast<unsigned long>(hr));
+        log(BX_LOG_WARN, "console_pipeline",
+            "pipeline %s for formats %s: the host refused the translated pipeline hr=0x%08lx "
+            "(mesh=%d ps=%d fill=%u cull=%u forced=%u cons=%u)",
+            p->key, formats, static_cast<unsigned long>(hr), p->is_mesh ? 1 : 0, p->ps_dxil.empty() ? 0 : 1,
+            static_cast<unsigned>(rast.FillMode), static_cast<unsigned>(rast.CullMode),
+            static_cast<unsigned>(rast.ForcedSampleCount), static_cast<unsigned>(rast.ConservativeRaster));
     } else if (!p->is_mesh) {
         bx_xbox_rect_pipeline_created(host, p->elements.data(), static_cast<UINT>(p->elements.size()));
     }
@@ -1187,7 +1372,19 @@ bool bx_console_pipeline_formats(BxConsolePipeline* p, const BxConsoleUse** form
     return true;
 }
 
-bool bx_console_pipeline_arrays(BxConsolePipeline* p, const BxConsoleUse** arrays, size_t* count) {
+UINT bx_console_pipeline_heap_param(BxConsolePipeline* p) {
+    if (!p) return UINT_MAX;
+    std::lock_guard<std::mutex> guard(p->lock);
+    return p->state == BxConsolePipeline::State::Ready ? p->heap_param : UINT_MAX;
+}
+
+UINT bx_console_array_ring_size() {
+    // Hold sixteen maximum-size slices, including each slice's metadata, null entry and padding.
+    static const UINT size = bx_console_shaders_enabled() && texture_arrays_enabled() ? 16 * (kBxSliceStride * kArrayEntries + 8) : 0;
+    return size;
+}
+
+bool bx_console_pipeline_arrays(BxConsolePipeline* p, const BxConsoleArray** arrays, size_t* count) {
     if (!p) return false;
     std::lock_guard<std::mutex> guard(p->lock);
     if (p->state != BxConsolePipeline::State::Ready) return false;

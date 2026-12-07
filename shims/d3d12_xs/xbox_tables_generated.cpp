@@ -32,12 +32,6 @@ static UINT STDMETHODCALLTYPE x_Device_7(void* self) {
     BX_D3D_TRACE("XboxDevice", "GetNodeCount");
     return bx_xbox_host<ID3D12Device>(self)->GetNodeCount();
 }
-static HRESULT STDMETHODCALLTYPE x_Device_8(void* self, const D3D12_COMMAND_QUEUE_DESC * a0, REFIID a1, void ** a2) {
-    BX_D3D_TRACE("XboxDevice", "CreateCommandQueue");
-    HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandQueue(a0, bx_xbox_host_riid(a1), a2);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandQueue", hr);
-    return bx_xbox_wrap_result(hr, a1, a2);
-}
 static HRESULT STDMETHODCALLTYPE x_Device_9(void* self, D3D12_COMMAND_LIST_TYPE a0, REFIID a1, void ** a2) {
     BX_D3D_TRACE("XboxDevice", "CreateCommandAllocator");
     HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateCommandAllocator(a0, bx_xbox_host_riid(a1), a2);
@@ -61,12 +55,6 @@ static D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE x_Device_26(void* self, UINT a0, 
     D3D12_HEAP_PROPERTIES result{};
     bx_xbox_host<ID3D12Device>(self)->GetCustomHeapProperties(&result, a0, a1);
     return result;
-}
-static HRESULT STDMETHODCALLTYPE x_Device_28(void* self, const D3D12_HEAP_DESC * a0, REFIID a1, void ** a2) {
-    BX_D3D_TRACE("XboxDevice", "CreateHeap");
-    HRESULT hr = bx_xbox_host<ID3D12Device>(self)->CreateHeap(a0, bx_xbox_host_riid(a1), a2);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateHeap", hr);
-    return bx_xbox_wrap_result(hr, a1, a2);
 }
 static HRESULT STDMETHODCALLTYPE x_Device_31(void* self, ID3D12DeviceChild * a0, const SECURITY_ATTRIBUTES * a1, DWORD a2, const WCHAR * a3, HANDLE * a4) {
     BX_D3D_TRACE("XboxDevice", "CreateSharedHandle");
@@ -113,10 +101,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_37(void* self) {
     HRESULT hr = bx_xbox_host<ID3D12Device>(self)->GetDeviceRemovedReason();
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "GetDeviceRemovedReason", hr);
     return hr;
-}
-static void STDMETHODCALLTYPE x_Device_38(void* self, const D3D12_RESOURCE_DESC * a0, UINT a1, UINT a2, UINT64 a3, D3D12_PLACED_SUBRESOURCE_FOOTPRINT * a4, UINT * a5, UINT64 * a6, UINT64 * a7) {
-    BX_D3D_TRACE("XboxDevice", "GetCopyableFootprints");
-    bx_xbox_host<ID3D12Device>(self)->GetCopyableFootprints(a0, a1, a2, a3, a4, a5, a6, a7);
 }
 static HRESULT STDMETHODCALLTYPE x_Device_39(void* self, const D3D12_QUERY_HEAP_DESC * a0, REFIID a1, void ** a2) {
     BX_D3D_TRACE("XboxDevice", "CreateQueryHeap");
@@ -230,18 +214,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_91(void* self, const D3D12_PROTECTED_R
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateProtectedResourceSession", hr);
     return bx_xbox_wrap_result(hr, a1, a2);
 }
-static HRESULT STDMETHODCALLTYPE x_Device_93(void* self, const D3D12_HEAP_DESC * a0, ID3D12ProtectedResourceSession * a1, REFIID a2, void ** a3) {
-    BX_D3D_TRACE("XboxDevice", "CreateHeap1");
-    HRESULT hr = bx_xbox_host<ID3D12Device4>(self)->CreateHeap1(a0, bx_xbox_unwrap_as<ID3D12ProtectedResourceSession>(a1), bx_xbox_host_riid(a2), a3);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateHeap1", hr);
-    return bx_xbox_wrap_result(hr, a2, a3);
-}
-static HRESULT STDMETHODCALLTYPE x_Device_94(void* self, const D3D12_RESOURCE_DESC * a0, D3D12_RESOURCE_STATES a1, const D3D12_CLEAR_VALUE * a2, ID3D12ProtectedResourceSession * a3, REFIID a4, void ** a5) {
-    BX_D3D_TRACE("XboxDevice", "CreateReservedResource1");
-    HRESULT hr = bx_xbox_host<ID3D12Device4>(self)->CreateReservedResource1(a0, a1, a2, bx_xbox_unwrap_as<ID3D12ProtectedResourceSession>(a3), bx_xbox_host_riid(a4), a5);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateReservedResource1", hr);
-    return bx_xbox_wrap_result(hr, a4, a5);
-}
 static HRESULT STDMETHODCALLTYPE x_Device_96(void* self, ID3D12LifetimeOwner * a0, REFIID a1, void ** a2) {
     BX_D3D_TRACE("XboxDevice", "CreateLifetimeTracker");
     HRESULT hr = bx_xbox_host<ID3D12Device5>(self)->CreateLifetimeTracker(bx_xbox_unwrap_as<ID3D12LifetimeOwner>(a0), bx_xbox_host_riid(a1), a2);
@@ -296,18 +268,8 @@ static HRESULT STDMETHODCALLTYPE x_Device_107(void* self, const D3D12_PROTECTED_
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateProtectedResourceSession1", hr);
     return bx_xbox_wrap_result(hr, a1, a2);
 }
-static HRESULT STDMETHODCALLTYPE x_Device_110(void* self, ID3D12Heap * a0, UINT64 a1, const D3D12_RESOURCE_DESC1 * a2, D3D12_RESOURCE_STATES a3, const D3D12_CLEAR_VALUE * a4, REFIID a5, void ** a6) {
-    BX_D3D_TRACE("XboxDevice", "CreatePlacedResource1");
-    HRESULT hr = bx_xbox_host<ID3D12Device8>(self)->CreatePlacedResource1(bx_xbox_unwrap_as<ID3D12Heap>(a0), a1, a2, a3, a4, bx_xbox_host_riid(a5), a6);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreatePlacedResource1", hr);
-    return bx_xbox_wrap_result(hr, a5, a6);
-}
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_Device_111(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 111u, "CreateSamplerFeedbackUnorderedAccessViewX"); return 0; }
-static void STDMETHODCALLTYPE x_Device_112(void* self, const D3D12_RESOURCE_DESC1 * a0, UINT a1, UINT a2, UINT64 a3, D3D12_PLACED_SUBRESOURCE_FOOTPRINT * a4, UINT * a5, UINT64 * a6, UINT64 * a7) {
-    BX_D3D_TRACE("XboxDevice", "GetCopyableFootprints1");
-    bx_xbox_host<ID3D12Device8>(self)->GetCopyableFootprints1(a0, a1, a2, a3, a4, a5, a6, a7);
-}
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_Device_113(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 113u, "CreateMinMipShaderResourceViewX"); return 0; }
 /* Xbox-only method */
@@ -330,12 +292,6 @@ static UINT64 STDMETHODCALLTYPE x_Device_121(void*) { BX_VTABLE_STUB_LOG("XboxDe
 static UINT64 STDMETHODCALLTYPE x_Device_122(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 122u, "SetCompileTimeShaderPdbPathX"); return 0; }
 /* Xbox-only method */
 static HRESULT STDMETHODCALLTYPE x_Device_123(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 123u, "XboxReserved1"); return E_NOTIMPL; }
-static HRESULT STDMETHODCALLTYPE x_Device_124(void* self, const D3D12_COMMAND_QUEUE_DESC * a0, REFIID a1, REFIID a2, void ** a3) {
-    BX_D3D_TRACE("XboxDevice", "CreateCommandQueue1");
-    HRESULT hr = bx_xbox_host<ID3D12Device9>(self)->CreateCommandQueue1(a0, a1, bx_xbox_host_riid(a2), a3);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateCommandQueue1", hr);
-    return bx_xbox_wrap_result(hr, a2, a3);
-}
 static HRESULT STDMETHODCALLTYPE x_Device_125(void* self, const D3D12_SHADER_CACHE_SESSION_DESC * a0, REFIID a1, void ** a2) {
     BX_D3D_TRACE("XboxDevice", "CreateShaderCacheSession");
     HRESULT hr = bx_xbox_host<ID3D12Device9>(self)->CreateShaderCacheSession(a0, bx_xbox_host_riid(a1), a2);
@@ -347,18 +303,6 @@ static HRESULT STDMETHODCALLTYPE x_Device_126(void* self, D3D12_SHADER_CACHE_KIN
     HRESULT hr = bx_xbox_host<ID3D12Device9>(self)->ShaderCacheControl(a0, a1);
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "ShaderCacheControl", hr);
     return hr;
-}
-static HRESULT STDMETHODCALLTYPE x_Device_128(void* self, ID3D12Heap * a0, UINT64 a1, const D3D12_RESOURCE_DESC1 * a2, D3D12_BARRIER_LAYOUT a3, const D3D12_CLEAR_VALUE * a4, UINT32 a5, DXGI_FORMAT * a6, REFIID a7, void ** a8) {
-    BX_D3D_TRACE("XboxDevice", "CreatePlacedResource2");
-    HRESULT hr = bx_xbox_host<ID3D12Device10>(self)->CreatePlacedResource2(bx_xbox_unwrap_as<ID3D12Heap>(a0), a1, a2, a3, a4, a5, a6, bx_xbox_host_riid(a7), a8);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreatePlacedResource2", hr);
-    return bx_xbox_wrap_result(hr, a7, a8);
-}
-static HRESULT STDMETHODCALLTYPE x_Device_129(void* self, const D3D12_RESOURCE_DESC * a0, D3D12_BARRIER_LAYOUT a1, const D3D12_CLEAR_VALUE * a2, ID3D12ProtectedResourceSession * a3, UINT32 a4, DXGI_FORMAT * a5, REFIID a6, void ** a7) {
-    BX_D3D_TRACE("XboxDevice", "CreateReservedResource2");
-    HRESULT hr = bx_xbox_host<ID3D12Device10>(self)->CreateReservedResource2(a0, a1, a2, bx_xbox_unwrap_as<ID3D12ProtectedResourceSession>(a3), a4, a5, bx_xbox_host_riid(a6), a7);
-    if (FAILED(hr)) bx_xbox_log_host_failure("XboxDevice", "CreateReservedResource2", hr);
-    return bx_xbox_wrap_result(hr, a6, a7);
 }
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_Device_130(void*) { BX_VTABLE_STUB_LOG("XboxDevice", 130u, "CreateSampler2"); return 0; }
@@ -386,7 +330,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&x_Device_5),
     reinterpret_cast<const void*>(&x_Device_6),
     reinterpret_cast<const void*>(&x_Device_7),
-    reinterpret_cast<const void*>(&x_Device_8),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_command_queue),
     reinterpret_cast<const void*>(&x_Device_9),
     reinterpret_cast<const void*>(&bx_xbox_device_create_graphics_pipeline_state),
     reinterpret_cast<const void*>(&bx_xbox_device_create_compute_pipeline_state),
@@ -406,7 +350,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_device_get_resource_allocation_info),
     reinterpret_cast<const void*>(&x_Device_26),
     reinterpret_cast<const void*>(&bx_xbox_device_create_committed_resource),
-    reinterpret_cast<const void*>(&x_Device_28),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_heap),
     reinterpret_cast<const void*>(&bx_xbox_device_create_placed_resource),
     reinterpret_cast<const void*>(&bx_xbox_device_create_reserved_resource),
     reinterpret_cast<const void*>(&x_Device_31),
@@ -416,7 +360,7 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&x_Device_35),
     reinterpret_cast<const void*>(&x_Device_36),
     reinterpret_cast<const void*>(&x_Device_37),
-    reinterpret_cast<const void*>(&x_Device_38),
+    reinterpret_cast<const void*>(&bx_xbox_device_get_copyable_footprints),
     reinterpret_cast<const void*>(&x_Device_39),
     reinterpret_cast<const void*>(&x_Device_40),
     reinterpret_cast<const void*>(&bx_xbox_device_create_command_signature),
@@ -471,8 +415,8 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&x_Device_90),
     reinterpret_cast<const void*>(&x_Device_91),
     reinterpret_cast<const void*>(&bx_xbox_device_create_committed_resource1),
-    reinterpret_cast<const void*>(&x_Device_93),
-    reinterpret_cast<const void*>(&x_Device_94),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_heap1),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_reserved_resource1),
     reinterpret_cast<const void*>(&bx_xbox_device_get_resource_allocation_info1),
     reinterpret_cast<const void*>(&x_Device_96),
     reinterpret_cast<const void*>(&x_Device_97),
@@ -488,9 +432,9 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&x_Device_107),
     reinterpret_cast<const void*>(&bx_xbox_device_get_resource_allocation_info2),
     reinterpret_cast<const void*>(&bx_xbox_device_create_committed_resource2),
-    reinterpret_cast<const void*>(&x_Device_110),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_placed_resource1),
     reinterpret_cast<const void*>(&x_Device_111),
-    reinterpret_cast<const void*>(&x_Device_112),
+    reinterpret_cast<const void*>(&bx_xbox_device_get_copyable_footprints1),
     reinterpret_cast<const void*>(&x_Device_113),
     reinterpret_cast<const void*>(&x_Device_114),
     reinterpret_cast<const void*>(&x_Device_115),
@@ -502,12 +446,12 @@ const void* const kDeviceTable[] = {
     reinterpret_cast<const void*>(&x_Device_121),
     reinterpret_cast<const void*>(&x_Device_122),
     reinterpret_cast<const void*>(&x_Device_123),
-    reinterpret_cast<const void*>(&x_Device_124),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_command_queue1),
     reinterpret_cast<const void*>(&x_Device_125),
     reinterpret_cast<const void*>(&x_Device_126),
     reinterpret_cast<const void*>(&bx_xbox_device_create_committed_resource3),
-    reinterpret_cast<const void*>(&x_Device_128),
-    reinterpret_cast<const void*>(&x_Device_129),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_placed_resource2),
+    reinterpret_cast<const void*>(&bx_xbox_device_create_reserved_resource2),
     reinterpret_cast<const void*>(&x_Device_130),
     reinterpret_cast<const void*>(&x_Device_131),
     reinterpret_cast<const void*>(&x_Device_132),
@@ -535,7 +479,7 @@ const IID kDeviceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Device11: 139 slots (49 forwarded, 49 shared, 41 stubs); hosted on ID3D12Device10. */
+/* ID3D12Device11: 139 slots (39 forwarded, 59 shared, 41 stubs); hosted on ID3D12Device10. */
 const IID kHostDevice = __uuidof(ID3D12Device10);
 
 static HRESULT STDMETHODCALLTYPE x_Resource_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -718,8 +662,6 @@ static HRESULT STDMETHODCALLTYPE x_Fence_9(void* self, UINT64 a0, HANDLE a1) {
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxFence", "SetEventOnCompletion", hr);
     return hr;
 }
-/* Xbox-only method */
-static UINT64 STDMETHODCALLTYPE x_Fence_11(void*) { BX_VTABLE_STUB_LOG("XboxFence", 11u, "GetCreationFlags"); return 0; }
 
 const void* const kFenceTable[] = {
     reinterpret_cast<const void*>(&bx_xbox_query_interface),
@@ -733,7 +675,7 @@ const void* const kFenceTable[] = {
     reinterpret_cast<const void*>(&x_Fence_8),
     reinterpret_cast<const void*>(&x_Fence_9),
     reinterpret_cast<const void*>(&bx_xbox_fence_signal),
-    reinterpret_cast<const void*>(&x_Fence_11),
+    reinterpret_cast<const void*>(&bx_xbox_fence_get_creation_flags),
     reinterpret_cast<const void*>(&bx_xbox_fence_get_gpu_address_x),
 };
 
@@ -745,7 +687,7 @@ const IID kFenceIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12Fence1: 13 slots (6 forwarded, 6 shared, 1 stubs); hosted on ID3D12Fence. */
+/* ID3D12Fence1: 13 slots (6 forwarded, 7 shared, 0 stubs); hosted on ID3D12Fence. */
 const IID kHostFence = __uuidof(ID3D12Fence);
 
 static HRESULT STDMETHODCALLTYPE x_DescriptorHeap_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -772,10 +714,6 @@ static HRESULT STDMETHODCALLTYPE x_DescriptorHeap_6(void* self, const WCHAR * a0
     if (FAILED(hr)) bx_xbox_log_host_failure("XboxDescriptorHeap", "SetName", hr);
     return hr;
 }
-static D3D12_DESCRIPTOR_HEAP_DESC* STDMETHODCALLTYPE x_DescriptorHeap_8(void* self, D3D12_DESCRIPTOR_HEAP_DESC * a0) {
-    BX_D3D_TRACE("XboxDescriptorHeap", "GetDesc");
-    return bx_xbox_host<ID3D12DescriptorHeap>(self)->GetDesc(a0);
-}
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_DescriptorHeap_11(void*) { BX_VTABLE_STUB_LOG("XboxDescriptorHeap", 11u, "GetSamplerBorderColorTableX"); return 0; }
 
@@ -788,7 +726,7 @@ const void* const kDescriptorHeapTable[] = {
     reinterpret_cast<const void*>(&x_DescriptorHeap_5),
     reinterpret_cast<const void*>(&x_DescriptorHeap_6),
     reinterpret_cast<const void*>(&bx_xbox_get_device),
-    reinterpret_cast<const void*>(&x_DescriptorHeap_8),
+    reinterpret_cast<const void*>(&bx_xbox_heap_get_desc),
     reinterpret_cast<const void*>(&bx_xbox_heap_cpu_start),
     reinterpret_cast<const void*>(&bx_xbox_heap_gpu_start),
     reinterpret_cast<const void*>(&x_DescriptorHeap_11),
@@ -801,7 +739,7 @@ const IID kDescriptorHeapIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12DescriptorHeap: 12 slots (5 forwarded, 6 shared, 1 stubs); hosted on ID3D12DescriptorHeap. */
+/* ID3D12DescriptorHeap: 12 slots (4 forwarded, 7 shared, 1 stubs); hosted on ID3D12DescriptorHeap. */
 const IID kHostDescriptorHeap = __uuidof(ID3D12DescriptorHeap);
 
 static HRESULT STDMETHODCALLTYPE x_RootSignature_3(void* self, REFGUID a0, UINT * a1, void * a2) {
@@ -1270,20 +1208,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_29(void* self, ID3D12QueryHe
     BX_D3D_TRACE("XboxGraphicsCommandList", "EndQuery");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->EndQuery(bx_xbox_unwrap_as<ID3D12QueryHeap>(a0), a1, a2);
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_30(void* self, ID3D12QueryHeap * a0, D3D12_QUERY_TYPE a1, UINT a2, UINT a3, ID3D12Resource * a4, UINT64 a5) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "ResolveQueryData");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->ResolveQueryData(bx_xbox_unwrap_as<ID3D12QueryHeap>(a0), a1, a2, a3, bx_xbox_unwrap_as<ID3D12Resource>(a4), a5 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a4)));
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_31(void* self, ID3D12Resource * a0, UINT64 a1, D3D12_PREDICATION_OP a2) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetPredication");
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetPredication(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a0)), a2);
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_32(void* self, UINT a0, ID3D12DescriptorHeap *const * a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetDescriptorHeaps");
-    BxXboxUnwrapArray<ID3D12DescriptorHeap> u1(a1, a0);
-    if (!u1.ok()) return ;
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetDescriptorHeaps(a0, u1.data());
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_33(void* self, ID3D12RootSignature * a0) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootSignature");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootSignature(bx_xbox_unwrap_as<ID3D12RootSignature>(a0));
@@ -1422,18 +1346,6 @@ static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_104(void*) { BX_VTABLE_STU
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_105(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 105u, "SetDeferredPrimitiveBatchBinningX"); return 0; }
 /* Xbox-only method */
 static UINT64 STDMETHODCALLTYPE x_GraphicsCommandList_106(void*) { BX_VTABLE_STUB_LOG("XboxGraphicsCommandList", 106u, "DeferredPrimitiveBreakBatchX"); return 0; }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_107(void* self, ID3D12Resource * a0, UINT64 a1, ID3D12Resource * a2, UINT64 a3, UINT a4, ID3D12Resource *const * a5, const D3D12_SUBRESOURCE_RANGE_UINT64 * a6) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "AtomicCopyBufferUINT");
-    BxXboxUnwrapArray<ID3D12Resource> u5(a5, a4);
-    if (!u5.ok()) return ;
-    bx_xbox_host<ID3D12GraphicsCommandList1>(self)->AtomicCopyBufferUINT(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a0)), bx_xbox_unwrap_as<ID3D12Resource>(a2), a3 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a2)), a4, u5.data(), a6);
-}
-static void STDMETHODCALLTYPE x_GraphicsCommandList_108(void* self, ID3D12Resource * a0, UINT64 a1, ID3D12Resource * a2, UINT64 a3, UINT a4, ID3D12Resource *const * a5, const D3D12_SUBRESOURCE_RANGE_UINT64 * a6) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "AtomicCopyBufferUINT64");
-    BxXboxUnwrapArray<ID3D12Resource> u5(a5, a4);
-    if (!u5.ok()) return ;
-    bx_xbox_host<ID3D12GraphicsCommandList1>(self)->AtomicCopyBufferUINT64(bx_xbox_unwrap_as<ID3D12Resource>(a0), a1 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a0)), bx_xbox_unwrap_as<ID3D12Resource>(a2), a3 + bx_xbox_buffer_bias(bx_xbox_unwrap_as<ID3D12Resource>(a2)), a4, u5.data(), a6);
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_109(void* self, FLOAT a0, FLOAT a1) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "OMSetDepthBounds");
     bx_xbox_host<ID3D12GraphicsCommandList1>(self)->OMSetDepthBounds(a0, a1);
@@ -1550,9 +1462,9 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_27),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_28),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_29),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_30),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_31),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_32),
+    reinterpret_cast<const void*>(&bx_xbox_list_resolve_query_data),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_predication),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_descriptor_heaps),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_33),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_34),
     reinterpret_cast<const void*>(&bx_xbox_list_set_compute_root_descriptor_table),
@@ -1627,8 +1539,8 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_104),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_105),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_106),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_107),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_108),
+    reinterpret_cast<const void*>(&bx_xbox_list_atomic_copy_buffer_uint),
+    reinterpret_cast<const void*>(&bx_xbox_list_atomic_copy_buffer_uint64),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_109),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_110),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_111),
@@ -1687,7 +1599,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (48 forwarded, 47 shared, 55 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (43 forwarded, 52 shared, 55 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

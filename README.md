@@ -19,7 +19,7 @@
 
 ## Where it stands
 
-*As of 2026-12-03, on `main` with pull requests #833 and #832. The live status is on the pinned issue labelled [`ladder`](https://github.com/MacosPorters/betterxen/issues?q=is%3Aissue+is%3Aopen+label%3Aladder).*
+*As of 2026-12-03, on `main` with pull requests #833 and #832. The live status is on the [ladder page](docs/ladder.md).*
 
 The current stage is **Picture**: the target build should show its first non-black screen, correctly.
 

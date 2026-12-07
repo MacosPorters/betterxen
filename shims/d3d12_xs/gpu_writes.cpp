@@ -17,8 +17,24 @@
  *    A wait the worker cannot satisfy within 10 s is released anyway (logged), as is a GPU fence
  *    that does not complete; a host queue never stays blocked for good.
  *
- * Accepted difference: a host command list cannot be split once recorded, so inside one list a
- * write is stored at the list's end, and a wait is placed at the list's start when no write was
+ * Writes into unified title memory (ADR 0011) are recorded in the list instead: when the address
+ * has a host buffer that is the title's memory (a placed buffer or a cover, unified_memory.h), the
+ * write is recorded there and then with WriteBufferImmediate, which the PC contract runs in order
+ * with the list's other work, and the CPU stores nothing. A 64-bit value is two 32-bit writes, low
+ * half first (a reader that compares a rising counter sees it late, never early). Both top- and
+ * bottom-of-pipe writes use the DEFAULT mode: a marker mode may be written later or not at all
+ * (the PC documentation leaves markers to the layer), and a write after the work in front of it
+ * is what a reader of a top-of-pipe value accepts too. Not recorded in the list, and stored by
+ * the CPU as below: a fence slot (its host fence is signalled with the store), a write recorded
+ * after a wait or after a CPU-stored write in the same list (it must not land before either), an
+ * address without such a buffer, and every write when unified memory is off or
+ * BX_GPU_WRITES_IN_LIST=0. The host buffer a recorded write names is referenced from the
+ * recording until the list is reset or released, and again by each submission of the list until
+ * the host queue has finished it, so neither a re-executed list nor work still in flight names a
+ * buffer released after a remap (unified_memory.h releases its covers some submissions later).
+ *
+ * Accepted difference for CPU-stored writes: a host command list cannot be split once recorded,
+ * so inside one list such a write is stored at the list's end, and a wait is placed at the list's start when no write was
  * recorded before it in that list, or at the list's end (after that list's writes are stored) when
  * one was. A write is never seen before the work in front of it. A wait recorded after a write
  * stays after it: a two-queue handshake, where one list writes then waits for the other queue
@@ -49,6 +65,7 @@ struct Write {
     uint64_t value;
     bool wide;
     bool wait = false;                  // Wait*BitValueX: value is the reference
+    bool in_list = false;               // a write recorded in the host list: only its place is kept
     D3D12_COMPARISON_FUNC compare = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
     uint64_t mask = ~0ull;
 };
@@ -56,6 +73,7 @@ struct Write {
 struct ListWrites {
     ID3D12GraphicsCommandList* list;
     std::vector<Write> writes;
+    std::vector<IUnknown*> held;   // objects referenced by recorded commands
 };
 
 std::mutex g_lock;
@@ -77,13 +95,65 @@ void record(void* self, const Write& op) {
     std::lock_guard<std::mutex> guard(g_lock);
     ListWrites* entry = find_locked(list);
     if (!entry) {
-        g_lists.push_back({list, {}});
+        g_lists.push_back({list, {}, {}});
         entry = &g_lists.back();
     }
     entry->writes.push_back(op);
 }
 
-void record(void* self, uint64_t address, uint64_t value, bool wide) { record(self, Write{address, value, wide}); }
+// Whether writes may be recorded in the list (BX_GPU_WRITES_IN_LIST=0 turns it off).
+bool in_list_wanted() {
+    static const bool wanted = [] {
+        char v[4] = {};
+        return !(GetEnvironmentVariableA("BX_GPU_WRITES_IN_LIST", v, sizeof(v)) == 1 && v[0] == '0');
+    }();
+    return wanted;
+}
+
+// Records the write in `list` itself when its address is unified title memory (see the top of the
+// file). False when it is to be stored by the CPU instead.
+bool write_in_list(ID3D12GraphicsCommandList* list, uint64_t address, uint64_t value, bool wide) {
+    if (!in_list_wanted() || !bx_unified_enabled() || (address & 3) || bx_xbox_fence_slot(address, nullptr)) return false;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        if (ListWrites* entry = find_locked(list)) {
+            for (const Write& w : entry->writes) {
+                // A write after a wait waits for it; a write after a CPU-stored write would land
+                // before it (that one is stored at the list's end).
+                if (w.wait || !w.in_list) return false;
+            }
+        }
+    }
+    const UINT bytes = wide ? 8 : 4;
+    D3D12_GPU_VIRTUAL_ADDRESS host = 0;
+    ID3D12Resource* buffer = nullptr;
+    if (!bx_xbox_title_memory_gpu_va(address, bytes, &host, &buffer)) return false;
+    ID3D12GraphicsCommandList2* list2 = nullptr;
+    if (FAILED(list->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), reinterpret_cast<void**>(&list2))) || !list2) {
+        if (buffer) buffer->Release();
+        return false;
+    }
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[2] = {{host, static_cast<UINT>(value)}, {host + 4, static_cast<UINT>(value >> 32)}};
+    list2->WriteBufferImmediate(wide ? 2 : 1, params, nullptr);
+    list2->Release();
+    if (buffer) {
+        bx_xbox_list_hold(list, buffer);
+        buffer->Release();
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "gpu_value_writes",
+                    "Write*BitValue*X into unified title memory are recorded in the command list (WriteBufferImmediate), "
+                    "in order with its work; BX_GPU_WRITES_IN_LIST=0 stores them by the CPU after the list");
+    }
+    return true;
+}
+
+void record(void* self, uint64_t address, uint64_t value, bool wide) {
+    Write op{address, value, wide};
+    op.in_list = write_in_list(bx_xbox_host<ID3D12GraphicsCommandList>(self), address, value, wide);
+    record(self, op);
+}
 
 bool satisfied(const Write& w) {
     const uint64_t raw = w.wide ? reinterpret_cast<const std::atomic<uint64_t>*>(w.address)->load()
@@ -152,6 +222,7 @@ struct QueueState {
         uint64_t value = 0;         // gpu value to wait for (writes) or cpu value to signal (wait)
         std::vector<Write> writes;  // in list order
         Write wait{};
+        std::vector<IUnknown*> release;   // released once the GPU has reached `value`
     };
     std::mutex items_lock;
     std::condition_variable ready;
@@ -189,11 +260,18 @@ struct QueueState {
             if (!done && event && SUCCEEDED(gpu->SetEventOnCompletion(item.value, event))) {
                 done = WaitForSingleObject(event, kLimitMs) == WAIT_OBJECT_0;
             }
-            if (!done) {
+            if (!done && !item.writes.empty()) {
                 bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes",
                             "the host GPU did not finish a list carrying writes within 10 s; values stored anyway");
             }
             for (const Write& w : item.writes) store(w);
+            if (done) {
+                for (IUnknown* r : item.release) r->Release();
+            } else if (!item.release.empty()) {
+                // Work that may still name them is not known to be finished: kept, not released.
+                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes",
+                            "the host GPU did not finish a submission within 10 s; the buffers its recorded writes name are kept");
+            }
         }
     }
 };
@@ -256,27 +334,37 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     bx_unified_note_submission();       // and shared buffers whose memory the title has remapped
     std::vector<std::vector<Write>> ops(count);
     bool any = false;
+    std::vector<IUnknown*> holds;   // referenced for this submission, released when the queue has finished it
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (UINT i = 0; i < count; ++i) {
             if (ListWrites* entry = find_locked(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host.data()[i])))) {
                 ops[i] = entry->writes;
-                any = any || !ops[i].empty();
+                for (const Write& w : ops[i]) any = any || w.wait || !w.in_list;   // in-list writes need nothing here
+                for (IUnknown* r : entry->held) {
+                    r->AddRef();
+                    holds.push_back(r);
+                }
             }
         }
     }
     bx_xbox_sync_mapped_buffers();
     bx_xbox_refresh_bound_memory(host.data(), count);
     bx_console_submit(queue, host.data(), count);
+    struct Submitted {   // on every return below, after the lists reach the host queue
+        ID3D12CommandQueue* queue;
+        ~Submitted() { bx_console_submitted(queue); }
+    } submitted{queue};
     bx_title_copy_note_submission();
-    QueueState* s = any ? state_for(queue) : nullptr;
+    QueueState* s = any || !holds.empty() ? state_for(queue) : nullptr;
     if (!s) {
         if (any) bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes", "no fences for this queue; writes and waits dropped");
+        // Without a fence the held buffers are never known to be free: their references are kept.
         queue->ExecuteCommandLists(count, host.data());
         return;
     }
     static std::atomic<bool> logged{false};
-    if (!logged.exchange(true)) {
+    if (any && !logged.exchange(true)) {
         bx_log_emit(BX_LOG_INFO, "d3d12_xs", "gpu_value_writes",
                     "submissions with Write*/Wait*BitValue*X are split at their lists: waits hold the host queue, "
                     "writes are stored when the host GPU has finished their list");
@@ -285,12 +373,18 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     UINT start = 0;
     for (UINT i = 0; i < count; ++i) {
         // In recording order: waits before the list's first write go in front of the list; the
-        // writes and any later waits go after it, the writes first.
-        bool has_pre_wait = false, has_write = false, has_post_wait = false;
+        // writes and any later waits go after it, the writes first. A write recorded in the list
+        // counts for the place of the waits after it, and is not stored.
+        bool has_pre_wait = false, has_write = false, has_cpu_write = false, has_post_wait = false;
         for (const Write& w : ops[i]) {
-            if (!w.wait) has_write = true;
-            else if (has_write) has_post_wait = true;
-            else has_pre_wait = true;
+            if (!w.wait) {
+                has_write = true;
+                has_cpu_write = has_cpu_write || !w.in_list;
+            } else if (has_write) {
+                has_post_wait = true;
+            } else {
+                has_pre_wait = true;
+            }
         }
         if (has_pre_wait) {
             if (i > start) queue->ExecuteCommandLists(i - start, host.data() + start);
@@ -300,7 +394,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
                 enqueue_wait(s, w);
             }
         }
-        if (has_write) {
+        if (has_cpu_write || has_post_wait) {
             queue->ExecuteCommandLists(i + 1 - start, host.data() + start);
             start = i + 1;
             // The writes up to the list's first later wait are stored when the GPU has finished
@@ -314,7 +408,7 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
             for (const Write& w : ops[i]) {
                 if (!w.wait) {
                     seen_write = true;
-                    item.writes.push_back(w);
+                    if (!w.in_list) item.writes.push_back(w);
                 } else if (seen_write) {
                     if (!item.writes.empty()) s->push(std::move(item));
                     item = QueueState::Item{};
@@ -326,19 +420,46 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
         }
     }
     if (start < count) queue->ExecuteCommandLists(count - start, host.data() + start);
+    if (!holds.empty()) {
+        const uint64_t done = ++s->gpu_value;
+        queue->Signal(s->gpu, done);
+        QueueState::Item item;
+        item.value = done;
+        item.release = std::move(holds);
+        s->push(std::move(item));
+    }
 }
 
 } // namespace
 
-void bx_xbox_gpu_writes_reset(IUnknown* host_list) {
+void bx_xbox_list_hold(ID3D12GraphicsCommandList* list, IUnknown* object) {
     std::lock_guard<std::mutex> guard(g_lock);
-    for (size_t i = 0; i < g_lists.size(); ++i) {
-        if (static_cast<IUnknown*>(g_lists[i].list) == host_list) {
-            g_lists[i] = std::move(g_lists.back());
-            g_lists.pop_back();
-            return;
+    ListWrites* entry = find_locked(list);
+    if (!entry) {
+        g_lists.push_back({list, {}, {}});
+        entry = &g_lists.back();
+    }
+    for (IUnknown* held : entry->held) {
+        if (held == object) return;
+    }
+    entry->held.push_back(object);
+    object->AddRef();
+}
+
+void bx_xbox_gpu_writes_reset(IUnknown* host_list) {
+    std::vector<IUnknown*> held;   // submissions still in flight hold their own references
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (size_t i = 0; i < g_lists.size(); ++i) {
+            if (static_cast<IUnknown*>(g_lists[i].list) == host_list) {
+                held = std::move(g_lists[i].held);
+                g_lists[i] = std::move(g_lists.back());
+                g_lists.pop_back();
+                break;
+            }
         }
     }
+    for (IUnknown* r : held) r->Release();
 }
 
 extern "C" {

@@ -110,6 +110,14 @@ HRESULT finish(ID3D12Device* device, HRESULT hr, REFIID riid, void** ppv, const 
                       size >= k2M ? "2MB" : "64KB", title, static_cast<unsigned long long>(n));
         bx_log_emit(title ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "committed_title_memory", detail);
     }
+    // A buffer whose memory the host can wrap is that memory (#782): the host buffer made above is
+    // dropped, and nothing is copied for it later.
+    void* shared = nullptr;
+    if (title && bx_xbox_title_memory_share(desc, reinterpret_cast<uint64_t>(title), attributes, riid, &shared)) {
+        resource->Release();
+        *ppv = shared;
+        return bx_xbox_wrap_result(hr, riid, ppv);
+    }
     if (!title || !bx_xbox_title_memory_attach(resource, reinterpret_cast<uint64_t>(title), size, attributes)) {
         resource->Release();
         *ppv = nullptr;
@@ -187,6 +195,8 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_committed_resource3(void* self, 
     desc = host_desc.of_resource(desc, "CreateCommittedResource3");
     clear = host_clear.of(clear, "CreateCommittedResource3");
     flags = bx_host_heap_flags(flags, "CreateCommittedResource3");
+    BxHostFormats host_castable;
+    castable = host_castable.of(formats, castable, "CreateCommittedResource3");
     auto* device = bx_xbox_host<ID3D12Device10>(self);
     return finish(device,
                   device->CreateCommittedResource3(heap, flags, desc, layout, clear, bx_xbox_unwrap_as(session), formats,

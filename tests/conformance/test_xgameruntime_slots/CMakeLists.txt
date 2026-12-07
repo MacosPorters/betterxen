@@ -1,0 +1,2 @@
+add_executable(test_xgameruntime_slots main.cpp)
+target_link_libraries(test_xgameruntime_slots PRIVATE xgameruntime kernel32)

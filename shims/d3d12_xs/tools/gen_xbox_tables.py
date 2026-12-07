@@ -50,13 +50,6 @@ FAMILIES = {
     "ID3D12CommandQueue": ("ID3D12CommandQueue", "CommandQueue"),
     "ID3D12GraphicsCommandList8": ("ID3D12GraphicsCommandList7", "GraphicsCommandList"),
 }
-# Forwarded methods that name a buffer with an offset: method -> {offset parameter: its buffer}.
-BIASED = {
-    "ResolveQueryData": {5: 4},
-    "SetPredication": {1: 0},
-    "AtomicCopyBufferUINT": {1: 0, 3: 2},
-    "AtomicCopyBufferUINT64": {1: 0, 3: 2},
-}
 # Xbox-only slots implemented by hand in xbox_facade.cpp: family -> {method: function}.
 CUSTOM = {
     "Device": {"CreateCommandQueueX": "bx_xbox_device_create_command_queue_x",
@@ -93,6 +86,16 @@ CUSTOM = {
                "GetResourceAllocationInfo2": "bx_xbox_device_get_resource_allocation_info2",
                "CreatePlacedResource": "bx_xbox_device_create_placed_resource",
                "CreateReservedResource": "bx_xbox_device_create_reserved_resource",
+               "CreateReservedResource1": "bx_xbox_device_create_reserved_resource1",
+               "CreateReservedResource2": "bx_xbox_device_create_reserved_resource2",
+               "CreatePlacedResource1": "bx_xbox_device_create_placed_resource1",
+               "CreatePlacedResource2": "bx_xbox_device_create_placed_resource2",
+               "CreateHeap": "bx_xbox_device_create_heap",
+               "CreateHeap1": "bx_xbox_device_create_heap1",
+               "CreateCommandQueue": "bx_xbox_device_create_command_queue",
+               "CreateCommandQueue1": "bx_xbox_device_create_command_queue1",
+               "GetCopyableFootprints": "bx_xbox_device_get_copyable_footprints",
+               "GetCopyableFootprints1": "bx_xbox_device_get_copyable_footprints1",
                "CreateShaderResourceView": "bx_xbox_device_create_shader_resource_view",
                "CreateUnorderedAccessView": "bx_xbox_device_create_unordered_access_view",
                "CreateRenderTargetView": "bx_xbox_device_create_render_target_view",
@@ -108,7 +111,8 @@ CUSTOM = {
     "Resource": {"GetGPUVirtualAddress": "bx_xbox_resource_get_gpu_virtual_address",
                  "Map": "bx_xbox_resource_map", "Unmap": "bx_xbox_resource_unmap",
                  "GetDesc": "bx_xbox_resource_get_desc", "GetDesc1": "bx_xbox_resource_get_desc1"},
-    "Fence": {"GetGpuAddressX": "bx_xbox_fence_get_gpu_address_x", "Signal": "bx_xbox_fence_signal"},
+    "Fence": {"GetGpuAddressX": "bx_xbox_fence_get_gpu_address_x", "Signal": "bx_xbox_fence_signal",
+              "GetCreationFlags": "bx_xbox_fence_get_creation_flags"},
     "Heap": {"GetProtectedResourceSession": "bx_xbox_heap_get_protected_resource_session"},
     "CommandQueue": {"ExecuteCommandLists": "bx_xbox_queue_execute_command_lists",
                      "Signal": "bx_xbox_queue_signal", "Wait": "bx_xbox_queue_wait",
@@ -120,10 +124,17 @@ CUSTOM = {
     "CommandAllocator": {"SetAllocatorCallbackX": "bx_xbox_allocator_set_callback_x",
                          "Reset": "bx_xbox_allocator_reset"},
     "DescriptorHeap": {"GetCPUDescriptorHandleForHeapStart": "bx_xbox_heap_cpu_start",
-                       "GetGPUDescriptorHandleForHeapStart": "bx_xbox_heap_gpu_start"},
+                       "GetGPUDescriptorHandleForHeapStart": "bx_xbox_heap_gpu_start",
+                       "GetDesc": "bx_xbox_heap_get_desc"},
     "GraphicsCommandList": {"ResourceBarrier": "bx_xbox_list_resource_barrier",
                             "CopyTextureRegion": "bx_xbox_list_copy_texture_region",
                             "CopyBufferRegion": "bx_xbox_list_copy_buffer_region",
+                            # Methods that name a buffer with an offset: the buffer may be title
+                            # memory, resolved where its pages are now (unified_operands.cpp).
+                            "ResolveQueryData": "bx_xbox_list_resolve_query_data",
+                            "SetPredication": "bx_xbox_list_set_predication",
+                            "AtomicCopyBufferUINT": "bx_xbox_list_atomic_copy_buffer_uint",
+                            "AtomicCopyBufferUINT64": "bx_xbox_list_atomic_copy_buffer_uint64",
                             "CopyResource": "bx_xbox_list_copy_resource",
                             "ResolveSubresource": "bx_xbox_list_resolve_subresource",
                             "CopyTextureRegionX": "bx_xbox_list_copy_texture_region_x",
@@ -138,6 +149,7 @@ CUSTOM = {
                             "OMSetRenderTargets": "bx_xbox_list_om_set_render_targets",
                             "IASetVertexBuffers": "bx_xbox_list_ia_set_vertex_buffers",
                             "IASetPrimitiveTopology": "bx_xbox_list_ia_set_primitive_topology",
+                            "SetDescriptorHeaps": "bx_xbox_list_set_descriptor_heaps",
                             "SetGraphicsRootDescriptorTable": "bx_xbox_list_set_graphics_root_descriptor_table",
                             "SetComputeRootDescriptorTable": "bx_xbox_list_set_compute_root_descriptor_table",
                             "SetGraphicsRootShaderResourceView": "bx_xbox_list_set_graphics_root_shader_resource_view",
@@ -300,11 +312,6 @@ def emit_forward(family, slot, name, pc, struct_return):
             call.append(f"u{i}.data()")
         else:
             call.append(f"a{i}")
-    # A buffer that is the title's own memory starts some bytes into its host buffer
-    # (unified_memory.h): an offset into a named buffer has that buffer's bias added.
-    for offset_index, resource_index in BIASED.get(name, {}).items():
-        resource = WRAPPABLE.match(params[resource_index][0]).group(2)
-        call[offset_index] = f"a{offset_index} + bx_xbox_buffer_bias(bx_xbox_unwrap_as<{resource}>(a{resource_index}))"
     wrap_out = len(params) >= 2 and canon(params[-2][0]) == "REFIID" and canon(params[-1][0]) == "void**"
     host = f"bx_xbox_host<{iface}>(self)"
     lines = [f"static {ret} STDMETHODCALLTYPE x_{family}_{slot}(void* self{''.join(', ' + d for d in decl)}) {{",

@@ -17,10 +17,12 @@
 #include "console_pipelines.h"
 #include "title_memory.h"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 extern "C" __declspec(dllimport) PVOID WINAPI XMemAlloc(SIZE_T size, ULONGLONG attributes);
 extern "C" __declspec(dllimport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes);
@@ -32,7 +34,8 @@ constexpr ULONGLONG kAllocatorIdD3D = 128ull << 16;   // XALLOC_ATTRIBUTES.Alloc
 
 struct Heap {
     uintptr_t base;
-    UINT count;
+    UINT count;       // descriptors the title sees
+    UINT ring;        // host descriptors past them (console_descriptors.cpp array slices)
     UINT xbox_size;
     ID3D12DescriptorHeap* host;    // not owned: the Xbox object owns the reference
     SIZE_T host_cpu;
@@ -61,6 +64,11 @@ bool add(const Heap& heap) {
     return true;
 }
 
+// Per host command list: the descriptor counts of the CBV/SRV/UAV and sampler heaps it has bound
+// (0 when none), for translated shaders that index the heaps directly (#715).
+std::mutex g_bound_lock;
+std::unordered_map<const void*, std::array<UINT, 2>> g_bound;
+
 const Heap* find_locked(uintptr_t address) {
     for (size_t i = 0; i < g_count; ++i) {
         const Heap& h = g_heaps[i];
@@ -79,6 +87,14 @@ void log_untranslated(const char* what, uint64_t value) {
 }
 
 } // namespace
+
+bool bx_xbox_descriptor_ring(uint64_t address, BxDescriptorRing* out) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const Heap* h = find_locked(static_cast<uintptr_t>(address));
+    if (!h || !h->ring || !h->host_gpu) return false;
+    *out = BxDescriptorRing{h->host, h->count, h->ring, h->host_cpu, h->host_gpu, h->host_increment};
+    return true;
+}
 
 bool bx_xbox_title_descriptors(uint64_t address, UINT count, UINT stride) {
     std::lock_guard<std::mutex> guard(g_lock);
@@ -117,6 +133,18 @@ D3D12_GPU_DESCRIPTOR_HANDLE bx_xbox_host_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE 
     return title;
 }
 
+void bx_xbox_list_heap_counts(ID3D12GraphicsCommandList* list, UINT counts[2]) {
+    std::lock_guard<std::mutex> guard(g_bound_lock);
+    const auto it = g_bound.find(list);
+    counts[0] = it == g_bound.end() ? 0 : it->second[0];
+    counts[1] = it == g_bound.end() ? 0 : it->second[1];
+}
+
+void bx_xbox_list_heaps_forget(ID3D12GraphicsCommandList* list) {
+    std::lock_guard<std::mutex> guard(g_bound_lock);
+    g_bound.erase(list);
+}
+
 void bx_xbox_descriptor_heap_forget(IUnknown* host) {
     Heap gone{};
     {
@@ -132,6 +160,7 @@ void bx_xbox_descriptor_heap_forget(IUnknown* host) {
     if (gone.base && gone.xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
         bx_console_forget_sampler_slots(gone.base, UINT64{gone.count} * gone.xbox_size);
     }
+    if (gone.ring) bx_console_forget_array_ring(gone.host);
     if (gone.base) XMemFree(reinterpret_cast<void*>(gone.base), gone.attributes);
 }
 
@@ -144,15 +173,35 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
     *ppv = nullptr;
     auto* device = bx_xbox_host<ID3D12Device>(self);
     ID3D12DescriptorHeap* host = nullptr;
-    HRESULT hr = device->CreateDescriptorHeap(desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&host));
+    // A shader-visible CBV/SRV/UAV heap gets a ring of host descriptors past the title's, for the
+    // array slices of translated draws that index their tables (console_descriptors.cpp).
+    UINT ring = desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                        (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+                    ? bx_console_array_ring_size()
+                    : 0;
+    D3D12_DESCRIPTOR_HEAP_DESC host_desc = *desc;
+    host_desc.NumDescriptors += ring;
+    HRESULT hr = device->CreateDescriptorHeap(&host_desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&host));
+    if (ring && (FAILED(hr) || !host)) {
+        // The host may not hold that many shader-visible descriptors: the title's heap without a ring,
+        // whose tables translated work then cannot index (logged when bound, console_array_slice).
+        char why[160];
+        std::snprintf(why, sizeof(why), "the host refused %u + %u descriptors (hr=0x%08lx); the heap is made without an array-slice ring",
+                      desc->NumDescriptors, ring, static_cast<unsigned long>(hr));
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "descriptor_heap_ring", why);
+        if (host) host->Release();
+        host = nullptr;
+        ring = 0;
+        hr = device->CreateDescriptorHeap(desc, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&host));
+    }
     if (FAILED(hr) || !host) return FAILED(hr) ? hr : E_FAIL;
 
     const UINT size = bx_xbox_descriptor_size(desc->Type);
     const ULONGLONG attributes = kObjectTypeResource | kAllocatorIdD3D;
     void* storage = XMemAlloc(static_cast<SIZE_T>(desc->NumDescriptors) * size, attributes);
     char detail[200];
-    std::snprintf(detail, sizeof(detail), "type=%d count=%u xbox_size=%u flags=0x%x title_base=%p",
-                  static_cast<int>(desc->Type), desc->NumDescriptors, size, static_cast<unsigned>(desc->Flags), storage);
+    std::snprintf(detail, sizeof(detail), "type=%d count=%u xbox_size=%u flags=0x%x title_base=%p ring=%u",
+                  static_cast<int>(desc->Type), desc->NumDescriptors, size, static_cast<unsigned>(desc->Flags), storage, ring);
     bx_log_emit(storage ? BX_LOG_INFO : BX_LOG_WARN, "d3d12_xs", "descriptor_heap", detail);
     if (!storage) {
         host->Release();
@@ -162,7 +211,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
     host->GetCPUDescriptorHandleForHeapStart(&cpu);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
     if (desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) host->GetGPUDescriptorHandleForHeapStart(&gpu);
-    const Heap heap{reinterpret_cast<uintptr_t>(storage), desc->NumDescriptors, size, host, cpu.ptr, gpu.ptr,
+    const Heap heap{reinterpret_cast<uintptr_t>(storage), desc->NumDescriptors, ring, size, host, cpu.ptr, gpu.ptr,
                     device->GetDescriptorHandleIncrementSize(desc->Type), attributes};
     if (!add(heap)) {
         XMemFree(storage, attributes);
@@ -171,6 +220,33 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
     }
     *ppv = host;
     return bx_xbox_wrap_result(S_OK, riid, ppv);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_descriptor_heaps(void* self, UINT count, ID3D12DescriptorHeap* const* heaps) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetDescriptorHeaps");
+    BxXboxUnwrapArray<ID3D12DescriptorHeap> hosts(heaps, count);
+    if (!hosts.ok()) return;
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    // A heap type left out of the call is no longer bound: its count is 0.
+    std::array<UINT, 2> counts{};
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (UINT i = 0; i < count && hosts.data(); ++i) {
+            for (size_t j = 0; j < g_count; ++j) {
+                if (g_heaps[j].host != hosts.data()[i]) continue;
+                if (g_heaps[j].xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)) {
+                    counts[0] = g_heaps[j].count;
+                } else if (g_heaps[j].xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+                    counts[1] = g_heaps[j].count;
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_bound_lock);
+        g_bound[list] = counts;
+    }
+    list->SetDescriptorHeaps(count, hosts.data());
 }
 
 UINT STDMETHODCALLTYPE bx_xbox_device_get_descriptor_handle_increment_size(void*, D3D12_DESCRIPTOR_HEAP_TYPE type) {
@@ -184,6 +260,17 @@ D3D12_CPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_cpu_start(void* self)
         if (g_heaps[i].host == host) return {g_heaps[i].base};
     }
     return {0};
+}
+
+D3D12_DESCRIPTOR_HEAP_DESC* STDMETHODCALLTYPE bx_xbox_heap_get_desc(void* self, D3D12_DESCRIPTOR_HEAP_DESC* out) {
+    BX_D3D_TRACE("XboxDescriptorHeap", "GetDesc");
+    auto* host = bx_xbox_host<ID3D12DescriptorHeap>(self);
+    *out = host->GetDesc();
+    std::lock_guard<std::mutex> guard(g_lock);
+    for (size_t i = 0; i < g_count; ++i) {
+        if (g_heaps[i].host == host) out->NumDescriptors = g_heaps[i].count;
+    }
+    return out;
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE STDMETHODCALLTYPE bx_xbox_heap_gpu_start(void* self) {

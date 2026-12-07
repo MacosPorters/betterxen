@@ -20,6 +20,7 @@ pub mod decode;
 pub mod inflate;
 #[rustfmt::skip]
 pub mod opcodes;
+mod shader_code;
 pub mod translate;
 
 pub use decode::{Format, Inst, Operand, decode};
@@ -56,13 +57,18 @@ pub fn translate_mesh_blobs_rooted(
     let words = |blob: &[u8], what: &str| {
         container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
     };
-    let msi = decode(&words(ms, "MS")?).map_err(|e| Unsupported(format!("MS decode: {e}")))?;
-    if ps.is_empty() {
-        // no pixel shader: a depth-only mesh pass
-        return translate_mesh_pair_rooted(&msi, None, numthreads, vertices, primitives, root);
-    }
-    let psi = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
-    translate_mesh_pair_rooted(&msi, Some(&psi), numthreads, vertices, primitives, root)
+    let ms_words = words(ms, "MS")?;
+    let msi = decode(&ms_words).map_err(|e| Unsupported(format!("MS decode: {e}")))?;
+    let mut mt = translate::Translator::with_mesh(numthreads, vertices, primitives, root.cloned());
+    mt.ms_clip_distances = container::mesh_clip_distances(ms);
+    mt.shader_code = shader_code::ShaderCode::inspect(&ms_words, &msi)?;
+    mt.run(&msi)?;
+    let psi = if ps.is_empty() {
+        None
+    } else {
+        Some(decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?)
+    };
+    translate::finish_mesh_pair(&mut mt, psi.as_deref(), root)
 }
 
 /// Decodes and translates a compute shader blob (console `DXBC` container with `PSV0` and
@@ -77,7 +83,8 @@ pub fn translate_compute_blob_rooted(
         .or_else(|| container::psv0_numthreads(cs))
         .ok_or_else(|| Unsupported("CS: missing [numthreads] in PSV0".to_string()))?;
     let insts = decode(&words).map_err(|e| Unsupported(format!("CS decode: {e}")))?;
-    translate_compute_rooted(&insts, numthreads, root)
+    let code = shader_code::ShaderCode::inspect(&words, &insts)?;
+    translate::translate_compute_with_code(&insts, numthreads, root, code)
 }
 
 /// Decodes and translates a VS/PS pair given as console containers or raw code blobs.

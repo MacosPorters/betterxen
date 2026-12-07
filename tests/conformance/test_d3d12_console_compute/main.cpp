@@ -55,6 +55,7 @@ namespace {
 
 constexpr int kRelease = 2;
 constexpr int kDevCreateCommandAllocator = 9, kDevCreateDescriptorHeap = 14, kDevCreateRootSignature = 16;
+constexpr int kDevCreateShaderResourceView = 18;
 constexpr int kDevCreateUnorderedAccessView = 19, kDevCopyDescriptorsSimple = 24, kDevCreateCommittedResource = 27;
 constexpr int kDevCreateFence = 36, kDevCreateCommandQueueX = 48, kDevCreateComputePipelineStateX = 62;
 constexpr int kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
@@ -101,6 +102,15 @@ const uint32_t kTexFromUavCs[] = {0xbe880304u, 0xbe890380u, 0xf40c0304u, 0xfa000
                                   0x34101084u, 0xbe800305u, 0xbe810306u, 0xbe8203c1u, 0xbe8303ffu,
                                   0x31014facu, 0xe0781000u, 0x80000408u, 0xbf810000u};
 
+/* GFX1030: s_getpc + 64 points to the pool after s_endpgm. Read pool word one through
+ * s_load_dword and write it to u0 byte zero. The other pool word is a distinct sentinel. */
+constexpr uint32_t kInlineDataCs[] = {
+    0xbea01f00u, 0x8020c020u, 0x82218021u, 0x80222084u, 0x82232180u,
+    0xf4000911u, 0xfa000000u, 0xbf8cc07fu, 0x7e000224u, 0xbe800308u,
+    0xbe810309u, 0xbe8203c1u, 0xbe8303ffu, 0x31014facu, 0xe0700000u,
+    0x80000000u, 0xbf810000u, 0x10203040u, 0x6a4b9d2fu,
+};
+
 int g_checks = 0;
 int g_failed = 0;
 
@@ -140,6 +150,8 @@ using CreateFenceFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLA
 using CreateHeapFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
 using HeapStartFn = D3D12_CPU_DESCRIPTOR_HANDLE(STDMETHODCALLTYPE*)(void*);
 using CreateRootFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
+using CreateSrvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*,
+                                              D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateUavFn = void(STDMETHODCALLTYPE*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*,
                                              D3D12_CPU_DESCRIPTOR_HANDLE);
 using CopySimpleFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1143,6 +1155,41 @@ int main() {
             CHECK(floats && wrong8 == 0, "Case 8b: image_load read 8x8 texels from UAV-bound RWTexture2D (%u wrong)",
                   wrong8);
 
+            if (raw8) slot<UnmapFn>(rb8, 9)(rb8, 0, &empty_range);
+            raw8 = nullptr;
+
+            // 8c. Copy an explicit null SRV through title memory. The dispatch must replace the
+            // gradient left by 8b with zeros. Skipping it leaves that gradient intact.
+            D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+            null_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            null_srv.Texture2D.MipLevels = 1;
+            const auto null_source = heap_start.ptr + 7 * 32;
+            const auto null_slot = heap_start.ptr + 6 * 32;
+            slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, nullptr, &null_srv, {null_source});
+            std::memcpy(reinterpret_cast<void*>(null_slot), reinterpret_cast<const void*>(null_source), 32);
+
+            slot<ResetAllocFn>(allocator, 8)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+            transition(list, buf8, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps8);
+            slot<SetObjectFn>(list, kListSetComputeRootSignature)(list, root8);
+            slot<SetTableFn>(list, kListSetComputeRootDescriptorTable)(list, 0, {null_slot});
+            slot<SetRootVaFn>(list, kListSetComputeRootUnorderedAccessView)(list, 1, buf8_va);
+            slot<SetObjectFn>(list, kListSetPipelineState)(list, pso8);
+            slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
+            uav_barrier(list, buf8);
+            transition(list, buf8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb8, 0, buf8, 0, kBufBytes);
+            CHECK(execute_and_wait(queue, list, fence, fence_val), "Case 8c copied null SRV dispatch completed");
+            slot<MapFn>(rb8, kResMap)(rb8, 0, &all8, &raw8);
+            const auto* null_pixels = static_cast<const uint32_t*>(raw8);
+            bool read_null = null_pixels != nullptr;
+            for (size_t i = 0; read_null && i < 64 * 4; ++i) read_null = null_pixels[i] == 0;
+            CHECK(read_null, "Case 8c: null texture reads replaced the previous output with zeros");
+            if (raw8) slot<UnmapFn>(rb8, 9)(rb8, 0, &empty_range);
+
             slot<ReleaseFn>(rb8, kRelease)(rb8);
             slot<ReleaseFn>(buf8, kRelease)(buf8);
         }
@@ -1187,6 +1234,42 @@ int main() {
             // A host that refuses the resource cannot reach the view; say so instead of passing silently.
             std::printf("note: host refused a depth-stencil texture with unordered access (hr=0x%08lx); Case 9 did not run\n",
                         static_cast<unsigned long>(hr9));
+        }
+    }
+
+    // Case 10: a console compute shader reads an inline constant rather than a resource.
+    {
+        const std::vector<uint8_t> cs = compute_container(kInlineDataCs, sizeof(kInlineDataCs) / 4, 1, 1, 1);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = static_cast<ID3D12RootSignature*>(root1);
+        desc.CS = {cs.data(), cs.size()};
+        void* pso = nullptr;
+        slot<CreateComputeXFn>(dev, kDevCreateComputePipelineStateX)(
+            dev, &desc, 0, nullptr, __uuidof(ID3D12PipelineState), &pso);
+        CHECK(pso, "Case 10: inline-data pipeline created");
+        if (pso) {
+            slot<ResetAllocFn>(allocator, 8)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+            transition(list, buf3, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            slot<SetObjectFn>(list, kListSetComputeRootSignature)(list, root1);
+            slot<SetRootVaFn>(list, kListSetComputeRootUnorderedAccessView)(list, 1, buf3_va);
+            slot<SetObjectFn>(list, kListSetPipelineState)(list, pso);
+            slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
+            uav_barrier(list, buf3);
+            transition(list, buf3, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb3, 0, buf3, 0, sizeof(uint32_t));
+            CHECK(execute_and_wait(queue, list, fence, fence_val), "Case 10: inline-data dispatch completed");
+            void* raw = nullptr;
+            const D3D12_RANGE read_word{0, sizeof(uint32_t)};
+            slot<MapFn>(rb3, kResMap)(rb3, 0, &read_word, &raw);
+            CHECK(raw && *static_cast<const uint32_t*>(raw) == 0x6a4b9d2fu,
+                  "Case 10: the GPU returned the second inline constant");
+            if (raw) {
+                using UnmapFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*);
+                const D3D12_RANGE no_writes{0, 0};
+                slot<UnmapFn>(rb3, 9)(rb3, 0, &no_writes);
+            }
+            slot<ReleaseFn>(pso, kRelease)(pso);
         }
     }
 
