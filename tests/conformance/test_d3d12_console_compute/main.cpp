@@ -845,6 +845,8 @@ int main() {
                   count_of(mine, "phase=failed") == (prewarm_root ? 1u : 0u) &&
                   count_of(mine, "phase=first_dispatch") == 0,
               "only the selected shader's two pipelines are ready before dispatch");
+        CHECK(count_of(mine, "phase=dxc_begin") == 1 && count_of(mine, "phase=dxil_cache_hit") == 1,
+              "the two concurrent prewarms compile the shared shader only once");
     }
 
     // Resources for Cases 1-5

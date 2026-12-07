@@ -340,7 +340,7 @@ enum class CompileStage { Vertex, Pixel, Compute, Mesh };
 
 /* HLSL to DXIL (entry `main`), from the disk cache when this source was compiled before. */
 bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector<uint8_t>& out, std::string& why,
-             uint64_t compute_timing_id = 0) {
+             uint64_t compute_timing_id = 0, bool* cache_hit = nullptr) {
     const char* ext = stage == CompileStage::Compute ? "cs"
                       : stage == CompileStage::Pixel ? "ps"
                       : stage == CompileStage::Mesh  ? "ms"
@@ -358,11 +358,21 @@ bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector
                   : stage == CompileStage::Mesh  ? L"ms_6_6"
                                                  : L"vs_6_6";
     }
+    const auto source_hash = fnv1a64(source, size);
     char name[48];
-    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), ext);
+    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(source_hash), ext);
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
+    // Compute warmup workers and dispatch can request the same source concurrently. Serialize
+    // the cache read/compile/write for that source so a cold shader only pays for DXC once.
+    static std::array<std::mutex, 64> compute_cache_locks;
+    std::unique_lock<std::mutex> cache_lock;
+    if (stage == CompileStage::Compute && !cached.empty()) {
+        cache_lock = std::unique_lock<std::mutex>(compute_cache_locks[source_hash % compute_cache_locks.size()]);
+    }
+    if (cache_hit) *cache_hit = false;
     if (!cached.empty() && read_file(cached, out)) {
         ++g_from_cache;
+        if (cache_hit) *cache_hit = true;
         log_compute_timing(compute_timing_id, "dxil_cache_hit");
         return true;
     }
@@ -1348,9 +1358,9 @@ void prepare_compute(BxConsolePipeline* p) {
     if (status == BX_SHADER_OK) {
         p->numthreads = {out.numthreads[0], out.numthreads[1], out.numthreads[2]};
         const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);
-        const uint64_t before = g_compiled.load();
+        bool cache_hit = false;
         const bool compiled = compile(out.cs_hlsl, out.cs_hlsl_len, CompileStage::Compute, p->cs_dxil, why,
-                                      p->compute_timing_id);
+                                      p->compute_timing_id, &cache_hit);
         for (size_t at = 0; compiled && at < layout.size();) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -1378,7 +1388,7 @@ void prepare_compute(BxConsolePipeline* p) {
                         "compute pipeline %s [%u,%u,%u] translated in %llu ms (%s); total=%llu, compiled=%llu, from cache=%llu",
                         p->key, p->numthreads[0], p->numthreads[1], p->numthreads[2],
                         static_cast<unsigned long long>(GetTickCount64() - started),
-                        g_compiled.load() == before ? "shaders from the disk cache" : "compiled",
+                        cache_hit ? "shaders from the disk cache" : "compiled",
                         static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_compiled.load()),
                         static_cast<unsigned long long>(g_from_cache.load()));
                 }
@@ -1426,7 +1436,7 @@ void CALLBACK prewarm_compute(PTP_CALLBACK_INSTANCE, void* arg) {
 void queue_compute_prewarm(const std::shared_ptr<BxConsolePipeline>& pipeline, const std::string& key) {
     static const PTP_POOL pool = [] {
         PTP_POOL result = CreateThreadpool(nullptr);
-        if (result) SetThreadpoolThreadMaximum(result, 1);
+        if (result) SetThreadpoolThreadMaximum(result, 2);
         return result;
     }();
     constexpr unsigned kMaxPending = 512;
