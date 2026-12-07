@@ -932,7 +932,10 @@ std::shared_ptr<BxConsolePipeline> bx_console_compute_pipeline_create(ID3D12Devi
         log(BX_LOG_INFO, "console_compute_timing", "id=%llu phase=created elapsed_ms=0 key=%s",
             static_cast<unsigned long long>(p->compute_timing_id), prewarm_key.empty() ? "unavailable" : prewarm_key.c_str());
     }
-    if (!prewarm_key.empty() && prewarm.contains(prewarm_key)) queue_compute_prewarm(p, prewarm_key);
+    if (!prewarm.empty() && !prewarm_key.empty() &&
+        (prewarm.contains(prewarm_key) || prewarm.contains(prewarm_key.substr(prewarm_key.find('-') + 1)))) {
+        queue_compute_prewarm(p, prewarm_key);
+    }
     return p;
 }
 
@@ -1426,7 +1429,7 @@ void queue_compute_prewarm(const std::shared_ptr<BxConsolePipeline>& pipeline, c
         if (result) SetThreadpoolThreadMaximum(result, 1);
         return result;
     }();
-    constexpr unsigned kMaxPending = 64;
+    constexpr unsigned kMaxPending = 512;
     if (!pool || g_pending_compute_prewarm.fetch_add(1) >= kMaxPending) {
         if (pool) --g_pending_compute_prewarm;
         log(BX_LOG_WARN, "console_compute_prewarm", "could not queue %s; prepare at first dispatch", key.c_str());

@@ -831,15 +831,18 @@ int main() {
     // The harness can select the first shader and root-signature key from a timing-only run.
     // Both copies must be ready while the fixture has yet to record any dispatch.
     if (GetEnvironmentVariableA("BX_TEST_COMPUTE_PREWARM", nullptr, 0)) {
+        const bool prewarm_root = GetEnvironmentVariableA("BX_TEST_COMPUTE_PREWARM_ROOT", nullptr, 0) != 0;
+        const size_t expected_jobs = prewarm_root ? 3 : 2;
         const ULONGLONG deadline = GetTickCount64() + 5000;
         std::string mine;
         do {
             const std::string current = read_log();
             mine = current.substr(before.size() <= current.size() ? before.size() : 0);
-            if (count_of(mine, "phase=ready") >= 2) break;
+            if (count_of(mine, "phase=ready") >= 2 && (!prewarm_root || count_of(mine, "phase=failed") >= 1)) break;
             Sleep(10);
         } while (GetTickCount64() < deadline);
-        CHECK(count_of(mine, "phase=ready") == 2 && count_of(mine, "phase=prewarm_begin") == 2 &&
+        CHECK(count_of(mine, "phase=ready") == 2 && count_of(mine, "phase=prewarm_begin") == expected_jobs &&
+                  count_of(mine, "phase=failed") == (prewarm_root ? 1u : 0u) &&
                   count_of(mine, "phase=first_dispatch") == 0,
               "only the selected shader's two pipelines are ready before dispatch");
     }
