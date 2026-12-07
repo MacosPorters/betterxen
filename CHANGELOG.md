@@ -27,6 +27,7 @@ remains unsupported.
 - **D3DMetal leftovers in docs and comments (ADR 0012).** The Wave 1 backlog names Mullion as the layer under `D3D12XboxCreateDevice` and marks the D3DMetal isolation harness item retired. Comments in `d3d12_xs` (descriptor table width, GPU value writes) and two conformance tests no longer describe D3DMetal as the current host; `test_d3d12_console_table_samplers` says its unchecked case was measured on D3DMetal only. No behaviour changes.
 
 ### Added
+- **Compute descriptor rejection diagnostics report the actual view type.** For sampled refusals, the next submission also reports whether that slot changed after recording.
 - **Live FPS and frame-time counter in the `PresentX` window title.** `presentx_xbox.cpp` updates the title window text every 500 ms with `<title> | <fps> FPS (<ms> ms)` via `SendMessageTimeoutA`.
 - **Directly indexed descriptor heaps in translated console pixel shaders (#715).**
   - What it fixes: a pixel shader whose root signature sets `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` or `SAMPLER_HEAP_DIRECTLY_INDEXED` (SM 6.6 `ResourceDescriptorHeap[i]`, `SamplerDescriptorHeap[i]`) was refused at the descriptor load from the heap pointer (`descriptor load from 's[#:#]': root value # is beyond the root signature`).

@@ -1099,6 +1099,10 @@ int main() {
             slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
             transition(list, buf8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb8, 0, buf8, 0, kBufBytes);
+            // Update the slot after recording. Its submitted state should still be visible
+            // in the diagnostic even though the original dispatch was skipped.
+            std::memcpy(reinterpret_cast<void*>(heap_start.ptr + 6 * 32),
+                        reinterpret_cast<const void*>(uav_table.ptr), 32);
             CHECK(execute_and_wait(queue, list, fence, fence_val), "Case 8a unbound dispatch completed");
 
             void* raw8 = nullptr;
@@ -1114,6 +1118,9 @@ int main() {
                 const std::string delta = log8a.substr(pre8.size() <= log8a.size() ? pre8.size() : 0);
                 CHECK(delta.find("console_dispatch_unbound") != std::string::npos,
                       "Case 8a: console_dispatch_unbound logged");
+                CHECK(delta.find("console_dispatch_binding_at_submit") != std::string::npos &&
+                          delta.find("recorded=untracked submitted=UAV changed=yes") != std::string::npos,
+                      "Case 8a: the rejected slot was observed changing before submission");
             }
 
             using UnmapFn = void(STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RANGE*);
