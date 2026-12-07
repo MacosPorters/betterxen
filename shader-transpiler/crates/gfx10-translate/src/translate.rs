@@ -448,6 +448,54 @@ if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r;",
     )
 }
 
+/// HLSL for typed stores to table UAV buffer `uavbuf{n}` whose format code is in slot `k`:
+/// `bx_fmtstore{n}(index, byte offset, values, count)`. Packs into raw/32-bit, f16, 8-bit UNORM,
+/// or 10-10-10-2 UNORM matching `unpack_body` / `kBufferFormats`.
+fn typed_store_helpers(n: &str, k: usize) -> Vec<String> {
+    let code = format!("bx_fmt[{}][{}]", k / 4, k % 4);
+    vec![format!(
+        "void bx_fmtstore{n}(uint index, uint offset, uint4 v, uint count) {{ \
+uint c = {code}; uint kind = c & 15u; uint comps = (c >> 4) & 7u; \
+uint a = index * ((c >> 8) & 255u) + offset; \
+if (kind == {raw}u || kind == {f32}u) {{ \
+uint n = (kind == {f32}u && comps > 0u) ? min(count, comps) : count; \
+if (n >= 1u) uavbuf{n}.Store(a, v.x); \
+if (n >= 2u) uavbuf{n}.Store(a + 4u, v.y); \
+if (n >= 3u) uavbuf{n}.Store(a + 8u, v.z); \
+if (n >= 4u) uavbuf{n}.Store(a + 12u, v.w); return; }} \
+if (kind == {f16}u) {{ \
+uint h0 = f32tof16(asfloat(v.x)); \
+uint h1 = count >= 2u ? f32tof16(asfloat(v.y)) : 0u; \
+uint h2 = count >= 3u ? f32tof16(asfloat(v.z)) : 0u; \
+uint h3 = count >= 4u ? f32tof16(asfloat(v.w)) : 0u; \
+if (comps == 4u) {{ uavbuf{n}.Store(a, h0 | (h1 << 16u)); uavbuf{n}.Store(a + 4u, h2 | (h3 << 16u)); }} \
+else if (comps == 2u) {{ uavbuf{n}.Store(a, h0 | (h1 << 16u)); }} \
+else {{ uint s = (a & 2u) * 8u; uavbuf{n}.InterlockedAnd(a & ~3u, ~(0xffffu << s)); uavbuf{n}.InterlockedOr(a & ~3u, (h0 & 0xffffu) << s); }} \
+return; }} \
+if (kind == {u8}u) {{ \
+uint b0 = uint(round(saturate(asfloat(v.x)) * 255.0f)); \
+uint b1 = count >= 2u ? uint(round(saturate(asfloat(v.y)) * 255.0f)) : 0u; \
+uint b2 = count >= 3u ? uint(round(saturate(asfloat(v.z)) * 255.0f)) : 0u; \
+uint b3 = count >= 4u ? uint(round(saturate(asfloat(v.w)) * 255.0f)) : 0u; \
+if (comps == 4u) {{ uavbuf{n}.Store(a, b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u)); }} \
+else if (comps == 2u) {{ uint s = (a & 2u) * 8u; uavbuf{n}.InterlockedAnd(a & ~3u, ~(0xffffu << s)); uavbuf{n}.InterlockedOr(a & ~3u, (b0 | (b1 << 8u)) << s); }} \
+else {{ uint s = (a & 3u) * 8u; uavbuf{n}.InterlockedAnd(a & ~3u, ~(0xffu << s)); uavbuf{n}.InterlockedOr(a & ~3u, (b0 & 0xffu) << s); }} \
+return; }} \
+if (kind == {u1010102}u) {{ \
+uint r0 = uint(round(saturate(asfloat(v.x)) * 1023.0f)); \
+uint r1 = count >= 2u ? uint(round(saturate(asfloat(v.y)) * 1023.0f)) : 0u; \
+uint r2 = count >= 3u ? uint(round(saturate(asfloat(v.z)) * 1023.0f)) : 0u; \
+uint r3 = count >= 4u ? uint(round(saturate(asfloat(v.w)) * 3.0f)) : 0u; \
+uavbuf{n}.Store(a, r0 | (r1 << 10u) | (r2 << 20u) | (r3 << 30u)); return; }} \
+}}",
+        raw = FORMAT_KIND_RAW,
+        f32 = FORMAT_KIND_32,
+        f16 = FORMAT_KIND_16_FLOAT,
+        u8 = FORMAT_KIND_8_UNORM,
+        u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
+    )]
+}
+
 fn texture_array_kind(dim: u8) -> Option<(&'static str, &'static str, u32)> {
     match dim {
         0 => Some(("Texture1D", "1d", TEXTURE_ARRAY_SPACE_1D)),
@@ -955,8 +1003,13 @@ pub struct Translator {
     pub uav_textures: BTreeSet<(u32, u32)>,
     /// Image dimension of each table UAV texture (MIMG `dim`).
     uav_texture_dims: BTreeMap<(u32, u32), u8>,
-    /// (root parameter, table entry) of buffers read by typed loads (`buffer_load_format_*`).
+    /// (root parameter, table entry) of buffers with runtime format codes (`buffer_load_format_*` /
+    /// `buffer_store_format_*`).
     pub typed_buffers: BTreeSet<(u32, u32)>,
+    /// Subset of `typed_buffers` read by `buffer_load_format_*`.
+    typed_load_buffers: BTreeSet<(u32, u32)>,
+    /// Subset of `typed_buffers` written by `buffer_store_format_*`.
+    typed_store_buffers: BTreeSet<(u32, u32)>,
     /// The format-code slot of each typed buffer, in slot order: the pipeline's, when its stages
     /// share the codes; otherwise this stage's own `typed_buffers`.
     format_slots: Vec<(u32, u32)>,
@@ -1027,6 +1080,8 @@ impl Translator {
             uav_textures: BTreeSet::new(),
             uav_texture_dims: BTreeMap::new(),
             typed_buffers: BTreeSet::new(),
+            typed_load_buffers: BTreeSet::new(),
+            typed_store_buffers: BTreeSet::new(),
             format_slots: Vec::new(),
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
@@ -3116,6 +3171,7 @@ impl Translator {
         terms.push(format!("{}u", inst.mods.offset));
         self.cbs.insert((table, entry));
         self.typed_buffers.insert((table, entry));
+        self.typed_load_buffers.insert((table, entry));
         let n = res_suffix(table, entry);
         let t = self.ntmp;
         let lanes = ["x", "y", "z", "w"];
@@ -3828,6 +3884,10 @@ impl Translator {
             "buffer_store_dwordx2" => self.buffer_store(inst, 2)?,
             "buffer_store_dwordx3" => self.buffer_store(inst, 3)?,
             "buffer_store_dwordx4" => self.buffer_store(inst, 4)?,
+            "buffer_store_format_x" => self.typed_store(inst, 1)?,
+            "buffer_store_format_xy" => self.typed_store(inst, 2)?,
+            "buffer_store_format_xyz" => self.typed_store(inst, 3)?,
+            "buffer_store_format_xyzw" => self.typed_store(inst, 4)?,
             _ if name.starts_with("buffer_atomic_") => self.buffer_atomic(inst)?,
             "global_load_dword" => self.global_mem(inst, 1, false)?,
             "global_load_dwordx2" => self.global_mem(inst, 2, false)?,
@@ -4183,6 +4243,72 @@ impl Translator {
                 4 * u32::from(i)
             ));
         }
+        Ok(())
+    }
+
+    /// `buffer_store_format_*` to a UAV buffer bound through a descriptor table: packs 1–4 lanes
+    /// according to the binding's runtime format code (`BXFMT`) and stores into `uavbuf{n}`.
+    fn typed_store(&mut self, inst: &Inst, count: u16) -> Result<(), Unsupported> {
+        let (v, _) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let (table, entry) = match self.sprov.get(&rsrc) {
+            Some(Prov::TableDescriptor(table, off)) if off % 32 == 0 => (*table, off / 32),
+            p => {
+                return refuse(format!(
+                    "'{inst}': a typed buffer store through {p:?}; only descriptor-table UAV buffers have a format code"
+                ));
+            }
+        };
+        if !self.typed_buffers.contains(&(table, entry)) && self.typed_buffers.len() >= FORMAT_SLOTS
+        {
+            return refuse(format!(
+                "'{inst}': more than {FORMAT_SLOTS} typed buffers in one shader"
+            ));
+        }
+        let (index, voffset) = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+            (true, false, Operand::Vgpr { n, count: 1 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                None,
+            ),
+            (false, true, Operand::Vgpr { n, count: 1 }) => (
+                "0u".to_string(),
+                Some(self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?),
+            ),
+            (true, true, Operand::Vgpr { n, count: 2 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                Some(self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?),
+            ),
+            (false, false, Operand::Off) => ("0u".to_string(), None),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let mut terms: Vec<String> = voffset.into_iter().collect();
+        match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => {}
+            Some(op) => terms.push(self.src(&op.clone(), false, false)?),
+        }
+        terms.push(format!("{}u", inst.mods.offset));
+        let mut vals = Vec::with_capacity(4);
+        for i in 0..4u16 {
+            if i < count {
+                vals.push(self.src(&Operand::Vgpr { n: v + i, count: 1 }, false, false)?);
+            } else {
+                vals.push("0u".to_string());
+            }
+        }
+        self.uav_buffers.insert((table, entry));
+        self.typed_buffers.insert((table, entry));
+        self.typed_store_buffers.insert((table, entry));
+        let n = res_suffix(table, entry);
+        self.emit(format!(
+            "bx_fmtstore{n}({index}, {}, uint4({}, {}, {}, {}), {count}u);",
+            terms.join(" + "),
+            vals[0],
+            vals[1],
+            vals[2],
+            vals[3],
+        ));
         Ok(())
     }
 
@@ -5254,7 +5380,7 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
                 FORMAT_SLOTS / 4
             ));
         }
-        for &(table, entry) in &self.typed_buffers {
+        for &(table, entry) in &self.typed_load_buffers {
             let n = res_suffix(table, entry);
             let k = slots.iter().position(|&s| s == (table, entry)).unwrap_or(0);
             out.extend(typed_load_helpers(&n, k));
@@ -5292,6 +5418,11 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             out.push(format!(
                 "RWByteAddressBuffer uavbuf{n} : register(u{entry}, space{space});"
             ));
+        }
+        for &(table, entry) in &self.typed_store_buffers {
+            let n = res_suffix(table, entry);
+            let k = slots.iter().position(|&s| s == (table, entry)).unwrap_or(0);
+            out.extend(typed_store_helpers(&n, k));
         }
         for &(table, entry) in &self.uav_textures {
             let n = res_suffix(table, entry);
