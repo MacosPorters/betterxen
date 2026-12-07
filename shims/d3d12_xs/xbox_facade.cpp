@@ -359,9 +359,7 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
     D3D12_RESOURCE_BARRIER* copy = count <= kInline ? inline_copy : new (std::nothrow) D3D12_RESOURCE_BARRIER[count];
     if (!copy) return 0;
     // The console's states and barrier flags carry Xbox-only bits (console_formats.h); the host
-    // gets the PC part. A transition whose two states differ only in those bits is a console
-    // compression barrier with no host meaning, and is left out rather than passed as a
-    // transition to the state the resource is already in.
+    // gets the translated states. Leave out transitions that translate to the same host state.
     UINT kept = 0;
     for (UINT i = 0; i < count; ++i) {
         D3D12_RESOURCE_BARRIER& b = copy[kept];
@@ -380,7 +378,7 @@ UINT STDMETHODCALLTYPE bx_xbox_list_resource_barrier(void* self, UINT count, con
                 if ((k & (k - 1)) == 0) {
                     char detail[200];
                     std::snprintf(detail, sizeof(detail),
-                                  "a transition 0x%x -> 0x%x differs only in Xbox-only state bits and is not passed to the "
+                                  "a transition 0x%x -> 0x%x maps to the same host state and is not passed to the "
                                   "host; total=%llu",
                                   static_cast<unsigned>(barriers[i].Transition.StateBefore),
                                   static_cast<unsigned>(barriers[i].Transition.StateAfter), static_cast<unsigned long long>(k));

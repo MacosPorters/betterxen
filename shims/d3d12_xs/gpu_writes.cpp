@@ -73,7 +73,7 @@ struct Write {
 struct ListWrites {
     ID3D12GraphicsCommandList* list;
     std::vector<Write> writes;
-    std::vector<ID3D12Resource*> held;   // host buffers the list's recorded writes name (referenced)
+    std::vector<IUnknown*> held;   // objects referenced by recorded commands
 };
 
 std::mutex g_lock;
@@ -137,19 +137,8 @@ bool write_in_list(ID3D12GraphicsCommandList* list, uint64_t address, uint64_t v
     list2->WriteBufferImmediate(wide ? 2 : 1, params, nullptr);
     list2->Release();
     if (buffer) {
-        std::lock_guard<std::mutex> guard(g_lock);
-        ListWrites* entry = find_locked(list);
-        if (!entry) {
-            g_lists.push_back({list, {}, {}});
-            entry = &g_lists.back();
-        }
-        bool have = false;
-        for (ID3D12Resource* r : entry->held) have = have || r == buffer;
-        if (have) {
-            buffer->Release();
-        } else {
-            entry->held.push_back(buffer);
-        }
+        bx_xbox_list_hold(list, buffer);
+        buffer->Release();
     }
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
@@ -233,7 +222,7 @@ struct QueueState {
         uint64_t value = 0;         // gpu value to wait for (writes) or cpu value to signal (wait)
         std::vector<Write> writes;  // in list order
         Write wait{};
-        std::vector<ID3D12Resource*> release;   // released once the GPU has reached `value`
+        std::vector<IUnknown*> release;   // released once the GPU has reached `value`
     };
     std::mutex items_lock;
     std::condition_variable ready;
@@ -277,7 +266,7 @@ struct QueueState {
             }
             for (const Write& w : item.writes) store(w);
             if (done) {
-                for (ID3D12Resource* r : item.release) r->Release();
+                for (IUnknown* r : item.release) r->Release();
             } else if (!item.release.empty()) {
                 // Work that may still name them is not known to be finished: kept, not released.
                 bx_log_emit(BX_LOG_WARN, "d3d12_xs", "gpu_value_writes",
@@ -345,14 +334,14 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
     bx_unified_note_submission();       // and shared buffers whose memory the title has remapped
     std::vector<std::vector<Write>> ops(count);
     bool any = false;
-    std::vector<ID3D12Resource*> holds;   // referenced for this submission, released when the queue has finished it
+    std::vector<IUnknown*> holds;   // referenced for this submission, released when the queue has finished it
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (UINT i = 0; i < count; ++i) {
             if (ListWrites* entry = find_locked(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host.data()[i])))) {
                 ops[i] = entry->writes;
                 for (const Write& w : ops[i]) any = any || w.wait || !w.in_list;   // in-list writes need nothing here
-                for (ID3D12Resource* r : entry->held) {
+                for (IUnknown* r : entry->held) {
                     r->AddRef();
                     holds.push_back(r);
                 }
@@ -443,8 +432,22 @@ void execute(void* self, UINT count, ID3D12CommandList* const* lists) {
 
 } // namespace
 
+void bx_xbox_list_hold(ID3D12GraphicsCommandList* list, IUnknown* object) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    ListWrites* entry = find_locked(list);
+    if (!entry) {
+        g_lists.push_back({list, {}, {}});
+        entry = &g_lists.back();
+    }
+    for (IUnknown* held : entry->held) {
+        if (held == object) return;
+    }
+    entry->held.push_back(object);
+    object->AddRef();
+}
+
 void bx_xbox_gpu_writes_reset(IUnknown* host_list) {
-    std::vector<ID3D12Resource*> held;   // submissions still in flight hold their own references
+    std::vector<IUnknown*> held;   // submissions still in flight hold their own references
     {
         std::lock_guard<std::mutex> guard(g_lock);
         for (size_t i = 0; i < g_lists.size(); ++i) {
@@ -456,7 +459,7 @@ void bx_xbox_gpu_writes_reset(IUnknown* host_list) {
             }
         }
     }
-    for (ID3D12Resource* r : held) r->Release();
+    for (IUnknown* r : held) r->Release();
 }
 
 extern "C" {
