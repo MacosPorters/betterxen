@@ -1177,7 +1177,8 @@ void prepare_compute(BxConsolePipeline* p) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
-            if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why)) {
+            if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why) &&
+                !parse_heaps_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }

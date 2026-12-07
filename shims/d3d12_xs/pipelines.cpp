@@ -301,6 +301,12 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
             if (host && bx_console_dispatch_bound(list, console)) {
                 bx_console_record_dispatch(list, console);
                 bx_console_set_buffer_formats(list, console, true);
+                const UINT heap_param = bx_console_pipeline_heap_param(console.get());
+                if (heap_param != UINT_MAX) {
+                    UINT counts[2];
+                    bx_xbox_list_heap_counts(list, counts);
+                    list->SetComputeRoot32BitConstants(heap_param, 2, counts, 0);
+                }
                 list->SetPipelineState(host);
                 {
                     std::lock_guard<std::mutex> guard(g_threads_lock);
