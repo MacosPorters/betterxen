@@ -88,9 +88,11 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -455,6 +457,7 @@ SamplerMask sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
 }
 
 struct RootLayout {
+    uint64_t signature_key = 0;
     std::vector<SamplerMask> sampler_masks;
     std::vector<UINT> table_entries;   // per parameter: entries its table spans (UINT_MAX unbounded, 0 not a table)
     std::vector<bx_shader_root_parameter_t> parameters;
@@ -706,6 +709,7 @@ void remember_layout(void* host_root, const void* blob, size_t size, UINT format
                      const std::array<UINT, kArrayTables>& array_params, UINT heap_param, bool inline_bank) {
     std::shared_ptr<RootLayout> layout = read_layout(blob, size);
     if (layout) {
+        layout->signature_key = fnv1a64(blob, size);
         layout->format_param = format_param;
         layout->array_params = array_params;
         layout->heap_param = heap_param;
@@ -768,6 +772,7 @@ struct BxConsolePipeline {
     std::mutex lock;
     enum class State { Untried, Ready, Failed } state = State::Untried;
     uint64_t compute_timing_id = 0;
+    std::atomic<bool> compute_first_dispatch{false};
     char key[40] = {};
     std::vector<uint8_t> vs_dxil, ps_dxil, cs_dxil;
     std::array<UINT, 3> numthreads = {};
@@ -789,6 +794,35 @@ struct BxConsolePipeline {
         if (device) device->Release();
     }
 };
+
+namespace {
+void queue_compute_prewarm(const std::shared_ptr<BxConsolePipeline>& pipeline, const std::string& key);
+
+const std::unordered_set<std::string>& compute_prewarm_keys() {
+    static const auto keys = [] {
+        std::unordered_set<std::string> result;
+        char path[MAX_PATH] = {};
+        const DWORD size = GetEnvironmentVariableA("BX_COMPUTE_PREWARM_FILE", path, sizeof(path));
+        if (!size) return result;
+        std::vector<uint8_t> data;
+        if (size >= sizeof(path) || !read_file(path, data)) {
+            log(BX_LOG_WARN, "console_compute_prewarm", "could not read BX_COMPUTE_PREWARM_FILE");
+            return result;
+        }
+        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        for (size_t start = 0; start < text.size();) {
+            const size_t end = text.find('\n', start);
+            const size_t stop = end == std::string_view::npos ? text.size() : end;
+            auto key = text.substr(start, stop - start);
+            if (key.ends_with('\r')) key.remove_suffix(1);
+            if (!key.empty()) result.emplace(key);
+            start = end == std::string_view::npos ? text.size() : end + 1;
+        }
+        return result;
+    }();
+    return keys;
+}
+} // namespace
 
 /* One element of a shader's input signature (DXBC ISGN or ISG1 chunk). */
 struct SignatureInput {
@@ -880,11 +914,25 @@ std::shared_ptr<BxConsolePipeline> bx_console_compute_pipeline_create(ID3D12Devi
     std::snprintf(p->key, sizeof(p->key), "cs_%016llx",
                   static_cast<unsigned long long>(fnv1a64(p->cs_code.data(), p->cs_code.size())));
     static const bool trace_timing = env_is_one("BX_TRACE_COMPUTE_TIMING");
+    const auto& prewarm = compute_prewarm_keys();
+    std::string prewarm_key;
+    if (trace_timing || !prewarm.empty()) {
+        std::lock_guard<std::mutex> guard(g_root_lock);
+        const auto root = g_root_layouts.find(host_root);
+        if (root != g_root_layouts.end()) {
+            char key[64];
+            std::snprintf(key, sizeof(key), "%s-rs_%016llx", p->key,
+                          static_cast<unsigned long long>(root->second->signature_key));
+            prewarm_key = key;
+        }
+    }
     if (trace_timing) {
         static std::atomic<uint64_t> next_id{0};
         p->compute_timing_id = ++next_id;
-        log_compute_timing(p->compute_timing_id, "created");
+        log(BX_LOG_INFO, "console_compute_timing", "id=%llu phase=created elapsed_ms=0 key=%s",
+            static_cast<unsigned long long>(p->compute_timing_id), prewarm_key.empty() ? "unavailable" : prewarm_key.c_str());
     }
+    if (!prewarm_key.empty() && prewarm.contains(prewarm_key)) queue_compute_prewarm(p, prewarm_key);
     return p;
 }
 
@@ -1350,16 +1398,66 @@ void prepare_compute(BxConsolePipeline* p) {
     }
 }
 
+/* Preparation owns the same lock as first dispatch. If dispatch gets here first, it prepares the
+   pipeline itself. A pending warmup never changes which GPU commands the title records. */
+void prepare_compute_once(BxConsolePipeline* pipeline) {
+    prepare_compute(pipeline);
+    log_compute_timing(pipeline->compute_timing_id,
+                       pipeline->state == BxConsolePipeline::State::Ready ? "ready" : "failed");
+}
+
+std::atomic<unsigned> g_pending_compute_prewarm{0};
+
+void CALLBACK prewarm_compute(PTP_CALLBACK_INSTANCE, void* arg) {
+    std::unique_ptr<std::weak_ptr<BxConsolePipeline>> request(static_cast<std::weak_ptr<BxConsolePipeline>*>(arg));
+    if (auto pipeline = request->lock()) {
+        std::lock_guard<std::mutex> guard(pipeline->lock);
+        if (pipeline->state == BxConsolePipeline::State::Untried) {
+            log_compute_timing(pipeline->compute_timing_id, "prewarm_begin");
+            prepare_compute_once(pipeline.get());
+        }
+    }
+    --g_pending_compute_prewarm;
+}
+
+void queue_compute_prewarm(const std::shared_ptr<BxConsolePipeline>& pipeline, const std::string& key) {
+    static const PTP_POOL pool = [] {
+        PTP_POOL result = CreateThreadpool(nullptr);
+        if (result) SetThreadpoolThreadMaximum(result, 1);
+        return result;
+    }();
+    constexpr unsigned kMaxPending = 64;
+    if (!pool || g_pending_compute_prewarm.fetch_add(1) >= kMaxPending) {
+        if (pool) --g_pending_compute_prewarm;
+        log(BX_LOG_WARN, "console_compute_prewarm", "could not queue %s; prepare at first dispatch", key.c_str());
+        return;
+    }
+    auto* request = new (std::nothrow) std::weak_ptr<BxConsolePipeline>(pipeline);
+    TP_CALLBACK_ENVIRON environment;
+    InitializeThreadpoolEnvironment(&environment);
+    SetThreadpoolCallbackPool(&environment, pool);
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&g_pending_compute_prewarm), &module);
+    if (module) SetThreadpoolCallbackLibrary(&environment, module);
+    const bool queued = request && module && TrySubmitThreadpoolCallback(prewarm_compute, request, &environment);
+    DestroyThreadpoolEnvironment(&environment);
+    if (!queued) {
+        delete request;
+        --g_pending_compute_prewarm;
+        log(BX_LOG_WARN, "console_compute_prewarm", "could not submit %s; prepare at first dispatch", key.c_str());
+    }
+}
+
 } // namespace
 
 ID3D12PipelineState* bx_console_pipeline_for_dispatch(BxConsolePipeline* p, std::array<UINT, 3>* out_numthreads) {
     if (!p || !p->is_compute) return nullptr;
-    std::lock_guard<std::mutex> guard(p->lock);
-    if (p->state == BxConsolePipeline::State::Untried) {
+    if (p->compute_timing_id && !p->compute_first_dispatch.exchange(true)) {
         log_compute_timing(p->compute_timing_id, "first_dispatch");
-        prepare_compute(p);
-        log_compute_timing(p->compute_timing_id, p->state == BxConsolePipeline::State::Ready ? "ready" : "failed");
     }
+    std::lock_guard<std::mutex> guard(p->lock);
+    if (p->state == BxConsolePipeline::State::Untried) prepare_compute_once(p);
     if (p->state != BxConsolePipeline::State::Ready || !p->host_compute) return nullptr;
     if (out_numthreads) *out_numthreads = p->numthreads;
     return p->host_compute;

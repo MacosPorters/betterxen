@@ -27,6 +27,7 @@ remains unsupported.
 - **D3DMetal leftovers in docs and comments (ADR 0012).** The Wave 1 backlog names Mullion as the layer under `D3D12XboxCreateDevice` and marks the D3DMetal isolation harness item retired. Comments in `d3d12_xs` (descriptor table width, GPU value writes) and two conformance tests no longer describe D3DMetal as the current host; `test_d3d12_console_table_samplers` says its unchecked case was measured on D3DMetal only. No behaviour changes.
 
 ### Added
+- **Opt-in console compute pipeline prewarming (`BX_COMPUTE_PREWARM_FILE`).** A local list of shader and root-signature keys from `BX_TRACE_COMPUTE_TIMING` selects pipelines to prepare on a bounded background queue after creation. First dispatch still requires the prepared pipeline and can prepare it synchronously if needed (#901).
 - **Opt-in compute pipeline timing (`BX_TRACE_COMPUTE_TIMING=1`).** Each translated console compute pipeline logs creation, first dispatch, translation, DXC compilation or a DXIL cache hit, host pipeline creation, and its preparation outcome under one run-local ID (#901).
 - **Compute descriptor rejection diagnostics report the actual view type.** For sampled refusals, the next submission also reports whether that slot changed after recording.
 - **Live FPS and frame-time counter in the `PresentX` window title.** `presentx_xbox.cpp` updates the title window text every 500 ms with `<title> | <fps> FPS (<ms> ms)` via `SendMessageTimeoutA`.

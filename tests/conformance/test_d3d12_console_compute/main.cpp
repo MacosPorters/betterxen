@@ -828,6 +828,22 @@ int main() {
     }
     if (!root1 || !root2 || !root3 || !pso1 || !pso1_cached || !pso2 || !pso3 || !pso_bad) return 1;
 
+    // The harness can select the first shader and root-signature key from a timing-only run.
+    // Both copies must be ready while the fixture has yet to record any dispatch.
+    if (GetEnvironmentVariableA("BX_TEST_COMPUTE_PREWARM", nullptr, 0)) {
+        const ULONGLONG deadline = GetTickCount64() + 5000;
+        std::string mine;
+        do {
+            const std::string current = read_log();
+            mine = current.substr(before.size() <= current.size() ? before.size() : 0);
+            if (count_of(mine, "phase=ready") >= 2) break;
+            Sleep(10);
+        } while (GetTickCount64() < deadline);
+        CHECK(count_of(mine, "phase=ready") == 2 && count_of(mine, "phase=prewarm_begin") == 2 &&
+                  count_of(mine, "phase=first_dispatch") == 0,
+              "only the selected shader's two pipelines are ready before dispatch");
+    }
+
     // Resources for Cases 1-5
     constexpr UINT64 kBufBytes = 1024;
     void* buf1 = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, kBufBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
