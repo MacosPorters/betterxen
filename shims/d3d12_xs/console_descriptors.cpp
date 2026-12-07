@@ -694,7 +694,8 @@ void bx_console_forget_resource(ID3D12Resource* resource) {
 }
 
 void bx_console_mark_srv(uint64_t title_handle, ID3D12Resource* host, const D3D12_SHADER_RESOURCE_VIEW_DESC* host_desc) {
-    if (!bx_console_shaders_enabled() || !title_handle || !host) return;
+    // An explicit null view has a description but no resource. Its marker must survive title-side copies.
+    if (!bx_console_shaders_enabled() || !title_handle || (!host && !host_desc)) return;
     View view;
     view.kind = ViewKind::Srv;
     view.resource = host;
