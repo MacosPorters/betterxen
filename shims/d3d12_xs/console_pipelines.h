@@ -45,6 +45,10 @@ std::shared_ptr<BxConsolePipeline> bx_console_compute_pipeline_create(ID3D12Devi
 /* True when `pipeline` is a compute pipeline (as opposed to a vertex/pixel graphics pair). */
 bool bx_console_pipeline_is_compute(const BxConsolePipeline* pipeline);
 
+/* Sanitizes rasterizer fields a console title may assume are always supported (conservative
+   rasterization, unsupported forced sample counts) against the host device's reported support. */
+void bx_host_rasterizer(ID3D12Device* device, D3D12_RASTERIZER_DESC& rasterizer, const char* where);
+
 /* The host pipeline for a draw on `list` with its bound render targets: translated, compiled and
    created on first use. nullptr when the pipeline cannot be translated or created (logged); the
    draw is then skipped by the caller. */
