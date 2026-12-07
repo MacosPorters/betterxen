@@ -1585,6 +1585,35 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
 
+    static const bool patch_nops_enabled = []() {
+        char buf[8]{};
+        const DWORD n = GetEnvironmentVariableA("BX_PATCH_VEH_NOPS", buf, sizeof(buf));
+        return !(n == 1 && buf[0] == '0');
+    }();
+    static SRWLOCK patch_lock = SRWLOCK_INIT;
+    auto patch_image_instruction = [&](uint64_t rip, const uint8_t* expected, size_t len, bool pause_first) {
+        if (!patch_nops_enabled || len == 0 || len > kMaxInstructionLength) return;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(rip), &mbi, sizeof(mbi)) || mbi.Type != MEM_IMAGE) return;
+        const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (rip + len > region_end) return;
+        AcquireSRWLockExclusive(&patch_lock);
+        auto* dst = reinterpret_cast<uint8_t*>(rip);
+        if (std::memcmp(dst, expected, len) == 0) {
+            DWORD old_prot = 0;
+            if (VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+                uint8_t replacement[kMaxInstructionLength];
+                std::memset(replacement, 0x90, len);
+                if (pause_first && len >= 2) replacement[0] = 0xF3;   // PAUSE (F3 90) + NOP padding
+                std::memcpy(dst, replacement, len);
+                FlushInstructionCache(GetCurrentProcess(), dst, len);
+                DWORD ignored = 0;
+                VirtualProtect(dst, len, old_prot, &ignored);
+            }
+        }
+        ReleaseSRWLockExclusive(&patch_lock);
+    };
+
     uint8_t ip[kMaxInstructionLength]{};
     const size_t size = read_instruction(ep->ContextRecord->Rip, ip);
     if (g_config.enable_clwb_veh) {
@@ -1597,6 +1626,7 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
                 bx_log_emit(BX_LOG_INFO, "runtime_veh", "clwb_loop",
                             "CLWB range loop (add reg,0x40; cmp; jbe|jb) completed in one trap; later loops are not logged");
             }
+            patch_image_instruction(ep->ContextRecord->Rip, ip, len, false);
             ep->ContextRecord->Rip += len;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
@@ -1611,6 +1641,10 @@ LONG CALLBACK bx_veh_handler(PEXCEPTION_POINTERS ep) {
             g_amd_traps[instruction.kind].fetch_add(1, std::memory_order_relaxed) + 1;
         log_sampled_trap(kAmdEvents[instruction.kind], count, ep->ContextRecord->Rip,
                          instruction.length);
+        if (instruction.kind == kMonitorx || instruction.kind == kMwaitx) {
+            patch_image_instruction(ep->ContextRecord->Rip, ip, instruction.length,
+                                    instruction.kind == kMwaitx);
+        }
         ep->ContextRecord->Rip += instruction.length;
         return EXCEPTION_CONTINUE_EXECUTION;
     }

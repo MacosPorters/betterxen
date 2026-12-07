@@ -301,6 +301,12 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
             if (host && bx_console_dispatch_bound(list, console)) {
                 bx_console_record_dispatch(list, console);
                 bx_console_set_buffer_formats(list, console, true);
+                const UINT heap_param = bx_console_pipeline_heap_param(console.get());
+                if (heap_param != UINT_MAX) {
+                    UINT counts[2];
+                    bx_xbox_list_heap_counts(list, counts);
+                    list->SetComputeRoot32BitConstants(heap_param, 2, counts, 0);
+                }
                 list->SetPipelineState(host);
                 {
                     std::lock_guard<std::mutex> guard(g_threads_lock);
@@ -477,7 +483,7 @@ void host_stream_formats(std::vector<uint8_t>& stream, std::vector<D3D12_INPUT_E
     if (rt_at != SIZE_MAX) {
         D3D12_RT_FORMAT_ARRAY formats{};
         std::memcpy(&formats, &stream[rt_at], sizeof(formats));
-        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_format(f, kWhere);
+        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_rt_format(f);
         std::memcpy(&stream[rt_at], &formats, sizeof(formats));
     }
     const size_t ds_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
@@ -510,7 +516,7 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "GS", desc->GS, admitted.GS);
     admitted.PrimitiveTopologyType = host_topology_type(desc->PrimitiveTopologyType);
     bx_host_rasterizer(device, admitted.RasterizerState, "CreateGraphicsPipelineState");
-    for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_format(f, "CreateGraphicsPipelineState");
+    for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_rt_format(f);
     admitted.DSVFormat = bx_host_format(admitted.DSVFormat, "CreateGraphicsPipelineState");
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     host_input_layout(admitted.InputLayout, elements, "CreateGraphicsPipelineState");

@@ -401,11 +401,20 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
     ),
+    (
+        "v_alignbit_b32",
+        "((({c} & 31u) == 0u) ? ({b}) : (({a} << (32u - ({c} & 31u))) | ({b} >> ({c} & 31u))))",
+    ),
 ];
 
 /// Instructions with no HLSL counterpart (scheduling, waits, helper-lane bookkeeping).
 const IGNORED: &[&str] = &[
     "s_waitcnt",
+    "s_waitcnt_vscnt",
+    "s_waitcnt_vmcnt",
+    "s_waitcnt_lgkmcnt",
+    "s_waitcnt_expcnt",
+    "s_waitcnt_depctr",
     "s_clause",
     "s_inst_prefetch",
     "s_setprio",
@@ -2675,11 +2684,12 @@ impl Translator {
                         "descriptor load from '{base}': root value {d} belongs to root parameter {param}, which is not a table"
                     )),
                     None => {
-                        let heap = if self.stage == Stage::Pixel {
-                            layout.direct_heap(d)
-                        } else {
-                            None
-                        };
+                        let heap =
+                            if matches!(self.stage, Stage::Pixel | Stage::Compute | Stage::Mesh) {
+                                layout.direct_heap(d)
+                            } else {
+                                None
+                            };
                         heap.map(TableRef::Heap).ok_or_else(|| Unsupported(format!(
                             "descriptor load from '{base}': root value {d} is beyond the root signature"
                         )))
@@ -3719,6 +3729,14 @@ impl Translator {
                     "{d} = ({a} == 0u ? 0xffffffffu : 31u - firstbithigh({a}));"
                 ));
             }
+            "v_ffbh_i32_e32" | "v_ffbh_i32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                // RDNA counts from the MSB to the first bit differing from the sign bit; -1 for 0 and -1.
+                self.emit(format!(
+                    "{{ uint bx_x = {a}; {d} = (bx_x == 0u || bx_x == 0xffffffffu) ? 0xffffffffu : (31u - firstbithigh(asint(bx_x))); }}"
+                ));
+            }
             "v_ffbl_b32_e32" | "v_ffbl_b32_e64" => {
                 let a = self.source(inst, 0, false)?;
                 let d = self.dst(&ops[0])?;
@@ -3919,18 +3937,19 @@ impl Translator {
                 }
             }
             "v_readlane_b32" => {
-                if !self.wave64() {
-                    return refuse(format!("instruction '{inst}'"));
-                }
                 let a = self.source(inst, 0, false)?;
                 let lane = self.source(inst, 1, false)?;
                 if let Some((n, _)) = ops[0].sgpr() {
                     self.sprov.insert(n, Prov::Unknown);
                 }
                 let d = self.dst(&ops[0])?;
-                self.uses_wave64 = true;
-                self.uses_gi = true;
-                self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+                if self.wave64() {
+                    self.uses_wave64 = true;
+                    self.uses_gi = true;
+                    self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+                } else {
+                    self.emit(format!("{d} = WaveReadLaneAt({a}, ({lane}) & 31u);"));
+                }
             }
             "v_writelane_b32" => {
                 if !self.wave64() {
@@ -4131,10 +4150,14 @@ impl Translator {
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16" => {
+                self.pk_f16(inst, name)?
+            }
             _ if name.starts_with("image_sample") => self.image_sample(inst)?,
             "image_load" | "image_load_mip" => self.image_load(inst)?,
             "image_store" | "image_store_mip" => self.image_store(inst)?,
             _ if name.starts_with("image_gather4") => self.image_gather(inst)?,
+            "image_get_lod" => self.image_get_lod(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
@@ -4890,6 +4913,58 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         Ok(())
     }
 
+    /// Packed 2xf16 VOP3P instructions (`v_pk_{add,mul,min,max,fma}_f16`): `op_sel` picks the
+    /// low/high half for the low output lane, `op_sel_hi` for the high output lane; `neg`/`neg_hi`
+    /// negate the respective lanes; `clamp` saturates both lanes before packing.
+    fn pk_f16(&mut self, inst: &Inst, name: &str) -> Result<(), Unsupported> {
+        let arity = if name == "v_pk_fma_f16" { 3 } else { 2 };
+        let mut lo_srcs = Vec::with_capacity(arity);
+        let mut hi_srcs = Vec::with_capacity(arity);
+        for i in 0..arity {
+            let op = &inst.ops[inst.first_src + i];
+            let e = self.src(&op.clone(), false, false)?;
+            let pick = |high: bool, neg: bool| -> String {
+                let mut f = if high {
+                    format!("f16tof32(({e} >> 16) & 0xffffu)")
+                } else {
+                    format!("f16tof32({e} & 0xffffu)")
+                };
+                if neg {
+                    f = format!("(-{f})");
+                }
+                f
+            };
+            lo_srcs.push(pick(
+                inst.mods.op_sel & (1 << i) != 0,
+                inst.mods.neg & (1 << i) != 0,
+            ));
+            hi_srcs.push(pick(
+                inst.mods.op_sel_hi & (1 << i) != 0,
+                inst.mods.neg_hi & (1 << i) != 0,
+            ));
+        }
+        let combine = |s: &[String]| -> String {
+            let expr = match name {
+                "v_pk_add_f16" => format!("({} + {})", s[0], s[1]),
+                "v_pk_mul_f16" => format!("({} * {})", s[0], s[1]),
+                "v_pk_min_f16" => format!("min({}, {})", s[0], s[1]),
+                "v_pk_max_f16" => format!("max({}, {})", s[0], s[1]),
+                "v_pk_fma_f16" => format!("mad({}, {}, {})", s[0], s[1], s[2]),
+                _ => unreachable!(),
+            };
+            if inst.mods.clamp {
+                format!("saturate({expr})")
+            } else {
+                expr
+            }
+        };
+        let lo = combine(&lo_srcs);
+        let hi = combine(&hi_srcs);
+        let d = self.dst(&inst.ops[0])?;
+        self.emit(format!("{d} = f32tof16({lo}) | (f32tof16({hi}) << 16);"));
+        Ok(())
+    }
+
     /// The VGPR at address position `pos` of an image instruction (contiguous, or listed by the
     /// NSA encoding), marked as read.
     fn areg(&mut self, inst: &Inst, pos: u16) -> Result<u16, Unsupported> {
@@ -5387,6 +5462,60 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
             self.write_v(reg);
+        }
+        self.emit("}");
+        Ok(())
+    }
+
+    /// `image_get_lod` in a pixel shader: channel 0 is clamped LOD (`CalculateLevelOfDetail`),
+    /// channel 1 is unclamped LOD (`CalculateLevelOfDetailUnclamped`).
+    fn image_get_lod(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.stage != Stage::Pixel {
+            return refuse(format!("'{inst}': image_get_lod outside a pixel shader"));
+        }
+        let mut locals = String::new();
+        let tex = self.image_texture(inst, &[0, 1, 2, 3, 4, 5], &mut locals)?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if inst.mods.dmask == 0 || (inst.mods.dmask & !0x3) != 0 {
+            return refuse(format!("'{inst}'"));
+        }
+        let coord_regs: u16 = match inst.mods.dim {
+            0 | 4 => 1,
+            1 | 5 => 2,
+            2 | 3 => 3,
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let coords = self.float_addr(inst, 0, coord_regs)?;
+        let sampler = self.image_sampler(inst, &mut locals)?;
+        let clamped = if (inst.mods.dmask & 1) != 0 {
+            format!("{tex}.CalculateLevelOfDetail({sampler}, {coords})")
+        } else {
+            "0.0f".to_string()
+        };
+        let unclamped = if (inst.mods.dmask & 2) != 0 {
+            format!("{tex}.CalculateLevelOfDetailUnclamped({sampler}, {coords})")
+        } else {
+            "0.0f".to_string()
+        };
+        let read = self.image_read(
+            &locals,
+            &format!("float4({clamped}, {unclamped}, 0.0f, 0.0f)"),
+        );
+        self.emit(read);
+        let mut out = 0u16;
+        for bit in 0..2u8 {
+            if (inst.mods.dmask & (1 << bit)) != 0 {
+                if out >= u16::from(count) {
+                    return refuse(format!("'{inst}'"));
+                }
+                let comp = if bit == 0 { "x" } else { "y" };
+                let reg = d + out;
+                self.emit(format!("  v{reg} = asuint(r.{comp});"));
+                self.write_v(reg);
+                out += 1;
+            }
         }
         self.emit("}");
         Ok(())
@@ -6034,12 +6163,30 @@ pub fn translate_pair_rooted(
     ps: &[Inst],
     root: Option<&RootLayout>,
 ) -> Result<Translation, Unsupported> {
+    translate_pair_with_code(
+        vs,
+        ps,
+        root,
+        crate::shader_code::ShaderCode::default(),
+        crate::shader_code::ShaderCode::default(),
+    )
+}
+
+pub(crate) fn translate_pair_with_code(
+    vs: &[Inst],
+    ps: &[Inst],
+    root: Option<&RootLayout>,
+    vs_code: crate::shader_code::ShaderCode,
+    ps_code: crate::shader_code::ShaderCode,
+) -> Result<Translation, Unsupported> {
     let translator = |stage| match root {
         Some(layout) => Translator::with_root(stage, layout.clone()),
         None => Translator::new(stage),
     };
     let mut vt = translator(Stage::Vertex);
     let mut pt = translator(Stage::Pixel);
+    vt.shader_code = vs_code;
+    pt.shader_code = ps_code;
     vt.run(vs)?;
     pt.run(ps)?;
     share_graphics_format_slots(&mut vt, &mut pt)?;
@@ -6327,12 +6474,13 @@ pub fn translate_mesh_pair_rooted(
 ) -> Result<MeshTranslation, Unsupported> {
     let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
     mt.run(ms)?;
-    finish_mesh_pair(&mut mt, ps, root)
+    finish_mesh_pair(&mut mt, ps, crate::shader_code::ShaderCode::default(), root)
 }
 
 pub(crate) fn finish_mesh_pair(
     mt: &mut Translator,
     ps: Option<&[Inst]>,
+    ps_code: crate::shader_code::ShaderCode,
     root: Option<&RootLayout>,
 ) -> Result<MeshTranslation, Unsupported> {
     let Some(ps) = ps else {
@@ -6349,6 +6497,7 @@ pub(crate) fn finish_mesh_pair(
         Some(layout) => Translator::with_root(Stage::Pixel, layout.clone()),
         None => Translator::new(Stage::Pixel),
     };
+    pt.shader_code = ps_code;
     pt.run(ps)?;
     share_graphics_format_slots(mt, &mut pt)?;
     let (ms_hlsl, params) = build_ms_for_attrs(mt, Some(&pt.attrs))?;
@@ -6451,6 +6600,9 @@ pub(crate) fn translate_compute_with_code(
     layout.push_str(&inline_sampler_lines(&[&ct]));
     for param in ct.root_uses() {
         layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    if ct.heap_loads != 0 {
+        layout.push_str("USE HEAPS\n");
     }
     Ok(ComputeTranslation {
         cs_hlsl,
