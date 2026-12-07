@@ -94,6 +94,15 @@ int main() {
     CHECK(SUCCEEDED(hr) && r3 != nullptr, "R8G8B8A8_UNORM SampleDesc=(4,99) hr=0x%08lx", static_cast<unsigned long>(hr));
     if (r3) slot<ReleaseFn>(r3, kRelease)(r3);
 
+    // 4. R9G9B9E5_SHAREDEXP with ALLOW_RENDER_TARGET: valid on Xbox, backed by R11G11B10_FLOAT on PC D3D12.
+    D3D12_RESOURCE_DESC d4 = d1;
+    d4.SampleDesc = {1, 0};
+    d4.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    void* r4 = nullptr;
+    hr = placed(dev, reinterpret_cast<uint64_t>(mem), &d4, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), &r4);
+    CHECK(SUCCEEDED(hr) && r4 != nullptr, "R9G9B9E5_SHAREDEXP ALLOW_RENDER_TARGET hr=0x%08lx", static_cast<unsigned long>(hr));
+    if (r4) slot<ReleaseFn>(r4, kRelease)(r4);
+
     VirtualFree(mem, 0, MEM_RELEASE);
     slot<ReleaseFn>(dev, kRelease)(dev);
 

@@ -167,11 +167,35 @@ inline DXGI_FORMAT bx_host_format(DXGI_FORMAT format, const char* where) {
     return bx_host_format(format);
 }
 
+/* True when a resource uses an Xbox-renderable format that PC D3D12 forbids as a render target
+ * (D3D11.3 19.1.4: R9G9B9E5_SHAREDEXP is read-only on PC). Backed with R11G11B10_FLOAT (same
+ * 32-bit texel size, unsigned HDR float, full RTV/SRV/UAV support). */
+constexpr bool bx_is_xbox_rt_format(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags) {
+    return format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+}
+
+/* Rewrites a render-target format (RTVFormats in a PSO, or an RTV view) that PC D3D12 forbids. */
+constexpr DXGI_FORMAT bx_host_rt_format(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ? DXGI_FORMAT_R11G11B10_FLOAT : bx_host_format(format);
+}
+
+/* When a view names R9G9B9E5_SHAREDEXP on a host resource promoted to R11G11B10_FLOAT, match the
+ * host resource's format so SRV/UAV/RTV creation succeeds. */
+template <typename ViewDesc>
+const ViewDesc* bx_match_host_rt_view(ID3D12Resource* host_resource, const ViewDesc* in, ViewDesc& scratch) {
+    if (!in || in->Format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP) return in;
+    if (host_resource && host_resource->GetDesc().Format != DXGI_FORMAT_R11G11B10_FLOAT) return in;
+    scratch = *in;
+    scratch.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    return &scratch;
+}
+
 /* True when a resource description (D3D12_RESOURCE_DESC or D3D12_RESOURCE_DESC1) has a console
  * format, layout or resource flag. */
 template <typename Desc>
 constexpr bool bx_resource_desc_is_xbox(const Desc& desc) {
-    return bx_is_console_only_format(desc.Format) || bx_host_layout(desc.Dimension, desc.Layout) != desc.Layout ||
+    return bx_is_console_only_format(desc.Format) || bx_is_xbox_rt_format(desc.Format, desc.Flags) ||
+           bx_host_layout(desc.Dimension, desc.Layout) != desc.Layout ||
            bx_host_resource_flags(desc.Flags) != desc.Flags;
 }
 
@@ -181,6 +205,9 @@ void bx_make_host_resource_desc(Desc& desc, const char* where) {
     if (bx_is_console_only_format(desc.Format)) {
         bx_note_console_format(desc.Format, where);
         desc.Format = bx_host_resource_format(desc.Format);
+    } else if (bx_is_xbox_rt_format(desc.Format, desc.Flags)) {
+        bx_note_console_format(desc.Format, where);
+        desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     }
     const D3D12_TEXTURE_LAYOUT layout = bx_host_layout(desc.Dimension, desc.Layout);
     bx_note_xbox_bits(BxXboxField::Layout, desc.Layout, layout, where);

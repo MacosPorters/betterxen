@@ -163,6 +163,8 @@ void bx_xbox_create_host_uav(ID3D12Device* device, ID3D12Resource* host, ID3D12R
         if (mark_handle && desc) bx_console_mark_uav(mark_handle, nullptr, nullptr, desc);
         return;
     }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC matched{};
+    desc = bx_match_host_rt_view(host, desc, matched);
     device->CreateUnorderedAccessView(host, counter, desc, host_dest);
     // Translated shaders find the view through its marker (console_descriptors.cpp), with the host
     // resource and description the view was made with.
@@ -346,6 +348,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_shader_resource_view(void* self, ID
         host_resource = bx_xbox_buffer_for_view(bx_xbox_host<ID3D12Device>(self), host_resource, block ? 0 : e, &biased.Buffer.FirstElement);
         host_desc = &biased;
     }
+    D3D12_SHADER_RESOURCE_VIEW_DESC matched{};
+    host_desc = bx_match_host_rt_view(host_resource, host_desc, matched);
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     bx_console_mark_srv(dest.ptr, host_resource, host_desc);
 }
@@ -373,6 +377,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_render_target_view(void* self, ID3D
     BxHostFormat<D3D12_RENDER_TARGET_VIEW_DESC> host;
     ID3D12Resource* host_resource = bx_xbox_unwrap_as<ID3D12Resource>(resource);
     const D3D12_RENDER_TARGET_VIEW_DESC* host_desc = host.of(desc, "CreateRenderTargetView");
+    D3D12_RENDER_TARGET_VIEW_DESC matched{};
+    host_desc = bx_match_host_rt_view(host_resource, host_desc, matched);
     bx_xbox_host<ID3D12Device>(self)->CreateRenderTargetView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     bx_xbox_note_target_view(bx_xbox_host_cpu_handle(dest).ptr, host_resource);
     bx_console_rtv_created(bx_xbox_host_cpu_handle(dest).ptr, view_format(host_resource, host_desc ? host_desc->Format : DXGI_FORMAT_UNKNOWN));

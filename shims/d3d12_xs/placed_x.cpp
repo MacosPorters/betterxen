@@ -502,6 +502,9 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
     if (bx_is_console_only_format(desc.Format)) {
         bx_note_console_format(desc.Format, "CreatePlacedResourceX");
         host_desc.Format = bx_host_resource_format(desc.Format);
+    } else if (bx_is_xbox_rt_format(host_desc.Format, host_desc.Flags)) {
+        bx_note_console_format(host_desc.Format, method);
+        host_desc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
     }
     if (host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         (host_desc.SampleDesc.Count != 1 || host_desc.SampleDesc.Quality != 0)) {
@@ -1520,6 +1523,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_raw_srv_x(void* self, const 
         biased.Buffer.FirstElement = first;
         host_desc = &biased;
     }
+    D3D12_SHADER_RESOURCE_VIEW_DESC matched{};
+    host_desc = bx_match_host_rt_view(resource, host_desc, matched);
     device->CreateShaderResourceView(resource, host_desc, bx_xbox_host_cpu_handle(dest));
     // "Raw" is a view of placed memory without a resource object, a texture as often as a buffer:
     // the target build makes the views of its menu textures this way, once per frame, and copies
@@ -1612,6 +1617,8 @@ void STDMETHODCALLTYPE bx_xbox_device_create_placed_srv_x(void* self, ID3D12Reso
                                                 &biased.Buffer.FirstElement);
         host_desc = &biased;
     }
+    D3D12_SHADER_RESOURCE_VIEW_DESC matched{};
+    host_desc = bx_match_host_rt_view(host_resource, host_desc, matched);
     bx_xbox_host<ID3D12Device>(self)->CreateShaderResourceView(host_resource, host_desc, bx_xbox_host_cpu_handle(dest));
     // Translated draws find the view through its marker, as for CreateShaderResourceView (#745).
     bx_console_mark_srv(dest.ptr, host_resource, host_desc);
