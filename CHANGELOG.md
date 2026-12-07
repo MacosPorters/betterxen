@@ -152,6 +152,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **Translated console shaders support `s_waitcnt_vscnt` (and split wait counters), `v_alignbit_b32`, packed f16 ops (`v_pk_{add,mul,min,max,fma}_f16`), and directly indexed descriptor heaps (`USE HEAPS`) in compute and mesh shaders.**
 - **Translated compute dispatches accept buffer SRVs and buffer UAVs at `USE CB` entries (#886).** `bx_console_dispatch_bound` and `resolve()` now accept buffer SRVs (including explicit null buffer SRVs) and buffer UAVs for `USE CB` bindings, creating a host CBV over the buffer range (or a null CBV) instead of skipping the dispatch.
 - **Translated console shaders support code-relative `s_getpc_b64` inline constants in VS/PS, wave32 `v_readlane_b32`, `v_ffbh_i32`, and pixel-shader `image_get_lod`.**
 - **Depth-stencil resources strip `ALLOW_UNORDERED_ACCESS` for PC D3D12 hosts.** Xbox allows combining `ALLOW_DEPTH_STENCIL` and `ALLOW_UNORDERED_ACCESS`, which PC D3D12 and Mullion `v0.5` reject with `E_INVALIDARG`. `bx_host_resource_flags` now clears `ALLOW_UNORDERED_ACCESS` whenever `ALLOW_DEPTH_STENCIL` is set (matching `CreateUnorderedAccessView`, which already nulls UAVs on depth-stencil textures).

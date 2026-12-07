@@ -400,11 +400,20 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
     ),
+    (
+        "v_alignbit_b32",
+        "((({c} & 31u) == 0u) ? ({b}) : (({a} << (32u - ({c} & 31u))) | ({b} >> ({c} & 31u))))",
+    ),
 ];
 
 /// Instructions with no HLSL counterpart (scheduling, waits, helper-lane bookkeeping).
 const IGNORED: &[&str] = &[
     "s_waitcnt",
+    "s_waitcnt_vscnt",
+    "s_waitcnt_vmcnt",
+    "s_waitcnt_lgkmcnt",
+    "s_waitcnt_expcnt",
+    "s_waitcnt_depctr",
     "s_clause",
     "s_inst_prefetch",
     "s_setprio",
@@ -2630,11 +2639,12 @@ impl Translator {
                         "descriptor load from '{base}': root value {d} belongs to root parameter {param}, which is not a table"
                     )),
                     None => {
-                        let heap = if self.stage == Stage::Pixel {
-                            layout.direct_heap(d)
-                        } else {
-                            None
-                        };
+                        let heap =
+                            if matches!(self.stage, Stage::Pixel | Stage::Compute | Stage::Mesh) {
+                                layout.direct_heap(d)
+                            } else {
+                                None
+                            };
                         heap.map(TableRef::Heap).ok_or_else(|| Unsupported(format!(
                             "descriptor load from '{base}': root value {d} is beyond the root signature"
                         )))
@@ -4092,6 +4102,9 @@ impl Translator {
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16" => {
+                self.pk_f16(inst, name)?
+            }
             _ if name.starts_with("image_sample") => self.image_sample(inst)?,
             "image_load" | "image_load_mip" => self.image_load(inst)?,
             "image_store" | "image_store_mip" => self.image_store(inst)?,
@@ -4849,6 +4862,58 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             Some(true) => self.emit(format!("{d} = ({d} & 0xffffu) | (f32tof16({mad}) << 16);")),
             Some(false) => self.emit(format!("{d} = ({d} & 0xffff0000u) | f32tof16({mad});")),
         }
+        Ok(())
+    }
+
+    /// Packed 2xf16 VOP3P instructions (`v_pk_{add,mul,min,max,fma}_f16`): `op_sel` picks the
+    /// low/high half for the low output lane, `op_sel_hi` for the high output lane; `neg`/`neg_hi`
+    /// negate the respective lanes; `clamp` saturates both lanes before packing.
+    fn pk_f16(&mut self, inst: &Inst, name: &str) -> Result<(), Unsupported> {
+        let arity = if name == "v_pk_fma_f16" { 3 } else { 2 };
+        let mut lo_srcs = Vec::with_capacity(arity);
+        let mut hi_srcs = Vec::with_capacity(arity);
+        for i in 0..arity {
+            let op = &inst.ops[inst.first_src + i];
+            let e = self.src(&op.clone(), false, false)?;
+            let pick = |high: bool, neg: bool| -> String {
+                let mut f = if high {
+                    format!("f16tof32(({e} >> 16) & 0xffffu)")
+                } else {
+                    format!("f16tof32({e} & 0xffffu)")
+                };
+                if neg {
+                    f = format!("(-{f})");
+                }
+                f
+            };
+            lo_srcs.push(pick(
+                inst.mods.op_sel & (1 << i) != 0,
+                inst.mods.neg & (1 << i) != 0,
+            ));
+            hi_srcs.push(pick(
+                inst.mods.op_sel_hi & (1 << i) != 0,
+                inst.mods.neg_hi & (1 << i) != 0,
+            ));
+        }
+        let combine = |s: &[String]| -> String {
+            let expr = match name {
+                "v_pk_add_f16" => format!("({} + {})", s[0], s[1]),
+                "v_pk_mul_f16" => format!("({} * {})", s[0], s[1]),
+                "v_pk_min_f16" => format!("min({}, {})", s[0], s[1]),
+                "v_pk_max_f16" => format!("max({}, {})", s[0], s[1]),
+                "v_pk_fma_f16" => format!("mad({}, {}, {})", s[0], s[1], s[2]),
+                _ => unreachable!(),
+            };
+            if inst.mods.clamp {
+                format!("saturate({expr})")
+            } else {
+                expr
+            }
+        };
+        let lo = combine(&lo_srcs);
+        let hi = combine(&hi_srcs);
+        let d = self.dst(&inst.ops[0])?;
+        self.emit(format!("{d} = f32tof16({lo}) | (f32tof16({hi}) << 16);"));
         Ok(())
     }
 
@@ -6408,6 +6473,9 @@ pub(crate) fn translate_compute_with_code(
     }
     for param in ct.root_uses() {
         layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    if ct.heap_loads != 0 {
+        layout.push_str("USE HEAPS\n");
     }
     Ok(ComputeTranslation {
         cs_hlsl,
