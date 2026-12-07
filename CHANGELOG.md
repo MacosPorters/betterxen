@@ -152,6 +152,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **Placed 2D textures sanitize unsupported `SampleDesc` counts and quality levels against host support.** `CreatePlacedResourceX` / `CreatePlacedResourceX1` queries `D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS` for non-default `SampleDesc` values, clamping unsupported sample counts (for example on `R9G9B9E5_SHAREDEXP`) to `(1, 0)` and clearing out-of-range Xbox quality levels to `0` instead of failing with `E_INVALIDARG`.
 - **Console graphics and mesh pipelines sanitize unsupported conservative rasterization and forced sample counts.** `d3d12_xs` checks the host device's `ConservativeRasterizationTier` and multisample support before creating host pipelines, clearing unsupported `ConservativeRaster` or `ForcedSampleCount` values (with a single `ForcedSampleCount = 0` retry on `E_INVALIDARG` in translated pipelines) and logging rasterizer fields on refusal.
 - **Console compute shaders can read inline constants through validated code-relative scalar loads.** The existing mesh shader relocation and bounds checks now also apply to compute shader blobs.
 - **Translated compute dispatches recognize explicit null shader-resource views.** A null view carries its description through title-side descriptor copies, so the shader reads zero instead of the shim skipping the dispatch.

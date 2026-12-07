@@ -503,6 +503,42 @@ HRESULT make_shadow(ID3D12Device* device, uint64_t title_va, const D3D12_RESOURC
         bx_note_console_format(desc.Format, "CreatePlacedResourceX");
         host_desc.Format = bx_host_resource_format(desc.Format);
     }
+    if (host_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        (host_desc.SampleDesc.Count != 1 || host_desc.SampleDesc.Quality != 0)) {
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS msaa{
+            host_desc.Format, host_desc.SampleDesc.Count, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
+        const bool ok =
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &msaa, sizeof(msaa))) &&
+            msaa.NumQualityLevels > 0;
+        if (!ok) {
+            static std::atomic<uint64_t> clamped{0};
+            uint64_t n = 0;
+            if (sampled(clamped, &n)) {
+                char detail[200];
+                std::snprintf(detail, sizeof(detail),
+                              "%s format=%d SampleDesc=(%u,%u) unsupported by host; clamping to (1,0); total=%llu",
+                              method, static_cast<int>(host_desc.Format), host_desc.SampleDesc.Count,
+                              host_desc.SampleDesc.Quality, static_cast<unsigned long long>(n));
+                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "placed_x_sample_desc", detail);
+            }
+            host_desc.SampleDesc.Count = 1;
+            host_desc.SampleDesc.Quality = 0;
+        } else if (host_desc.SampleDesc.Quality >= msaa.NumQualityLevels &&
+                   host_desc.SampleDesc.Quality != DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN &&
+                   host_desc.SampleDesc.Quality != DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN) {
+            static std::atomic<uint64_t> cleared{0};
+            uint64_t n = 0;
+            if (sampled(cleared, &n)) {
+                char detail[200];
+                std::snprintf(detail, sizeof(detail),
+                              "%s format=%d SampleDesc=(%u,%u) quality >= %u; clearing quality to 0; total=%llu",
+                              method, static_cast<int>(host_desc.Format), host_desc.SampleDesc.Count,
+                              host_desc.SampleDesc.Quality, msaa.NumQualityLevels, static_cast<unsigned long long>(n));
+                bx_log_emit(BX_LOG_WARN, "d3d12_xs", "placed_x_sample_desc", detail);
+            }
+            host_desc.SampleDesc.Quality = 0;
+        }
+    }
     // A texture the GPU never writes gets its contents from title memory, uploaded into it by the
     // shim (bx_xbox_texture_contents). Simultaneous access lets that copy promote the texture from
     // COMMON without barriers of the shim's own against the states the title's barriers name.
