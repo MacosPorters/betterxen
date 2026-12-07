@@ -103,6 +103,16 @@ int main() {
     CHECK(SUCCEEDED(hr) && r4 != nullptr, "R9G9B9E5_SHAREDEXP ALLOW_RENDER_TARGET hr=0x%08lx", static_cast<unsigned long>(hr));
     if (r4) slot<ReleaseFn>(r4, kRelease)(r4);
 
+    // 5. R16_TYPELESS with ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS: Xbox allows both, PC D3D12 forbids UAV on depth.
+    D3D12_RESOURCE_DESC d5 = d1;
+    d5.Format = DXGI_FORMAT_R16_TYPELESS;
+    d5.SampleDesc = {1, 0};
+    d5.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    void* r5 = nullptr;
+    hr = placed(dev, reinterpret_cast<uint64_t>(mem), &d5, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), &r5);
+    CHECK(SUCCEEDED(hr) && r5 != nullptr, "R16_TYPELESS ALLOW_DEPTH_STENCIL|ALLOW_UAV hr=0x%08lx", static_cast<unsigned long>(hr));
+    if (r5) slot<ReleaseFn>(r5, kRelease)(r5);
+
     VirtualFree(mem, 0, MEM_RELEASE);
     slot<ReleaseFn>(dev, kRelease)(dev);
 
