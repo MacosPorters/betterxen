@@ -509,6 +509,7 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "HS", desc->HS, admitted.HS);
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "GS", desc->GS, admitted.GS);
     admitted.PrimitiveTopologyType = host_topology_type(desc->PrimitiveTopologyType);
+    bx_host_rasterizer(device, admitted.RasterizerState, "CreateGraphicsPipelineState");
     for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_format(f, "CreateGraphicsPipelineState");
     admitted.DSVFormat = bx_host_format(admitted.DSVFormat, "CreateGraphicsPipelineState");
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
@@ -559,6 +560,13 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
     }
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host vertex input, when it had console formats
     host_stream_formats(stream, elements);
+    const size_t rast_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER);
+    if (rast_at != SIZE_MAX) {
+        D3D12_RASTERIZER_DESC rast{};
+        std::memcpy(&rast, &stream[rast_at], sizeof(rast));
+        bx_host_rasterizer(device, rast, "CreatePipelineState");
+        std::memcpy(&stream[rast_at], &rast, sizeof(rast));
+    }
     // copy_stream renumbered the stream for the host and may have dropped Xbox-only records.
     const D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     // The shader gate refused a stage: console code. The pair is kept for its first draw.

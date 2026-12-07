@@ -1230,6 +1230,49 @@ ID3D12PipelineState* bx_console_pipeline_for_dispatch(BxConsolePipeline* p, std:
     return p->host_compute;
 }
 
+void bx_host_rasterizer(ID3D12Device* device, D3D12_RASTERIZER_DESC& rasterizer, const char* where) {
+    if (!device) return;
+    if (rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts{};
+        const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+        if (FAILED(hr) || opts.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED ||
+            rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON ||
+            rasterizer.FillMode != D3D12_FILL_MODE_SOLID) {
+            static std::atomic<uint64_t> cleared_cons{0};
+            uint64_t total = 0;
+            if (sampled(cleared_cons, &total)) {
+                log(BX_LOG_WARN, "console_rasterizer",
+                    "%s: host does not support conservative rasterization (mode=%u, fill=%u, tier=%u); clearing to OFF; total=%llu",
+                    where ? where : "pipeline", static_cast<unsigned>(rasterizer.ConservativeRaster),
+                    static_cast<unsigned>(rasterizer.FillMode), static_cast<unsigned>(opts.ConservativeRasterizationTier),
+                    static_cast<unsigned long long>(total));
+            }
+            rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        }
+    }
+    if (rasterizer.ForcedSampleCount > 1) {
+        const bool valid_d3d = rasterizer.ForcedSampleCount == 4 || rasterizer.ForcedSampleCount == 8 ||
+                               rasterizer.ForcedSampleCount == 16;
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS msaa{
+            DXGI_FORMAT_R8G8B8A8_UNORM, rasterizer.ForcedSampleCount, D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, 0};
+        const bool supported =
+            valid_d3d &&
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &msaa, sizeof(msaa))) &&
+            msaa.NumQualityLevels > 0;
+        if (!supported) {
+            static std::atomic<uint64_t> cleared_forced{0};
+            uint64_t total = 0;
+            if (sampled(cleared_forced, &total)) {
+                log(BX_LOG_WARN, "console_rasterizer",
+                    "%s: host does not support ForcedSampleCount=%u; clearing to 0; total=%llu",
+                    where ? where : "pipeline", static_cast<unsigned>(rasterizer.ForcedSampleCount),
+                    static_cast<unsigned long long>(total));
+            }
+            rasterizer.ForcedSampleCount = 0;
+        }
+    }
+}
+
 ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12GraphicsCommandList* list) {
     if (!p || p->is_compute) return nullptr;
     Targets bound;
@@ -1266,13 +1309,40 @@ ID3D12PipelineState* bx_console_pipeline_for_draw(BxConsolePipeline* p, ID3D12Gr
         std::memcpy(&stream[p->rt_at], &actual, sizeof(actual));
     }
     if (bound.known && p->ds_at != SIZE_MAX) std::memcpy(&stream[p->ds_at], &bound.dsv, sizeof(bound.dsv));
+    const size_t rast_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER);
+    D3D12_RASTERIZER_DESC rast{};
+    if (rast_at != SIZE_MAX) {
+        std::memcpy(&rast, &stream[rast_at], sizeof(rast));
+        bx_host_rasterizer(p->device, rast, "console_pipeline");
+        std::memcpy(&stream[rast_at], &rast, sizeof(rast));
+    }
     const D3D12_PIPELINE_STATE_STREAM_DESC desc{stream.size(), stream.data()};
     ID3D12PipelineState* host = nullptr;
-    const HRESULT hr = p->device->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&host));
+    HRESULT hr = p->device->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&host));
+    if (hr == E_INVALIDARG && rast_at != SIZE_MAX && rast.ForcedSampleCount > 1) {
+        const UINT orig_forced = rast.ForcedSampleCount;
+        rast.ForcedSampleCount = 0;
+        std::memcpy(&stream[rast_at], &rast, sizeof(rast));
+        host = nullptr;
+        hr = p->device->CreatePipelineState(&desc, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&host));
+        if (SUCCEEDED(hr)) {
+            static std::atomic<uint64_t> retried_forced{0};
+            uint64_t total = 0;
+            if (sampled(retried_forced, &total)) {
+                log(BX_LOG_WARN, "console_rasterizer",
+                    "pipeline %s for formats %s: retried without ForcedSampleCount=%u; total=%llu", p->key, formats,
+                    static_cast<unsigned>(orig_forced), static_cast<unsigned long long>(total));
+            }
+        }
+    }
     if (FAILED(hr)) {
         host = nullptr;
-        log(BX_LOG_WARN, "console_pipeline", "pipeline %s for formats %s: the host refused the translated pipeline hr=0x%08lx", p->key,
-            formats, static_cast<unsigned long>(hr));
+        log(BX_LOG_WARN, "console_pipeline",
+            "pipeline %s for formats %s: the host refused the translated pipeline hr=0x%08lx "
+            "(mesh=%d ps=%d fill=%u cull=%u forced=%u cons=%u)",
+            p->key, formats, static_cast<unsigned long>(hr), p->is_mesh ? 1 : 0, p->ps_dxil.empty() ? 0 : 1,
+            static_cast<unsigned>(rast.FillMode), static_cast<unsigned>(rast.CullMode),
+            static_cast<unsigned>(rast.ForcedSampleCount), static_cast<unsigned>(rast.ConservativeRaster));
     } else if (!p->is_mesh) {
         bx_xbox_rect_pipeline_created(host, p->elements.data(), static_cast<UINT>(p->elements.size()));
     }
