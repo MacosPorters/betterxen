@@ -580,6 +580,9 @@ void resolve_sampler(ID3D12Device* device, const char* key, const BxConsoleUse& 
     }
 }
 
+enum FormatMiss : uint32_t;
+uint32_t buffer_format_code(const D3D12_UNORDERED_ACCESS_VIEW_DESC& v, FormatMiss* miss);
+
 /* Writes the host view for one table entry a translated draw or dispatch uses. */
 void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
     uint32_t words[8] = {};
@@ -622,8 +625,29 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         device->CreateShaderResourceView(contents, nullptr, host);
         ++g_resolved;
     } else if (ok && wants_uav && view.kind == ViewKind::Uav && !(released && !view.has_uav_desc)) {
-        device->CreateUnorderedAccessView(released ? nullptr : view.resource, released ? nullptr : view.counter,
-                                          view.has_uav_desc ? &view.uav : nullptr, host);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC raw{};
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc = view.has_uav_desc ? &view.uav : nullptr;
+        ID3D12Resource* counter = released ? nullptr : view.counter;
+        // Translated shaders declare table UAV buffers as RWByteAddressBuffer, so a typed buffer
+        // UAV is bound as a raw R32_TYPELESS view covering the same byte range.
+        if (use.kind == BxConsoleUseKind::UavBuf && !released && desc &&
+            desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+            !(desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) && !desc->Buffer.StructureByteStride && !counter) {
+            FormatMiss ignored{};
+            const uint32_t code = buffer_format_code(*desc, &ignored);
+            const uint64_t elem_bytes = (code >> 8) & 255u;
+            const uint64_t start_bytes = desc->Buffer.FirstElement * elem_bytes;
+            if (elem_bytes && (start_bytes & 3u) == 0) {
+                raw = *desc;
+                raw.Format = DXGI_FORMAT_R32_TYPELESS;
+                raw.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                raw.Buffer.FirstElement = start_bytes / 4;
+                raw.Buffer.NumElements = static_cast<UINT>((desc->Buffer.NumElements * elem_bytes + 3) / 4);
+                raw.Buffer.CounterOffsetInBytes = 0;
+                desc = &raw;
+            }
+        }
+        device->CreateUnorderedAccessView(released ? nullptr : view.resource, counter, desc, host);
         ++g_resolved;
     } else if (sampled(g_unmarked, &total)) {
         const char* kind_name = use.kind == BxConsoleUseKind::Cb ? "constant buffer"
@@ -946,6 +970,22 @@ uint32_t buffer_format_code(const D3D12_SHADER_RESOURCE_VIEW_DESC& v, FormatMiss
     return 0;
 }
 
+uint32_t buffer_format_code(const D3D12_UNORDERED_ACCESS_VIEW_DESC& v, FormatMiss* miss) {
+    if (v.ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+        *miss = NotBuffer;
+        return 0;
+    }
+    if ((v.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) || v.Buffer.StructureByteStride) {
+        *miss = RawOrStructured;
+        return 0;
+    }
+    for (const BufferFormat& f : kBufferFormats) {
+        if (f.format == v.Format) return f.kind | (f.components << 4) | (f.integer << 7) | (f.bytes << 8);
+    }
+    *miss = Untranslated;
+    return 0;
+}
+
 std::mutex g_format_log_lock;
 std::unordered_set<uint64_t> g_format_logged;   // (format << 8 | reason) already logged
 
@@ -980,13 +1020,18 @@ void bx_console_set_buffer_formats(ID3D12GraphicsCommandList* list, const std::s
                 std::lock_guard<std::mutex> guard(g_view_lock);
                 if (words[1] != 0 && words[1] < g_views.size()) {
                     const View& view = g_views[words[1]];
-                    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = view.kind == ViewKind::Cbv && view.has_typed ? &view.typed
-                                                                  : view.kind == ViewKind::Srv && view.has_srv_desc ? &view.srv
-                                                                                                                     : nullptr;
-                    why = NoBufferFormat;
-                    if (desc) {
-                        format = desc->Format;
-                        codes[k] = buffer_format_code(*desc, &why);
+                    if (view.kind == ViewKind::Uav && view.has_uav_desc) {
+                        format = view.uav.Format;
+                        codes[k] = buffer_format_code(view.uav, &why);
+                    } else {
+                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc = view.kind == ViewKind::Cbv && view.has_typed ? &view.typed
+                                                                      : view.kind == ViewKind::Srv && view.has_srv_desc ? &view.srv
+                                                                                                                         : nullptr;
+                        why = NoBufferFormat;
+                        if (desc) {
+                            format = desc->Format;
+                            codes[k] = buffer_format_code(*desc, &why);
+                        }
                     }
                 }
             }

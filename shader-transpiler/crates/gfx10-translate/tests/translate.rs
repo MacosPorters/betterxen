@@ -2126,3 +2126,49 @@ fn code_reached_only_by_a_branch_keeps_the_branch_provenance() {
     );
     assert_eq!(err, None);
 }
+
+/// Typed UAV buffer stores (`buffer_store_format_x/xy/xyz/xyzw`) emit `bx_fmtstore` using the
+/// binding's `BXFMT` slot and declare the target as `RWByteAddressBuffer` without a `CB` helper.
+/// Non-table descriptors are refused.
+#[test]
+fn typed_buffer_stores_pack_by_the_format_code() {
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+    };
+    // s_mov_b32 s20, s4; s_mov_b32 s21, 0; s_load_dwordx4 s[12:15], s[20:21], 0x0;
+    // s_waitcnt lgkmcnt(0); v_mov_b32 v4, 0x3f800000; v_mov_b32 v5, 0x3f000000;
+    // v_mov_b32 v6, 0x3e800000; v_mov_b32 v7, 0x3f800000;
+    // buffer_store_format_xyzw v[4:7], v0, s[12:15], 0 idxen; s_endpgm
+    let cs = decode(&words(
+        "be940304 be950380 f408030a fa000000 bf8cc07f 7e0802f2 7e0a02f0 7e0c02ff 3e800000 \
+         7e0e02f2 e01c2000 80030400 bf810000",
+    ))
+    .unwrap();
+    let t = translate_compute_rooted(&cs, [1, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(h.contains("cbuffer BXFMT"), "{h}");
+    assert!(h.contains("RWByteAddressBuffer uavbuf0"), "{h}");
+    assert!(h.contains("void bx_fmtstore0("), "{h}");
+    assert!(!h.contains("bx_fmtload0"), "{h}");
+    assert!(
+        h.contains("bx_fmtstore0(v0, 0u, uint4(v4, v5, v6, v7), 4u);"),
+        "{h}"
+    );
+    assert!(t.layout.contains("USE UAVBUF 0"), "{}", t.layout);
+    assert!(t.layout.contains("USE FMT 0 0"), "{}", t.layout);
+
+    // Non-table descriptor (s[12:15] never loaded from a descriptor table) must be refused.
+    let bad = decode(&words("e01c0000 80030400 bf810000")).unwrap();
+    let err = translate_compute_rooted(&bad, [1, 1, 1], Some(&root)).unwrap_err();
+    assert!(
+        err.0
+            .contains("only descriptor-table UAV buffers have a format code"),
+        "{err}"
+    );
+}
