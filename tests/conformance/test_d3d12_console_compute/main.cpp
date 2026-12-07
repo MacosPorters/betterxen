@@ -55,6 +55,7 @@ namespace {
 
 constexpr int kRelease = 2;
 constexpr int kDevCreateCommandAllocator = 9, kDevCreateDescriptorHeap = 14, kDevCreateRootSignature = 16;
+constexpr int kDevCreateShaderResourceView = 18;
 constexpr int kDevCreateUnorderedAccessView = 19, kDevCopyDescriptorsSimple = 24, kDevCreateCommittedResource = 27;
 constexpr int kDevCreateFence = 36, kDevCreateCommandQueueX = 48, kDevCreateComputePipelineStateX = 62;
 constexpr int kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
@@ -140,6 +141,8 @@ using CreateFenceFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLA
 using CreateHeapFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
 using HeapStartFn = D3D12_CPU_DESCRIPTOR_HANDLE(STDMETHODCALLTYPE*)(void*);
 using CreateRootFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
+using CreateSrvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_SHADER_RESOURCE_VIEW_DESC*,
+                                              D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateUavFn = void(STDMETHODCALLTYPE*)(void*, void*, void*, const D3D12_UNORDERED_ACCESS_VIEW_DESC*,
                                              D3D12_CPU_DESCRIPTOR_HANDLE);
 using CopySimpleFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1142,6 +1145,41 @@ int main() {
             }
             CHECK(floats && wrong8 == 0, "Case 8b: image_load read 8x8 texels from UAV-bound RWTexture2D (%u wrong)",
                   wrong8);
+
+            if (raw8) slot<UnmapFn>(rb8, 9)(rb8, 0, &empty_range);
+            raw8 = nullptr;
+
+            // 8c. Copy an explicit null SRV through title memory. The dispatch must replace the
+            // gradient left by 8b with zeros. Skipping it leaves that gradient intact.
+            D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+            null_srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            null_srv.Texture2D.MipLevels = 1;
+            const auto null_source = heap_start.ptr + 7 * 32;
+            const auto null_slot = heap_start.ptr + 6 * 32;
+            slot<CreateSrvFn>(dev, kDevCreateShaderResourceView)(dev, nullptr, &null_srv, {null_source});
+            std::memcpy(reinterpret_cast<void*>(null_slot), reinterpret_cast<const void*>(null_source), 32);
+
+            slot<ResetAllocFn>(allocator, 8)(allocator);
+            slot<ResetListFn>(list, kListReset)(list, allocator, nullptr);
+            transition(list, buf8, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, heaps8);
+            slot<SetObjectFn>(list, kListSetComputeRootSignature)(list, root8);
+            slot<SetTableFn>(list, kListSetComputeRootDescriptorTable)(list, 0, {null_slot});
+            slot<SetRootVaFn>(list, kListSetComputeRootUnorderedAccessView)(list, 1, buf8_va);
+            slot<SetObjectFn>(list, kListSetPipelineState)(list, pso8);
+            slot<DispatchFn>(list, kListDispatch)(list, 1, 1, 1);
+            uav_barrier(list, buf8);
+            transition(list, buf8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            slot<CopyBufferFn>(list, kListCopyBufferRegion)(list, rb8, 0, buf8, 0, kBufBytes);
+            CHECK(execute_and_wait(queue, list, fence, fence_val), "Case 8c copied null SRV dispatch completed");
+            slot<MapFn>(rb8, kResMap)(rb8, 0, &all8, &raw8);
+            const auto* null_pixels = static_cast<const uint32_t*>(raw8);
+            bool read_null = null_pixels != nullptr;
+            for (size_t i = 0; read_null && i < 64 * 4; ++i) read_null = null_pixels[i] == 0;
+            CHECK(read_null, "Case 8c: null texture reads replaced the previous output with zeros");
+            if (raw8) slot<UnmapFn>(rb8, 9)(rb8, 0, &empty_range);
 
             slot<ReleaseFn>(rb8, kRelease)(rb8);
             slot<ReleaseFn>(buf8, kRelease)(buf8);

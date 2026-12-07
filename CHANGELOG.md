@@ -145,6 +145,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **Translated compute dispatches recognize explicit null shader-resource views.** A null view carries its description through title-side descriptor copies, so the shader reads zero instead of the shim skipping the dispatch.
 - **Mesh pipelines bind the typed-buffer formats used by their shaders.** The mesh and pixel stages use one shared slot order for their format constants. A linked draw checks that two differently formatted buffers reach the correct stages and verifies the pixels passed through PresentX.
 - Translate mesh shaders that use packed half-floats, carry and borrow masks, 64-bit comparisons, clip-distance exports, or embedded constants. Mesh pipelines emit only the interpolants the linked pixel shader reads.
 - **Host memory for title memory (#782): committed buffers are shared, mapped buffer copies are synced by changed pages, and texture memory goes when the title frees its memory.**
