@@ -355,7 +355,7 @@ int main() {
     }
     CHECK(hr == S_OK && pipeline, "CreatePipelineState(console MS + PS) hr=0x%08lx", static_cast<unsigned long>(hr));
 
-    // Two valid GPU argument records followed by truncated, unaligned and unmapped addresses.
+    // Two valid GPU argument records followed by truncated, unaligned and overflowing addresses.
     D3D12_HEAP_PROPERTIES default_heap{}, readback_heap{};
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
@@ -437,7 +437,7 @@ int main() {
     const auto va = slot<GetGpuVaFn>(args, kResGetGpuVirtualAddress)(args);
     CHECK(va != 0, "GPU argument buffer has a title address");
     if (!va) return 1;
-    const UINT64 addresses[kTargets] = {va + record_size, va, va + 2 * record_size - sizeof(UINT), va + 1, 0x10000};
+    const UINT64 addresses[kTargets] = {va + record_size, va, va + 2 * record_size - sizeof(UINT), va + 1, UINT64_MAX - 3};
 
     // Console descriptor handles are addresses; an RTV descriptor is 112 bytes there.
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[kTargets];
@@ -486,7 +486,7 @@ int main() {
     CloseHandle(done);
 
     const UINT drawn_groups[kTargets] = {3, 0, 0, 0, 0};
-    const char* what[kTargets] = {"GPU-written X", "zero X", "truncated record", "unaligned record", "unmapped record"};
+    const char* what[kTargets] = {"GPU-written X", "zero X", "truncated record", "unaligned record", "overflowing record"};
     for (int i = 0; i < kTargets; ++i) {
         void* result = nullptr;
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
