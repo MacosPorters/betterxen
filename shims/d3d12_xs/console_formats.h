@@ -110,7 +110,11 @@ constexpr D3D12_TEXTURE_LAYOUT bx_host_layout(D3D12_RESOURCE_DIMENSION dimension
     return dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : D3D12_TEXTURE_LAYOUT_UNKNOWN;
 }
 constexpr D3D12_RESOURCE_FLAGS bx_host_resource_flags(D3D12_RESOURCE_FLAGS flags) {
-    return static_cast<D3D12_RESOURCE_FLAGS>(static_cast<UINT>(flags) & kBxPcResourceFlags);
+    UINT host = static_cast<UINT>(flags) & kBxPcResourceFlags;
+    // PC D3D12 forbids combining ALLOW_DEPTH_STENCIL with ALLOW_UNORDERED_ACCESS (and Metal cannot
+    // bind a depth-stencil texture as a UAV; console_formats.cpp already nulls UAVs on depth textures).
+    if (host & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) host &= ~static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    return static_cast<D3D12_RESOURCE_FLAGS>(host);
 }
 constexpr D3D12_HEAP_FLAGS bx_host_heap_flags(D3D12_HEAP_FLAGS flags) {
     return static_cast<D3D12_HEAP_FLAGS>(static_cast<UINT>(flags) & ~kBxXboxHeapFlags);
