@@ -63,12 +63,15 @@ pub fn translate_mesh_blobs_rooted(
     mt.ms_clip_distances = container::mesh_clip_distances(ms);
     mt.shader_code = shader_code::ShaderCode::inspect(&ms_words, &msi)?;
     mt.run(&msi)?;
-    let psi = if ps.is_empty() {
-        None
+    let (psi, ps_code) = if ps.is_empty() {
+        (None, shader_code::ShaderCode::default())
     } else {
-        Some(decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?)
+        let ps_words = words(ps, "PS")?;
+        let insts = decode(&ps_words).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
+        let code = shader_code::ShaderCode::inspect(&ps_words, &insts)?;
+        (Some(insts), code)
     };
-    translate::finish_mesh_pair(&mut mt, psi.as_deref(), root)
+    translate::finish_mesh_pair(&mut mt, psi.as_deref(), ps_code, root)
 }
 
 /// Decodes and translates a compute shader blob (console `DXBC` container with `PSV0` and
@@ -92,9 +95,13 @@ pub fn translate_blobs(vs: &[u8], ps: &[u8]) -> Result<Translation, Unsupported>
     let words = |blob: &[u8], what: &str| {
         container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
     };
-    let vs = decode(&words(vs, "VS")?).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
-    let ps = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
-    translate_pair(&vs, &ps)
+    let vs_words = words(vs, "VS")?;
+    let ps_words = words(ps, "PS")?;
+    let vs = decode(&vs_words).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
+    let ps = decode(&ps_words).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
+    let vs_code = shader_code::ShaderCode::inspect(&vs_words, &vs)?;
+    let ps_code = shader_code::ShaderCode::inspect(&ps_words, &ps)?;
+    translate::translate_pair_with_code(&vs, &ps, None, vs_code, ps_code)
 }
 
 /// As `translate_blobs`, given the layout of the pipeline's root signature.
@@ -106,7 +113,11 @@ pub fn translate_blobs_rooted(
     let words = |blob: &[u8], what: &str| {
         container::code_words(blob).map_err(|e| Unsupported(format!("{what}: {e}")))
     };
-    let vs = decode(&words(vs, "VS")?).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
-    let ps = decode(&words(ps, "PS")?).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
-    translate_pair_rooted(&vs, &ps, Some(root))
+    let vs_words = words(vs, "VS")?;
+    let ps_words = words(ps, "PS")?;
+    let vs = decode(&vs_words).map_err(|e| Unsupported(format!("VS decode: {e}")))?;
+    let ps = decode(&ps_words).map_err(|e| Unsupported(format!("PS decode: {e}")))?;
+    let vs_code = shader_code::ShaderCode::inspect(&vs_words, &vs)?;
+    let ps_code = shader_code::ShaderCode::inspect(&ps_words, &ps)?;
+    translate::translate_pair_with_code(&vs, &ps, Some(root), vs_code, ps_code)
 }

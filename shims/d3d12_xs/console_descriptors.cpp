@@ -581,7 +581,54 @@ void resolve_sampler(ID3D12Device* device, const char* key, const BxConsoleUse& 
 }
 
 enum FormatMiss : uint32_t;
+uint32_t buffer_format_code(const D3D12_SHADER_RESOURCE_VIEW_DESC& v, FormatMiss* miss);
 uint32_t buffer_format_code(const D3D12_UNORDERED_ACCESS_VIEW_DESC& v, FormatMiss* miss);
+
+/* True when a descriptor entry holds a buffer view that a translated shader's `USE CB` binding can
+   read: an explicit CBV, a buffer SRV (including an explicit null buffer SRV), or a buffer UAV. */
+bool is_buffer_view_for_cb(const View& view) {
+    if (view.kind == ViewKind::Cbv) return true;
+    if (view.kind == ViewKind::Srv && view.has_srv_desc && view.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) return true;
+    if (view.kind == ViewKind::Uav && view.has_uav_desc && view.uav.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) return true;
+    return false;
+}
+
+/* Builds a host CBV covering a buffer SRV or buffer UAV (or a null CBV when the view has no live
+   resource). */
+D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_for_buffer_view(const View& view, bool released) {
+    if (released || !view.resource) return D3D12_CONSTANT_BUFFER_VIEW_DESC{0, 0};
+    const D3D12_GPU_VIRTUAL_ADDRESS base = view.resource->GetGPUVirtualAddress();
+    if (!base) return D3D12_CONSTANT_BUFFER_VIEW_DESC{0, 0};
+    UINT64 first = 0;
+    UINT num = 0;
+    UINT stride = 0;
+    bool raw = false;
+    if (view.kind == ViewKind::Srv) {
+        first = view.srv.Buffer.FirstElement;
+        num = view.srv.Buffer.NumElements;
+        stride = view.srv.Buffer.StructureByteStride;
+        raw = (view.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+    } else {
+        first = view.uav.Buffer.FirstElement;
+        num = view.uav.Buffer.NumElements;
+        stride = view.uav.Buffer.StructureByteStride;
+        raw = (view.uav.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+    }
+    FormatMiss ignored{};
+    const uint32_t code =
+        view.kind == ViewKind::Srv ? buffer_format_code(view.srv, &ignored) : buffer_format_code(view.uav, &ignored);
+    UINT elem = raw ? 4 : stride ? stride : ((code >> 8) & 255u);
+    if (!elem) elem = 4;
+    const uint64_t offset = first * static_cast<uint64_t>(elem);
+    const uint64_t raw_bytes = static_cast<uint64_t>(num) * static_cast<uint64_t>(elem);
+    const uint64_t addr = base + offset;
+    const uint64_t aligned_addr = addr & ~255ull;
+    const uint64_t pad = addr - aligned_addr;
+    uint64_t size = (raw_bytes + pad + 255ull) & ~255ull;
+    if (size < 256ull) size = 256ull;
+    if (size > 65536ull) size = 65536ull;
+    return D3D12_CONSTANT_BUFFER_VIEW_DESC{aligned_addr, static_cast<UINT>(size)};
+}
 
 /* Writes the host view for one table entry a translated draw or dispatch uses. */
 void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uint64_t entry, BxTextureUploads* uploads) {
@@ -613,6 +660,10 @@ void resolve(ID3D12Device* device, const char* key, const BxConsoleUse& use, uin
         } else {
             device->CreateConstantBufferView(view.cbv.BufferLocation ? &view.cbv : nullptr, host);
         }
+        ++g_resolved;
+    } else if (ok && use.kind == BxConsoleUseKind::Cb && is_buffer_view_for_cb(view)) {
+        const D3D12_CONSTANT_BUFFER_VIEW_DESC cbv = cbv_for_buffer_view(view, released);
+        device->CreateConstantBufferView(cbv.BufferLocation ? &cbv : nullptr, host);
         ++g_resolved;
     } else if (ok && use.kind == BxConsoleUseKind::Tex && view.kind == ViewKind::Srv && !(released && !view.has_srv_desc)) {
         // A texture placed in title memory is read through a copy of its contents (#745).
@@ -879,13 +930,18 @@ bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::share
         std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
         bool marked = words[0] == kMarkerMagic && words[2] == ~words[1];
         ViewKind kind = ViewKind::Cbv;
+        bool cb_compatible = false;
         if (marked) {
             std::lock_guard<std::mutex> guard(g_view_lock);
             marked = words[1] != 0 && words[1] < g_views.size();
-            if (marked) kind = g_views[words[1]].kind;
+            if (marked) {
+                const View& v = g_views[words[1]];
+                kind = v.kind;
+                cb_compatible = is_buffer_view_for_cb(v);
+            }
         }
         const BxConsoleUseKind want = uses[u].kind;
-        const bool fits = marked && (want == BxConsoleUseKind::Cb    ? kind == ViewKind::Cbv
+        const bool fits = marked && (want == BxConsoleUseKind::Cb    ? cb_compatible
                                      : want == BxConsoleUseKind::Tex ? kind != ViewKind::Cbv
                                                                      : kind == ViewKind::Uav);
         if (fits) continue;
