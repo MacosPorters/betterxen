@@ -153,6 +153,7 @@ remains unsupported.
   - Tests: `test_stub_caller`, plus unit tests for the report and the lookup.
 
 ### Fixed
+- **In-place patching of `clwb`, `monitorx`, and `mwaitx` in `MEM_IMAGE` code eliminates millions of VEH SIGILL traps.** On the first trap at a `MEM_IMAGE` site, `bx_runtime_veh` replaces `clwb` and `monitorx` with `NOP` padding and `mwaitx` with `PAUSE` + `NOP` (`BX_PATCH_VEH_NOPS=0` disables), eliminating ~35% CPU overhead across worker threads while preserving all conformance tests.
 - **Translated console shaders support `s_waitcnt_vscnt` (and split wait counters), `v_alignbit_b32`, packed f16 ops (`v_pk_{add,mul,min,max,fma}_f16`), and directly indexed descriptor heaps (`USE HEAPS`) in compute and mesh shaders.**
 - **Translated compute dispatches accept buffer SRVs and buffer UAVs at `USE CB` entries (#886).** `bx_console_dispatch_bound` and `resolve()` now accept buffer SRVs (including explicit null buffer SRVs) and buffer UAVs for `USE CB` bindings, creating a host CBV over the buffer range (or a null CBV) instead of skipping the dispatch.
 - **Translated console shaders support code-relative `s_getpc_b64` inline constants in VS/PS, wave32 `v_readlane_b32`, `v_ffbh_i32`, and pixel-shader `image_get_lod`.**
