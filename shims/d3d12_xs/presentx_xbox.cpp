@@ -69,12 +69,47 @@ struct Presenter {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     UINT width = 0, height = 0;
     UINT64 presents = 0;
-    HWND window = nullptr;
-    char base_title[128] = {};
-    ULONGLONG fps_last_ms = 0;
-    UINT64 fps_last_presents = 0;
 };
 Presenter g;
+
+std::atomic<uint64_t> g_fps_presents{0};
+std::atomic<bool> g_fps_thread_started{false};
+
+DWORD WINAPI fps_title_thread(LPVOID param) {
+    HWND window = static_cast<HWND>(param);
+    char base[128] = "BetterXen";
+    DWORD_PTR got = 0;
+    if (SendMessageTimeoutA(window, WM_GETTEXT, sizeof(base), reinterpret_cast<LPARAM>(base),
+                            SMTO_ABORTIFHUNG | SMTO_NORMAL, 100, &got) &&
+        got > 0 && base[0]) {
+        base[sizeof(base) - 1] = '\0';
+    }
+    ULONGLONG last_ms = GetTickCount64();
+    uint64_t last_n = g_fps_presents.load(std::memory_order_relaxed);
+    while (IsWindow(window)) {
+        Sleep(500);
+        const ULONGLONG now_ms = GetTickCount64();
+        const ULONGLONG dt_ms = now_ms - last_ms;
+        if (dt_ms < 200) continue;
+        const uint64_t cur_n = g_fps_presents.load(std::memory_order_relaxed);
+        const uint64_t dn = cur_n - last_n;
+        const double fps = static_cast<double>(dn) * 1000.0 / static_cast<double>(dt_ms);
+        const double frame_ms = dn ? static_cast<double>(dt_ms) / static_cast<double>(dn) : 0.0;
+        char title[256];
+        std::snprintf(title, sizeof(title), "%s | %.1f FPS (%.1f ms)", base, fps, frame_ms);
+        SendMessageTimeoutA(window, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title), SMTO_ABORTIFHUNG | SMTO_NORMAL, 50,
+                            nullptr);
+        last_ms = now_ms;
+        last_n = cur_n;
+    }
+    return 0;
+}
+
+void start_fps_title_thread(HWND window) {
+    if (!window || g_fps_thread_started.exchange(true)) return;
+    HANDLE h = CreateThread(nullptr, 0, fps_title_thread, window, 0, nullptr);
+    if (h) CloseHandle(h);
+}
 
 
 struct FindWindow {
@@ -117,12 +152,7 @@ bool create_locked(ID3D12CommandQueue* queue, const D3D12_RESOURCE_DESC& source)
         bx_log_emit(BX_LOG_WARN, "d3d12_xs", "presentx_xbox", "no visible window owned by the title; frames not shown");
         return false;
     }
-    g.window = f.found;
-    if (GetWindowTextA(g.window, g.base_title, sizeof(g.base_title)) == 0) {
-        std::snprintf(g.base_title, sizeof(g.base_title), "BetterXen");
-    }
-    g.fps_last_ms = GetTickCount64();
-    g.fps_last_presents = 0;
+    start_fps_title_thread(f.found);
     using CreateFactory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
     HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
     auto create_factory = dxgi ? reinterpret_cast<CreateFactory2>(reinterpret_cast<void*>(GetProcAddress(dxgi, "CreateDXGIFactory2"))) : nullptr;
@@ -600,21 +630,7 @@ extern "C" HRESULT STDMETHODCALLTYPE bx_xbox_queue_present_x(void* self, UINT pl
     g.fence_values[index] = g.next_value++;
     g.queue->Signal(g.fence, g.fence_values[index]);
     const UINT64 n = ++g.presents;
-    if (g.window) {
-        const ULONGLONG now_ms = GetTickCount64();
-        const ULONGLONG dt_ms = now_ms - g.fps_last_ms;
-        if (dt_ms >= 500) {
-            const UINT64 dn = n - g.fps_last_presents;
-            const double fps = static_cast<double>(dn) * 1000.0 / static_cast<double>(dt_ms);
-            const double frame_ms = dn ? static_cast<double>(dt_ms) / static_cast<double>(dn) : 0.0;
-            char title[256];
-            std::snprintf(title, sizeof(title), "%s | %.1f FPS (%.1f ms)", g.base_title, fps, frame_ms);
-            SendMessageTimeoutA(g.window, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(title), SMTO_ABORTIFHUNG | SMTO_NORMAL, 50,
-                                nullptr);
-            g.fps_last_ms = now_ms;
-            g.fps_last_presents = n;
-        }
-    }
+    g_fps_presents.fetch_add(1, std::memory_order_relaxed);
     if (dump_folder() && n >= dump_from() && n % dump_every() == 0) {
         if (composed) {
             dump_frame(g.queue, c.target, c.target->GetDesc(), n);   // the composed frame
