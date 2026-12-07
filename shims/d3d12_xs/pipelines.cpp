@@ -34,6 +34,7 @@
 #include <unordered_map>
 #include <vector>
 #include <mutex>
+#include <wrl/client.h>
 
 namespace {
 
@@ -101,6 +102,123 @@ ID3D12GraphicsCommandList** g_lists = nullptr;   // lists whose bound pipeline i
 size_t g_list_count = 0;
 size_t g_list_capacity = 0;
 std::unordered_map<const void*, std::shared_ptr<BxConsolePipeline>> g_list_console;   // its console pair, if any
+
+void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = resource;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = before;
+    barrier.Transition.StateAfter = after;
+    list->ResourceBarrier(1, &barrier);
+}
+
+using Microsoft::WRL::ComPtr;
+
+// A recording has private scratch. The submission fence keeps it alive after a list reset.
+struct MeshIndirect {
+    ComPtr<ID3D12CommandSignature> signature;
+    ComPtr<ID3D12Resource> args;
+    ComPtr<ID3D12Resource> yz;
+};
+
+std::mutex g_mesh_indirect_lock;
+std::unordered_map<const void*, MeshIndirect> g_mesh_indirect;
+
+void forget_mesh_indirect(const void* list) {
+    std::lock_guard<std::mutex> guard(g_mesh_indirect_lock);
+    g_mesh_indirect.erase(list);
+}
+
+HRESULT create_mesh_indirect(ID3D12GraphicsCommandList* list, MeshIndirect& out) {
+    ComPtr<ID3D12Device> device;
+    HRESULT hr = list->GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    D3D12_INDIRECT_ARGUMENT_DESC argument{};
+    argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+    const D3D12_COMMAND_SIGNATURE_DESC signature{sizeof(D3D12_DISPATCH_MESH_ARGUMENTS), 1, &argument, 0};
+    hr = device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(out.signature.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON,
+                                         nullptr, IID_PPV_ARGS(out.args.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    constexpr UINT yz[] = {1, 1};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    buffer.Width = sizeof(yz);
+    hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                         nullptr, IID_PPV_ARGS(out.yz.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+
+    void* data = nullptr;
+    constexpr D3D12_RANGE no_read{0, 0};
+    hr = out.yz->Map(0, &no_read, &data);
+    if (FAILED(hr)) return hr;
+    std::memcpy(data, yz, sizeof(yz));
+    out.yz->Unmap(0, nullptr);
+    return S_OK;
+}
+
+MeshIndirect* mesh_indirect_for(ID3D12GraphicsCommandList* list) {
+    {
+        std::lock_guard<std::mutex> guard(g_mesh_indirect_lock);
+        auto it = g_mesh_indirect.find(list);
+        if (it != g_mesh_indirect.end()) return &it->second;
+    }
+    MeshIndirect state;
+    const HRESULT hr = create_mesh_indirect(list, state);
+    if (FAILED(hr)) {
+        bx_xbox_log_host_failure("XboxGraphicsCommandList", "DispatchMeshX(indirect setup)", hr);
+        return nullptr;
+    }
+    bx_xbox_list_hold(list, state.signature.Get());
+    bx_xbox_list_hold(list, state.args.Get());
+    bx_xbox_list_hold(list, state.yz.Get());
+    std::lock_guard<std::mutex> guard(g_mesh_indirect_lock);
+    return &g_mesh_indirect.emplace(list, std::move(state)).first->second;
+}
+
+void dispatch_mesh_indirect(ID3D12GraphicsCommandList* list, UINT64 address) {
+    constexpr UINT kXboxArgumentBytes = 4 * sizeof(UINT);
+    UINT64 offset = 0;
+    ComPtr<ID3D12Resource> source;
+    if (address % sizeof(UINT) == 0) {
+        source.Attach(bx_xbox_title_buffer_for_read(address, kXboxArgumentBytes, &offset));
+    }
+    if (!source) {
+        bx_xbox_log_unresolved_buffer("DispatchMeshX(indirect arguments) skipped");
+        return;
+    }
+    MeshIndirect* state = mesh_indirect_for(list);
+    if (!state) return;
+    bx_xbox_list_hold(list, source.Get());
+    if (bx_xbox_alias_barriers()) bx_xbox_record_alias_barrier(list, BxAliasSite::BeforeIndirectCopy);
+
+    // Only the first Xbox word is a group count. Copy it in list order so GPU producers
+    // feed the draw. Y/Z are 1. Reserved and payload words have no host dispatch equivalent.
+    auto* args = state->args.Get();
+    list->CopyBufferRegion(args, 0, source.Get(), offset, sizeof(UINT));
+    list->CopyBufferRegion(args, sizeof(UINT), state->yz.Get(), 0, 2 * sizeof(UINT));
+    transition(list, args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    list->ExecuteIndirect(state->signature.Get(), 1, args, 0, nullptr, 0);
+    transition(list, args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        bx_log_emit(BX_LOG_INFO, "d3d12_xs", "dispatch_mesh_x_indirect",
+                    "indirect group count copied on the GPU; console payload fields are ignored");
+    }
+}
 
 template <typename T>
 bool push(T**& items, size_t& count, size_t& capacity, T* item) {
@@ -474,6 +592,7 @@ void bx_xbox_pipeline_forget(IUnknown* host) {
 }
 
 void bx_xbox_list_forget(IUnknown* host) {
+    forget_mesh_indirect(host);
     {
         std::lock_guard<std::mutex> threads(g_threads_lock);
         g_list_pipeline.erase(host);
@@ -558,12 +677,16 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     std::shared_ptr<BxConsolePipeline> console;
     ID3D12PipelineState* host = host_pipeline(pso, &is_null, &console);
     set_list_null(list, is_null, std::move(console));
-    bx_xbox_gpu_writes_reset(list);
     bx_console_descriptors_reset(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
     bx_xbox_list_note_allocator(list, bx_xbox_unwrap_as(allocator));
-    return list->Reset(bx_xbox_unwrap_as(allocator), host);
+    const HRESULT hr = list->Reset(bx_xbox_unwrap_as(allocator), host);
+    if (SUCCEEDED(hr)) {
+        forget_mesh_indirect(list);
+        bx_xbox_gpu_writes_reset(list);
+    }
+    return hr;
 }
 
 void STDMETHODCALLTYPE bx_xbox_list_draw_instanced(void* self, UINT vertices, UINT instances, UINT first_vertex,
@@ -653,25 +776,14 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh(void* self, UINT x, UINT y, UI
     bx_xbox_host<ID3D12GraphicsCommandList6>(self)->DispatchMesh(x, y, z);
 }
 
-/* DispatchMeshX (GDK d3d12_xs.h, Xbox command list slot 100): launches `groups_x` mesh shader
-   groups along x, the only group count the console form has (D3D12XBOX_DISPATCH_MESH_X_ARGUMENTS
-   holds one count; its other words are reserved or an amplification payload's address). Drawn as
-   DispatchMesh(groups_x, 1, 1) after binding the translated mesh pipeline (#814).
-   Not modelled, and logged instead of guessed:
-     - an indirect-arguments address: the group count is then in GPU memory; the call is skipped;
-     - more than 65535 groups, beyond D3D12's limit for one dimension; the call is skipped;
-     - a payload address (what an amplification shader hands its mesh groups) and `flags`, whose
-       values the header does not name: the groups run without them. */
+/* DispatchMeshX (GDK d3d12_xs.h, Xbox slot 100). An indirect record supplies X
+   at execution time. Without one, X comes from the call. */
 void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh_x(void* self, UINT groups_x, UINT64 flags, UINT64 indirect_args,
                                                     UINT64 payload) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "DispatchMeshX");
     auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
-    if (indirect_args) {
-        BX_STUB_LOG("d3d12_xs.dll", "DispatchMeshX(indirect arguments)");
-        return;
-    }
     constexpr UINT kMaxGroups = 65535;   // D3D12: ThreadGroupCountX of DispatchMesh
-    if (groups_x > kMaxGroups) {
+    if (!indirect_args && groups_x > kMaxGroups) {
         BX_STUB_LOG("d3d12_xs.dll", "DispatchMeshX(more than 65535 groups)");
         return;
     }
@@ -681,12 +793,16 @@ void STDMETHODCALLTYPE bx_xbox_list_dispatch_mesh_x(void* self, UINT groups_x, U
         if (logged.fetch_add(1) < 4) {
             char detail[160];
             std::snprintf(detail, sizeof(detail),
-                          "DispatchMeshX flags 0x%llx, payload address %s: not applied; dispatched as DispatchMesh(%u, 1, 1)",
-                          static_cast<unsigned long long>(flags), payload ? "set" : "none", groups_x);
+                          "DispatchMeshX flags 0x%llx, payload address %s: not applied",
+                          static_cast<unsigned long long>(flags), payload ? "set" : "none");
             bx_log_emit(BX_LOG_WARN, "d3d12_xs", "dispatch_mesh_x", detail);
         }
     }
-    if (groups_x) bx_xbox_host<ID3D12GraphicsCommandList6>(self)->DispatchMesh(groups_x, 1, 1);
+    if (indirect_args) {
+        dispatch_mesh_indirect(list, indirect_args);
+    } else if (groups_x) {
+        bx_xbox_host<ID3D12GraphicsCommandList6>(self)->DispatchMesh(groups_x, 1, 1);
+    }
 }
 
 /* CopyResourceX (GDK d3d12_xs.h): CopyResource plus D3D12XBOX_COPY_FLAGS, which steer the console's
@@ -774,17 +890,6 @@ bool ring_slot(ID3D12GraphicsCommandList* list, uint64_t bytes, ID3D12Resource**
     *offset = g_ring_next;
     g_ring_next += size;
     return true;
-}
-
-void transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
-                D3D12_RESOURCE_STATES after) {
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = resource;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = before;
-    barrier.Transition.StateAfter = after;
-    list->ResourceBarrier(1, &barrier);
 }
 
 /* ExecuteIndirect with its arguments (and count) copied into the ring first, when either lies in

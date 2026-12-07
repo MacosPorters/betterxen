@@ -29,12 +29,17 @@
  *   alpha = 1
  * These values come from the program and the rasterization rules, not from the translator.
  *
+ * With BX_TEST_MESH_TYPED_BUFFERS set, the mesh shader takes green from an R8G8B8A8_UNORM
+ * buffer at table entry 1 and the pixel shader takes alpha from an R32_FLOAT buffer at entry 0.
+ * The red and blue interpolants still follow the same formula. This tests that two different
+ * formats are bound to the correct slots during a linked draw. The four-column output
+ * is then passed to PresentX and the framebuffer dump is checked against the same image.
+ *
  * Checked, through an Xbox-layout device with BX_CONSOLE_SHADERS=1:
  *   1. CreatePipelineState succeeds for the console MS + PS stream (refused without translation);
  *   2. DispatchMeshX(4, 0, 0, 0) (Xbox command list slot 100) draws the four columns;
  *   3. DispatchMesh(2, 1, 1) (slot 129) draws the first two columns and nothing else;
- *   4. DispatchMeshX with an indirect-arguments address draws nothing and logs that it is not
- *      implemented, instead of guessing a group count;
+ *   4. DispatchMeshX with an unaligned indirect argument address is rejected;
  *   5. the log: the pipeline is kept for translation once and translated, no "is not drawn", no
  *      host refusal.
  *
@@ -65,13 +70,15 @@ namespace {
 constexpr int kRelease = 2;
 constexpr int kDevCreateCommandAllocator = 9, kDevCreateDescriptorHeap = 14, kDevCreateRootSignature = 16;
 constexpr int kDevCreateRenderTargetView = 20, kDevCreateCommittedResource = 27, kDevCreateFence = 36;
-constexpr int kDevCreateCommandQueueX = 48, kDevCreateCommandListX = 73, kDevCreatePipelineState = 86;
-constexpr int kResMap = 8, kHeapGetCpuStart = 9;
+constexpr int kDevCreateCommandQueueX = 48, kDevCreatePlacedRawSrvX = 70, kDevCreateCommandListX = 73;
+constexpr int kDevCreatePipelineState = 86;
+constexpr int kResMap = 8, kHeapGetCpuStart = 9, kHeapGetGpuStart = 10;
 constexpr int kListClose = 9, kListCopyTextureRegion = 16, kListRSSetViewports = 21, kListRSSetScissorRects = 22;
-constexpr int kListSetPipelineState = 25, kListResourceBarrier = 26, kListSetGraphicsRootSignature = 34;
+constexpr int kListSetPipelineState = 25, kListResourceBarrier = 26, kListSetDescriptorHeaps = 32;
+constexpr int kListSetGraphicsRootSignature = 34, kListSetGraphicsRootDescriptorTable = 36;
 constexpr int kListOMSetRenderTargets = 50, kListClearRenderTargetView = 52;
 constexpr int kListDispatchMeshX = 100, kListDispatchMesh = 129;
-constexpr int kQueueExecuteCommandLists = 10, kQueueSignal = 16, kFenceSetEventOnCompletion = 9;
+constexpr int kQueueExecuteCommandLists = 10, kQueueSignal = 16, kQueuePresentX = 32, kFenceSetEventOnCompletion = 9;
 
 /* The GDK's pipeline subobject number of a mesh shader (shims/d3d12_xs/proxy.cpp, #813). */
 constexpr UINT kXboxSubobjectMS = 24;
@@ -92,6 +99,19 @@ const uint32_t kMs[] = {
  * exp mrt0, v2, v3, v4, v5 done vm ; s_endpgm */
 const uint32_t kPs[] = {0xbefc0302, 0xc8080000, 0xc8090001, 0xc80c0100, 0xc80d0101, 0xc8100200,
                         0xc8110201, 0x7e0a02f2, 0xf800180f, 0x05040302, 0xbf810000};
+
+/* s_mov_b32 s18, table; s_mov_b32 s19, 0; s_load_dwordx4 s[20:23], s[18:19], offset;
+ * v_mov_b32 v20, 0; s_waitcnt lgkmcnt(0); buffer_load_format_x v21, v20, s[20:23], 0 idxen;
+ * s_waitcnt vmcnt(0). Assembled with llvm-mc, like the stages above. */
+std::vector<uint32_t> typed_stage(const uint32_t* program, size_t count, bool mesh) {
+    std::vector<uint32_t> words = {mesh ? 0xbe920310u : 0xbe920308u, 0xbe930380, 0xf4080509,
+                                   mesh ? 0xfa000020u : 0xfa000000u, 0x7e280280, 0xbf8cc07f,
+                                   0xe0002000, 0x80051514, 0xbf8c3f70};
+    words.insert(words.end(), program, program + count);
+    // Read v21 as the green source of exp param0 (mesh) or alpha of exp mrt0 (pixel).
+    words[words.size() - (mesh ? 3 : 2)] = mesh ? 0x08031502 : 0x15040302;
+    return words;
+}
 
 int g_checks = 0;
 int g_failed = 0;
@@ -121,6 +141,21 @@ struct ListDescX {
     UINT Flags, NodeMask, ResourceBarrierBatchSize;
 };
 
+struct PlaneParameters {
+    UINT64 Token;
+    UINT ResourceCount;
+    void** ppResources;
+    D3D12_RECT* pSrcViewRects;
+    void* pDestPlacementBase;
+    UINT ColorSpace;
+    UINT ScaleFilter;
+    UINT ExtendedDescCount;
+    void* pExtendedDescs;
+    UINT Flags;
+};
+static_assert(sizeof(PlaneParameters) == 72);
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const PlaneParameters*, const void*);
+
 using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(void*);
 using CreateQueueXFn = HRESULT(STDMETHODCALLTYPE*)(void*, const QueueDescX*, REFIID, void**);
 using CreateAllocatorFn = HRESULT(STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
@@ -131,6 +166,10 @@ using CreateCommittedFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_HEAP_PR
 using CreateFenceFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT64, D3D12_FENCE_FLAGS, REFIID, void**);
 using CreateHeapFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
 using HeapStartFn = D3D12_CPU_DESCRIPTOR_HANDLE(STDMETHODCALLTYPE*)(void*);
+using GpuStartFn = D3D12_GPU_DESCRIPTOR_HANDLE(STDMETHODCALLTYPE*)(void*);
+using CreateRawSrvXFn = void(STDMETHODCALLTYPE*)(void*, const D3D12_RESOURCE_DESC*, const void*, D3D12_CPU_DESCRIPTOR_HANDLE);
+using SetHeapsFn = void(STDMETHODCALLTYPE*)(void*, UINT, void* const*);
+using SetTableFn = void(STDMETHODCALLTYPE*)(void*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
 using CreateRootFn = HRESULT(STDMETHODCALLTYPE*)(void*, UINT, const void*, SIZE_T, REFIID, void**);
 using CreateRtvFn = void(STDMETHODCALLTYPE*)(void*, void*, const D3D12_RENDER_TARGET_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using CreateStreamFn = HRESULT(STDMETHODCALLTYPE*)(void*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
@@ -280,7 +319,33 @@ size_t count_of(const std::string& text, const char* needle) {
 /* Compares a read-back R8G8B8A8 image with the expected one: the first `groups` columns drawn as
  * the file comment says, the rest the clear colour (0, 0, 0, 0). Every pixel is checked. Returns
  * how many are wrong and prints the first few. */
-unsigned wrong_pixels(const uint8_t* pixels, UINT groups, const char* what) {
+void write_typed_descriptors(void* dev, void* staging, void* heap, uint8_t* memory,
+                             D3D12_RESOURCE_DESC view) {
+    constexpr size_t bytes = 32, stride = 256;
+    const float alpha = 0.75f;
+    std::memcpy(memory, &alpha, sizeof(alpha));
+    memory[stride] = 128;
+    view.Width = stride;
+    const auto from = slot<HeapStartFn>(staging, kHeapGetCpuStart)(staging);
+    const auto to = slot<HeapStartFn>(heap, kHeapGetCpuStart)(heap);
+    constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
+    for (size_t entry = 0; entry < 2; ++entry) {
+        struct {
+            D3D12_SHADER_RESOURCE_VIEW_DESC pc;
+            uint64_t location;
+        } raw{};
+        static_assert(sizeof(raw) == 48);
+        raw.pc.Format = formats[entry];
+        raw.pc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        raw.pc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        raw.pc.Buffer.NumElements = 1;
+        raw.location = reinterpret_cast<uint64_t>(memory + entry * stride);
+        slot<CreateRawSrvXFn>(dev, kDevCreatePlacedRawSrvX)(dev, &view, &raw, from);
+        std::memcpy(reinterpret_cast<void*>(to.ptr + entry * bytes), reinterpret_cast<const void*>(from.ptr), bytes);
+    }
+}
+
+unsigned wrong_pixels(const uint8_t* pixels, UINT groups, const char* what, bool typed) {
     unsigned wrong = 0;
     for (UINT y = 0; y < kSize; ++y) {
         for (UINT x = 0; x < kSize; ++x) {
@@ -292,9 +357,9 @@ unsigned wrong_pixels(const uint8_t* pixels, UINT groups, const char* what) {
                 const float green = static_cast<float>(g + 1) / 4.0f;
                 const float blue = (static_cast<float>(y) + 0.5f) / kSize;
                 want[0] = static_cast<int>(red * 255.0f + 0.5f);
-                want[1] = static_cast<int>(green * 255.0f + 0.5f);
+                want[1] = typed ? 128 : static_cast<int>(green * 255.0f + 0.5f);
                 want[2] = static_cast<int>(blue * 255.0f + 0.5f);
-                want[3] = 255;
+                want[3] = typed ? 191 : 255;
             }
             bool ok = true;
             for (int c = 0; c < 4; ++c) ok = ok && std::abs(p[c] - want[c]) <= 3;
@@ -310,6 +375,65 @@ unsigned wrong_pixels(const uint8_t* pixels, UINT groups, const char* what) {
     return wrong;
 }
 
+LRESULT CALLBACK present_window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    return DefWindowProcW(window, message, w, l);
+}
+
+void check_presented_mesh(void* queue, void* target, const char* cache) {
+    char folder[MAX_PATH] = {};
+    const int written = std::snprintf(folder, sizeof(folder), "%s-present", cache);
+    CHECK(written > 0 && written < static_cast<int>(sizeof(folder)) && CreateDirectoryA(folder, nullptr),
+          "create mesh framebuffer dump directory");
+    if (written <= 0 || written >= static_cast<int>(sizeof(folder))) return;
+    SetEnvironmentVariableA("BX_PRESENT_DUMP", folder);
+    SetEnvironmentVariableA("BX_PRESENT_DUMP_FROM", "1");
+    SetEnvironmentVariableA("BX_PRESENT_DUMP_EVERY", "1");
+
+    WNDCLASSW klass{};
+    klass.lpfnWndProc = present_window_proc;
+    klass.hInstance = GetModuleHandleW(nullptr);
+    klass.lpszClassName = L"bx_console_mesh_pipeline";
+    RegisterClassW(&klass);
+    const HWND window = CreateWindowExW(0, klass.lpszClassName, L"BetterXen mesh conformance", WS_OVERLAPPEDWINDOW,
+                                       0, 0, 200, 200, nullptr, nullptr, klass.hInstance, nullptr);
+    CHECK(window, "create a window for the mesh conformance frame");
+    if (!window) return;
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    PlaneParameters plane{};
+    plane.ResourceCount = 1;
+    plane.ppResources = &target;
+    CHECK(slot<PresentFn>(queue, kQueuePresentX)(queue, 1, &plane, nullptr) == S_OK, "PresentX(mesh target)");
+
+    char path[MAX_PATH + 32];
+    std::snprintf(path, sizeof(path), "%s\\frame_000001.bmp", folder);
+    // The diagnostic BMP samples one source pixel per 4x4 block. Its rows run bottom to top.
+    constexpr UINT width = kSize / 4;
+    constexpr size_t bmp_header = 54, row_bytes = width * 3;
+    uint8_t image[bmp_header + width * row_bytes]{};
+    size_t size = 0;
+    if (FILE* file = std::fopen(path, "rb")) {
+        size = std::fread(image, 1, sizeof(image), file);
+        std::fclose(file);
+    }
+    const bool valid = size == sizeof(image) && image[0] == 'B' && image[1] == 'M' && image[10] == bmp_header &&
+                       image[18] == width && image[22] == width && image[28] == 24;
+    CHECK(valid, "read the %ux%u mesh framebuffer dump at %s", width, width, path);
+    if (valid) {
+        unsigned wrong = 0;
+        for (UINT y = 0; y < width; ++y) {
+            for (UINT x = 0; x < width; ++x) {
+                const uint8_t* p = &image[bmp_header + (width - 1 - y) * row_bytes + x * 3];
+                const int red = static_cast<int>(((x * 4) % kColumn + 0.5f) * 255.0f / kColumn + 0.5f);
+                const int blue = static_cast<int>((y * 4 + 0.5f) * 255.0f / kSize + 0.5f);
+                wrong += std::abs(p[2] - red) > 3 || std::abs(p[1] - 128) > 3 || std::abs(p[0] - blue) > 3;
+            }
+        }
+        CHECK(wrong == 0, "%u of %u presented pixels differ from the mesh output", wrong, width * width);
+        if (wrong == 0) std::printf("Mesh framebuffer dump: %s\n", path);
+    }
+    DestroyWindow(window);
+}
+
 } // namespace
 
 int main() {
@@ -321,6 +445,7 @@ int main() {
     SetEnvironmentVariableA("BX_CONSOLE_SHADERS", "1");
     SetEnvironmentVariableA("BX_SHADER_CACHE", cache);
 
+    const bool typed = GetEnvironmentVariableA("BX_TEST_MESH_TYPED_BUFFERS", nullptr, 0) != 0;
     const std::string before = read_log();
 
     alignas(8) unsigned char title_params[80] = {};
@@ -358,20 +483,34 @@ int main() {
     slot<CreateListXFn>(dev, kDevCreateCommandListX)(dev, &ldesc, allocator, nullptr, __uuidof(ID3D12GraphicsCommandList), &list);
     slot<CreateFenceFn>(dev, kDevCreateFence)(dev, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), &fence);
 
-    // An empty root signature: the shaders read no resources.
+    // Typed input mode uses one table with two SRVs. The baseline shaders read no resources.
+    const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+    D3D12_ROOT_PARAMETER param{};
+    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    param.DescriptorTable = {1, &range};
+    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC root_desc{};
     root_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    if (typed) {
+        root_desc.Desc_1_0.NumParameters = 1;
+        root_desc.Desc_1_0.pParameters = &param;
+    }
     ID3DBlob* root_blob = nullptr;
     hr = serialize(&root_desc, &root_blob, nullptr);
     void* root = nullptr;
     if (SUCCEEDED(hr) && root_blob) {
         hr = slot<CreateRootFn>(dev, kDevCreateRootSignature)(dev, 0, root_blob->GetBufferPointer(), root_blob->GetBufferSize(),
                                                               __uuidof(ID3D12RootSignature), &root);
+        root_blob->Release();
     }
     CHECK(hr == S_OK && root, "CreateRootSignature hr=0x%08lx", static_cast<unsigned long>(hr));
 
-    const std::vector<uint8_t> ms = console_container(kMs, sizeof(kMs) / 4, 8, true);
-    const std::vector<uint8_t> ps = console_container(kPs, sizeof(kPs) / 4, 1, false);
+    const auto typed_ms = typed ? typed_stage(kMs, sizeof(kMs) / 4, true) : std::vector<uint32_t>{};
+    const auto typed_ps = typed ? typed_stage(kPs, sizeof(kPs) / 4, false) : std::vector<uint32_t>{};
+    const auto ms = typed ? console_container(typed_ms.data(), typed_ms.size(), 8, true)
+                          : console_container(kMs, sizeof(kMs) / 4, 8, true);
+    const auto ps = typed ? console_container(typed_ps.data(), typed_ps.size(), 1, false)
+                          : console_container(kPs, sizeof(kPs) / 4, 1, false);
     void* pipeline = nullptr;
     {
         Stream s;
@@ -448,6 +587,24 @@ int main() {
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(kSize), static_cast<LONG>(kSize)};
     const FLOAT clear[4] = {0, 0, 0, 0};
     slot<SetObjectFn>(list, kListSetGraphicsRootSignature)(list, root);
+    void* staging = nullptr;
+    void* bindings = nullptr;
+    uint8_t* memory = nullptr;
+    if (typed) {
+        const auto create_heap = slot<CreateHeapFn>(dev, kDevCreateDescriptorHeap);
+        const D3D12_DESCRIPTOR_HEAP_DESC cpu{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        const D3D12_DESCRIPTOR_HEAP_DESC gpu{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2,
+                                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        create_heap(dev, &cpu, __uuidof(ID3D12DescriptorHeap), &staging);
+        create_heap(dev, &gpu, __uuidof(ID3D12DescriptorHeap), &bindings);
+        memory = static_cast<uint8_t*>(VirtualAlloc(nullptr, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        CHECK(staging && bindings && memory, "typed descriptor heaps and backing memory");
+        if (!staging || !bindings || !memory) return 1;
+        write_typed_descriptors(dev, staging, bindings, memory, buffer_desc);
+        slot<SetHeapsFn>(list, kListSetDescriptorHeaps)(list, 1, &bindings);
+        const auto table = slot<GpuStartFn>(bindings, kHeapGetGpuStart)(bindings);
+        slot<SetTableFn>(list, kListSetGraphicsRootDescriptorTable)(list, 0, table);
+    }
     slot<ViewportsFn>(list, kListRSSetViewports)(list, 1, &viewport);
     slot<ScissorsFn>(list, kListRSSetScissorRects)(list, 1, &scissor);
     slot<SetObjectFn>(list, kListSetPipelineState)(list, pipeline);
@@ -456,8 +613,8 @@ int main() {
         slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[i], clear, 0, nullptr);
         if (i == 0) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0, 0);
         if (i == 1) slot<DispatchMeshFn>(list, kListDispatchMesh)(list, 2, 1, 1);
-        // An indirect-arguments address: the group count would be read by the GPU from there.
-        if (i == 2) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0x10000, 0);
+        // Misalignment guarantees rejection independent of the guest's memory map.
+        if (i == 2) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0x10001, 0);
     }
     for (int i = 0; i < kTargets; ++i) {
         D3D12_RESOURCE_BARRIER to_copy{};
@@ -475,6 +632,11 @@ int main() {
         src.pResource = static_cast<ID3D12Resource*>(targets[i]);
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         slot<CopyTextureFn>(list, kListCopyTextureRegion)(list, &dst, 0, 0, 0, &src, nullptr);
+        if (typed && i == 0) {
+            to_copy.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            to_copy.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+            slot<BarrierFn>(list, kListResourceBarrier)(list, 1, &to_copy);
+        }
     }
     CHECK(slot<CloseFn>(list, kListClose)(list) == S_OK, "list Close");
 
@@ -493,10 +655,12 @@ int main() {
         hr = slot<MapFn>(readbacks[i], kResMap)(readbacks[i], 0, nullptr, &result);
         CHECK(hr == S_OK && result, "readback %d Map hr=0x%08lx", i, static_cast<unsigned long>(hr));
         if (!result) continue;
-        const unsigned wrong = wrong_pixels(static_cast<const uint8_t*>(result), drawn_groups[i], what[i]);
+        const unsigned wrong = wrong_pixels(static_cast<const uint8_t*>(result), drawn_groups[i], what[i], typed);
         CHECK(wrong == 0, "%s: %u of %u pixels differ from the expected image (%u columns drawn)", what[i], wrong, kSize * kSize,
               drawn_groups[i]);
     }
+
+    if (typed && g_failed == 0) check_presented_mesh(queue, targets[0], cache);
 
     const std::string log = read_log();
     if (!log.empty()) {
@@ -507,12 +671,20 @@ int main() {
               "the mesh pipeline is translated and compiled once (%zu)", count_of(mine, "ms (compiled)"));
         CHECK(count_of(mine, "is not drawn") == 0, "no console pipeline is refused at its first draw");
         CHECK(count_of(mine, "the host refused the translated pipeline") == 0, "the host accepts the translated mesh pipeline");
-        CHECK(count_of(mine, "DispatchMeshX(indirect arguments)") >= 1, "the indirect DispatchMeshX is logged as not implemented");
+        CHECK(count_of(mine, "DispatchMeshX(indirect arguments) skipped") >= 1, "the unaligned indirect address is rejected");
         CHECK(count_of(mine, "XboxGraphicsCommandList[100]::DispatchMeshX") == 0, "slot 100 is no longer a logging stub");
+        if (typed) {
+            CHECK(count_of(mine, "frames presented=1 last hr=0x00000000") == 1, "host swapchain presented the mesh frame");
+        }
     } else {
         std::printf("note: no BX_LOG_FILE; the log checks did not run\n");
     }
 
+    if (typed) {
+        slot<ReleaseFn>(bindings, kRelease)(bindings);
+        slot<ReleaseFn>(staging, kRelease)(staging);
+        VirtualFree(memory, 0, MEM_RELEASE);
+    }
     for (void* object : {rtv_heap, readbacks[2], readbacks[1], readbacks[0], targets[2], targets[1], targets[0], pipeline, root,
                          fence, list, allocator, queue, dev}) {
         slot<ReleaseFn>(object, kRelease)(object);
