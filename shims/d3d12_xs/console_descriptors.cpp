@@ -548,6 +548,43 @@ std::unordered_map<const void*, std::vector<Draw>> g_draws;                     
 std::unordered_map<const void*, std::array<uint64_t, kTables>> g_tables;          // graphics title table handles bound
 std::unordered_map<const void*, std::array<uint64_t, kTables>> g_compute_tables;  // compute title table handles bound
 
+struct BindingSnapshot {
+    std::array<uint32_t, 4> words{};
+    ViewKind kind = ViewKind::Cbv;
+    bool marked = false;
+};
+
+BindingSnapshot binding_snapshot(uint64_t entry) {
+    BindingSnapshot snapshot;
+    std::memcpy(snapshot.words.data(), reinterpret_cast<const void*>(entry), sizeof(snapshot.words));
+    const auto& words = snapshot.words;
+    if (words[0] == kMarkerMagic && words[2] == ~words[1]) {
+        std::lock_guard<std::mutex> guard(g_view_lock);
+        snapshot.marked = words[1] != 0 && words[1] < g_views.size();
+        if (snapshot.marked) snapshot.kind = g_views[words[1]].kind;
+    }
+    return snapshot;
+}
+
+const char* binding_kind(const BindingSnapshot& snapshot) {
+    if (!snapshot.marked) return "untracked";
+    switch (snapshot.kind) {
+        case ViewKind::Cbv: return "CBV";
+        case ViewKind::Srv: return "SRV";
+        case ViewKind::Uav: return "UAV";
+    }
+    return "unknown";
+}
+
+struct RejectedBinding {
+    uint64_t sequence;
+    uint64_t entry;
+    BindingSnapshot recorded;
+};
+
+// Only sampled rejections are retained, and only until the next submit or reset of this list.
+std::unordered_map<const void*, std::vector<RejectedBinding>> g_rejected_bindings;
+
 std::atomic<uint64_t> g_resolved{0};
 std::atomic<uint64_t> g_unmarked{0};
 
@@ -850,28 +887,26 @@ bool bx_console_dispatch_bound(ID3D12GraphicsCommandList* list, const std::share
         if (uses[u].kind == BxConsoleUseKind::Sampler) continue;
         const uint64_t entry = tables[uses[u].param] + static_cast<uint64_t>(kDescriptorSize) * uses[u].entry;
         if (!bx_xbox_title_descriptors(entry, 1)) continue;
-        uint32_t words[4] = {};
-        std::memcpy(words, reinterpret_cast<const void*>(entry), sizeof(words));
-        bool marked = words[0] == kMarkerMagic && words[2] == ~words[1];
-        ViewKind kind = ViewKind::Cbv;
-        if (marked) {
-            std::lock_guard<std::mutex> guard(g_view_lock);
-            marked = words[1] != 0 && words[1] < g_views.size();
-            if (marked) kind = g_views[words[1]].kind;
-        }
+        const BindingSnapshot snapshot = binding_snapshot(entry);
+        const ViewKind kind = snapshot.kind;
         const BxConsoleUseKind want = uses[u].kind;
-        const bool fits = marked && (want == BxConsoleUseKind::Cb    ? kind == ViewKind::Cbv
-                                     : want == BxConsoleUseKind::Tex ? kind != ViewKind::Cbv
-                                                                     : kind == ViewKind::Uav);
+        const bool fits = snapshot.marked && (want == BxConsoleUseKind::Cb    ? kind == ViewKind::Cbv
+                                              : want == BxConsoleUseKind::Tex ? kind != ViewKind::Cbv
+                                                                              : kind == ViewKind::Uav);
         if (fits) continue;
         static std::atomic<uint64_t> unbound{0};
         uint64_t total = 0;
         if (sampled(unbound, &total)) {
+            {
+                std::lock_guard<std::mutex> guard(g_list_lock);
+                auto& rejected = g_rejected_bindings[list];
+                if (rejected.size() < 8) rejected.push_back({total, entry, snapshot});
+            }
             log(BX_LOG_WARN, "console_dispatch_unbound",
-                "compute pipeline %s is not dispatched: %s entry %u of root parameter %u holds %s (%08x %08x); total=%llu", key,
-                want == BxConsoleUseKind::Cb ? "constant buffer" : want == BxConsoleUseKind::Tex ? "texture" : "UAV", uses[u].entry,
-                uses[u].param, marked ? "a view of another kind" : "no view this layer created", words[0], words[1],
-                static_cast<unsigned long long>(total));
+                "compute pipeline %s is not dispatched: %s entry %u of root parameter %u holds %s (%08x %08x); total=%llu; actual=%s",
+                key, want == BxConsoleUseKind::Cb ? "constant buffer" : want == BxConsoleUseKind::Tex ? "texture" : "UAV",
+                uses[u].entry, uses[u].param, snapshot.marked ? "a view of another kind" : "no view this layer created",
+                snapshot.words[0], snapshot.words[1], static_cast<unsigned long long>(total), binding_kind(snapshot));
         }
         return false;
     }
@@ -1251,6 +1286,7 @@ void bx_console_descriptors_reset(ID3D12GraphicsCommandList* list) {
     g_draws.erase(list);
     g_tables.erase(list);
     g_compute_tables.erase(list);
+    g_rejected_bindings.erase(list);
 }
 
 namespace {
@@ -1310,12 +1346,29 @@ UploadContext* upload_context(ID3D12CommandQueue* queue) {
 void bx_console_submit(ID3D12CommandQueue* queue, ID3D12CommandList* const* host_lists, UINT count) {
     if (!bx_console_shaders_enabled()) return;
     std::vector<Draw> draws;
+    std::vector<RejectedBinding> rejected;
     {
         std::lock_guard<std::mutex> guard(g_list_lock);
         for (UINT i = 0; i < count; ++i) {
             auto it = g_draws.find(host_lists[i]);
             if (it != g_draws.end()) draws.insert(draws.end(), it->second.begin(), it->second.end());
+            if (auto probes = g_rejected_bindings.extract(host_lists[i]); !probes.empty()) {
+                rejected.insert(rejected.end(), probes.mapped().begin(), probes.mapped().end());
+            }
         }
+    }
+    for (const auto& probe : rejected) {
+        const auto sequence = static_cast<unsigned long long>(probe.sequence);
+        if (!bx_xbox_title_descriptors(probe.entry, 1)) {
+            log(BX_LOG_INFO, "console_dispatch_binding_at_submit",
+                "rejection=%llu recorded=%s submitted=outside descriptor heap", sequence, binding_kind(probe.recorded));
+            continue;
+        }
+        const BindingSnapshot current = binding_snapshot(probe.entry);
+        const bool changed = probe.recorded.words != current.words || probe.recorded.marked != current.marked ||
+                             probe.recorded.kind != current.kind;
+        log(BX_LOG_INFO, "console_dispatch_binding_at_submit", "rejection=%llu recorded=%s submitted=%s changed=%s",
+            sequence, binding_kind(probe.recorded), binding_kind(current), changed ? "yes" : "no");
     }
     if (draws.empty()) return;
     if (queue) begin_ring_submission(queue);
