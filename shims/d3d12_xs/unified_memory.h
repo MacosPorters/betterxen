@@ -52,8 +52,10 @@ bool bx_unified_enabled();
    pages the range touches. `keep` is called with the new buffer and where the range starts in it,
    while the title's mappings of the range cannot change (xmem's remap guard is held): what it
    records there is told of every later change by bx_xbox_placed_mapping_changed. It must not call
-   XMem functions; when it returns false the buffer is released. Returns true when `keep` took
-   the buffer (one reference, the caller's). On failure the reason is counted and logged. */
+   XMem functions; when it returns false the buffer is released. The host calls that make the
+   buffer run without the guard (#879); when the title's mapping of the range changes meanwhile,
+   the buffer is not kept and this fails like any refusal. Returns true when `keep` took the
+   buffer (one reference, the caller's). On failure the reason is counted and logged. */
 using bx_unified_keep_t = bool (*)(void* context, ID3D12Resource* host, uint64_t bias);
 bool bx_unified_buffer(uint64_t va, uint64_t size, D3D12_RESOURCE_FLAGS flags, bx_unified_keep_t keep, void* context);
 
