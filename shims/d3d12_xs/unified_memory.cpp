@@ -162,7 +162,6 @@ HRESULT wrap(uint64_t base, uint64_t len, D3D12_RESOURCE_FLAGS flags, std::atomi
         return E_FAIL;
     }
 
-    if (const DWORD delay = wrap_delay_ms()) Sleep(delay);
     ID3D12Resource* buffer = nullptr;
     ID3D12Heap* heap = nullptr;
     HRESULT hr = g_device13->OpenExistingHeapFromAddress1(reinterpret_cast<const void*>(static_cast<uintptr_t>(base)),
@@ -181,6 +180,7 @@ HRESULT wrap(uint64_t base, uint64_t len, D3D12_RESOURCE_FLAGS flags, std::atomi
             buffer = nullptr;
         }
     }
+    if (const DWORD delay = wrap_delay_ms()) Sleep(delay);
 
     bool kept = false;
     bx_xmem_remap_guard_enter();
@@ -196,7 +196,7 @@ HRESULT wrap(uint64_t base, uint64_t len, D3D12_RESOURCE_FLAGS flags, std::atomi
             }
         }
     }
-    if (buffer && changed) {
+    if (changed) {
         *why = &g_counts.changed;
         hr = E_ABORT;
     } else if (buffer) {
