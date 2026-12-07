@@ -18,9 +18,9 @@ pub mod container;
 pub mod coverage;
 pub mod decode;
 pub mod inflate;
-mod mesh_code;
 #[rustfmt::skip]
 pub mod opcodes;
+mod shader_code;
 pub mod translate;
 
 pub use decode::{Format, Inst, Operand, decode};
@@ -61,7 +61,7 @@ pub fn translate_mesh_blobs_rooted(
     let msi = decode(&ms_words).map_err(|e| Unsupported(format!("MS decode: {e}")))?;
     let mut mt = translate::Translator::with_mesh(numthreads, vertices, primitives, root.cloned());
     mt.ms_clip_distances = container::mesh_clip_distances(ms);
-    mt.mesh_code = mesh_code::MeshCode::inspect(&ms_words, &msi)?;
+    mt.shader_code = shader_code::ShaderCode::inspect(&ms_words, &msi)?;
     mt.run(&msi)?;
     let psi = if ps.is_empty() {
         None
@@ -83,7 +83,8 @@ pub fn translate_compute_blob_rooted(
         .or_else(|| container::psv0_numthreads(cs))
         .ok_or_else(|| Unsupported("CS: missing [numthreads] in PSV0".to_string()))?;
     let insts = decode(&words).map_err(|e| Unsupported(format!("CS decode: {e}")))?;
-    translate_compute_rooted(&insts, numthreads, root)
+    let code = shader_code::ShaderCode::inspect(&words, &insts)?;
+    translate::translate_compute_with_code(&insts, numthreads, root, code)
 }
 
 /// Decodes and translates a VS/PS pair given as console containers or raw code blobs.

@@ -1,4 +1,4 @@
-//! Inline RDNA constant data addressed by the mesh shader's PC.
+//! Inline RDNA constant data addressed by the shader's program counter.
 use crate::{Inst, Operand, Unsupported};
 use std::collections::BTreeSet;
 
@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 pub(crate) const CODE_SEGMENT: u32 = 0x4258_0000;
 
 #[derive(Default)]
-pub(crate) struct MeshCode {
+pub(crate) struct ShaderCode {
     pub start: usize,
     pub data: Vec<u32>,
     pub relocations: BTreeSet<usize>,
@@ -39,7 +39,7 @@ fn last_scalar_write(insts: &[Inst], reg: u16) -> Option<(usize, &Inst)> {
     })
 }
 
-impl MeshCode {
+impl ShaderCode {
     pub fn inspect(words: &[u32], insts: &[Inst]) -> Result<Self, Unsupported> {
         let Some(end) = insts.last().map(|last| last.at + last.words.len()) else {
             return Ok(Self::default());
@@ -154,9 +154,7 @@ impl MeshCode {
             }
         }
         if code.loads.is_empty() {
-            return Err(Unsupported(
-                "unused code-relative address in mesh shader".into(),
-            ));
+            return Err(Unsupported("unused code-relative address in shader".into()));
         }
         Ok(code)
     }
