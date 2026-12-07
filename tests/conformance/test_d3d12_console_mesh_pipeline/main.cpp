@@ -39,8 +39,7 @@
  *   1. CreatePipelineState succeeds for the console MS + PS stream (refused without translation);
  *   2. DispatchMeshX(4, 0, 0, 0) (Xbox command list slot 100) draws the four columns;
  *   3. DispatchMesh(2, 1, 1) (slot 129) draws the first two columns and nothing else;
- *   4. DispatchMeshX with an indirect-arguments address draws nothing and logs that it is not
- *      implemented, instead of guessing a group count;
+ *   4. DispatchMeshX with an unaligned indirect argument address is rejected;
  *   5. the log: the pipeline is kept for translation once and translated, no "is not drawn", no
  *      host refusal.
  *
@@ -614,8 +613,8 @@ int main() {
         slot<ClearFn>(list, kListClearRenderTargetView)(list, rtvs[i], clear, 0, nullptr);
         if (i == 0) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0, 0);
         if (i == 1) slot<DispatchMeshFn>(list, kListDispatchMesh)(list, 2, 1, 1);
-        // An indirect-arguments address: the group count would be read by the GPU from there.
-        if (i == 2) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0x10000, 0);
+        // Misalignment guarantees rejection independent of the guest's memory map.
+        if (i == 2) slot<DispatchMeshXFn>(list, kListDispatchMeshX)(list, 4, 0, 0x10001, 0);
     }
     for (int i = 0; i < kTargets; ++i) {
         D3D12_RESOURCE_BARRIER to_copy{};
@@ -672,7 +671,7 @@ int main() {
               "the mesh pipeline is translated and compiled once (%zu)", count_of(mine, "ms (compiled)"));
         CHECK(count_of(mine, "is not drawn") == 0, "no console pipeline is refused at its first draw");
         CHECK(count_of(mine, "the host refused the translated pipeline") == 0, "the host accepts the translated mesh pipeline");
-        CHECK(count_of(mine, "DispatchMeshX(indirect arguments)") >= 1, "the indirect DispatchMeshX is logged as not implemented");
+        CHECK(count_of(mine, "DispatchMeshX(indirect arguments) skipped") >= 1, "the unaligned indirect address is rejected");
         CHECK(count_of(mine, "XboxGraphicsCommandList[100]::DispatchMeshX") == 0, "slot 100 is no longer a logging stub");
         if (typed) {
             CHECK(count_of(mine, "frames presented=1 last hr=0x00000000") == 1, "host swapchain presented the mesh frame");

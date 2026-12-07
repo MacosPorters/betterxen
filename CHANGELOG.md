@@ -27,6 +27,7 @@ remains unsupported.
 - **D3DMetal leftovers in docs and comments (ADR 0012).** The Wave 1 backlog names Mullion as the layer under `D3D12XboxCreateDevice` and marks the D3DMetal isolation harness item retired. Comments in `d3d12_xs` (descriptor table width, GPU value writes) and two conformance tests no longer describe D3DMetal as the current host; `test_d3d12_console_table_samplers` says its unchecked case was measured on D3DMetal only. No behaviour changes.
 
 ### Added
+- **Indirect `DispatchMeshX` reads the mesh group count on the GPU.** The shim resolves the title address, copies the X count into a host mesh dispatch record with Y and Z set to one, and records `ExecuteIndirect`. GPU writes earlier in the command list feed the draw. Console amplification payloads and dispatch flags are still unsupported.
 - **Console shaders translate `v_ffbh_u32`.** The instruction counts leading zeros and returns all-one bits on zero input.
 - **Translated shaders can load 1D textures from indexed descriptor tables.** Array slices give 1D, 2D and 2D-array textures dimension-specific slots with matching null views. The descriptor ring reserves four slots per entry to keep its slice capacity.
 - **Console shaders translate `s_mulk_i32`.** The signed immediate multiplies the destination modulo 2³² and preserves the scalar condition flag.
