@@ -77,6 +77,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace {
@@ -91,6 +92,12 @@ constexpr UINT kSamplerSpace = 200;      // space of root parameter 0's sampler 
 constexpr UINT kFirstSpace = 100;        // space of root parameter 0's table
 constexpr UINT kFormatSpace = 300;       // the typed buffers' format codes (gfx10-translate FORMAT_SPACE)
 constexpr UINT kFormatSlots = 8;         // format codes per pipeline (gfx10-translate FORMAT_SLOTS)
+/* SM 6.6 directly indexed heaps (#715): the descriptor counts of the bound resource and sampler
+ * heaps, root constants at b0 of this space (gfx10-translate HEAP_COUNT_SPACE), so a translated
+ * heap read never indexes past its heap. */
+constexpr UINT kHeapCountSpace = 301;
+constexpr UINT kHeapCountValues = 2;
+constexpr UINT kDirectlyIndexedHeaps = 0x400 | 0x800;   // CBV_SRV_UAV_ and SAMPLER_HEAP_DIRECTLY_INDEXED
 constexpr UINT kRootValueLimit = 64;     // D3D12: 32-bit values a root signature may hold
 /* Descriptor indexing: the register spaces of an array slice's ranges, + the root parameter
  * (gfx10-translate TEXTURE_ARRAY_SPACE_2D, _2D_ARRAY, BUFFER_ARRAY_SPACE, ARRAY_META_SPACE). A slice
@@ -281,6 +288,15 @@ bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector
                       : stage == CompileStage::Pixel ? L"ps_6_0"
                       : stage == CompileStage::Mesh  ? L"ms_6_5"   // mesh shaders need shader model 6.5
                                                      : L"vs_6_0";
+    // Directly indexed descriptor heaps (#715) need shader model 6.6.
+    const std::string_view hlsl(reinterpret_cast<const char*>(source), size);
+    if (hlsl.find("ResourceDescriptorHeap[") != std::string_view::npos ||
+        hlsl.find("SamplerDescriptorHeap[") != std::string_view::npos) {
+        profile = stage == CompileStage::Compute ? L"cs_6_6"
+                  : stage == CompileStage::Pixel ? L"ps_6_6"
+                  : stage == CompileStage::Mesh  ? L"ms_6_6"
+                                                 : L"vs_6_6";
+    }
     char name[48];
     std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), ext);
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
@@ -382,6 +398,7 @@ struct RootLayout {
     UINT flags = 0;
     UINT format_param = UINT_MAX;   // the host root parameter of the format codes, if appended
     std::array<UINT, kArrayTables> array_params{};   // per title parameter: the host parameter of its slice, or UINT_MAX
+    UINT heap_param = UINT_MAX;     // the host root parameter of the heap counts, if appended
 };
 
 std::mutex g_root_lock;
@@ -440,10 +457,13 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
 /* The title's root signature with the translated shaders' ranges and sampler added, and the
    format-code constants when there is room for them (their parameter index in `*format_param`,
    UINT_MAX otherwise), then an array slice's table for each of the first kArrayTables tables while
-   there is room (`array_params[i]`, UINT_MAX otherwise), or nullptr. */
-ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UINT, kArrayTables>* array_params) {
+   there is room (`array_params[i]`, UINT_MAX otherwise), or nullptr. A signature that indexes a heap
+   directly also gets the heap counts when there is room (`*heap_param`), before the slices. */
+ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UINT, kArrayTables>* array_params,
+                UINT* heap_param) {
     *format_param = UINT_MAX;
     array_params->fill(UINT_MAX);
+    *heap_param = UINT_MAX;
     static const DeserializerFn deserialize = host_d3d12<DeserializerFn>("D3D12CreateVersionedRootSignatureDeserializer");
     static const SerializeFn serialize = host_d3d12<SerializeFn>("D3D12SerializeVersionedRootSignature");
     if (!deserialize || !serialize) return nullptr;
@@ -506,6 +526,17 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UI
             params.push_back(codes);
             values += kFormatSlots;
         }
+        if ((src.Flags & kDirectlyIndexedHeaps) && values + kHeapCountValues <= kRootValueLimit) {
+            D3D12_ROOT_PARAMETER1 counts{};
+            counts.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            counts.Constants.ShaderRegister = 0;
+            counts.Constants.RegisterSpace = kHeapCountSpace;
+            counts.Constants.Num32BitValues = kHeapCountValues;
+            counts.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            *heap_param = static_cast<UINT>(params.size());
+            params.push_back(counts);
+            values += kHeapCountValues;
+        }
         // Each texture dimension and the raw buffer range start at their own slice slot.
         static const D3D12_DESCRIPTOR_RANGE1 kSliceRanges[] = {
             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, kArraySpaceMeta, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSliceMeta},
@@ -559,6 +590,7 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UI
             out = nullptr;
             *format_param = UINT_MAX;
             array_params->fill(UINT_MAX);
+            *heap_param = UINT_MAX;
         }
         if (errors) errors->Release();
     }
@@ -585,11 +617,12 @@ bool bx_console_shaders_enabled() {
 namespace {
 /* Keeps the layout of the title's blob with the host root signature just created from it. */
 void remember_layout(void* host_root, const void* blob, size_t size, UINT format_param,
-                     const std::array<UINT, kArrayTables>& array_params) {
+                     const std::array<UINT, kArrayTables>& array_params, UINT heap_param) {
     std::shared_ptr<RootLayout> layout = read_layout(blob, size);
     if (layout) {
         layout->format_param = format_param;
         layout->array_params = array_params;
+        layout->heap_param = heap_param;
     }
     std::lock_guard<std::mutex> guard(g_root_lock);
     if (layout) {
@@ -604,14 +637,14 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
                                          void** ppv) {
     if (bx_console_shaders_enabled() && blob && size) {
         static std::atomic<uint64_t> refused{0};
-        UINT format_param = UINT_MAX;
+        UINT format_param = UINT_MAX, heap_param = UINT_MAX;
         std::array<UINT, kArrayTables> array_params{};
-        ID3DBlob* wide = widen(blob, size, &format_param, &array_params);
+        ID3DBlob* wide = widen(blob, size, &format_param, &array_params, &heap_param);
         if (wide) {
             const HRESULT hr = device->CreateRootSignature(node_mask, wide->GetBufferPointer(), wide->GetBufferSize(), riid, ppv);
             wide->Release();
             if (SUCCEEDED(hr)) {
-                remember_layout(*ppv, blob, size, format_param, array_params);
+                remember_layout(*ppv, blob, size, format_param, array_params, heap_param);
                 return hr;
             }
         }
@@ -624,7 +657,7 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
         const HRESULT hr = device->CreateRootSignature(node_mask, blob, size, riid, ppv);
         std::array<UINT, kArrayTables> none{};
         none.fill(UINT_MAX);
-        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX, none);
+        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX, none, UINT_MAX);
         return hr;
     }
     return device->CreateRootSignature(node_mask, blob, size, riid, ppv);
@@ -654,6 +687,7 @@ struct BxConsolePipeline {
     std::vector<BxConsoleUse> formats;                // typed buffers, in format-code slot order
     std::vector<BxConsoleArray> arrays;               // tables read at computed entries
     UINT format_param = UINT_MAX;                     // host root parameter of the format codes
+    UINT heap_param = UINT_MAX;                       // host root parameter of the heap counts (USE HEAPS)
     std::unordered_map<std::string, ID3D12PipelineState*> variants;
     ID3D12PipelineState* host_compute = nullptr;
 
@@ -998,6 +1032,17 @@ bool parse_format_line(const std::string& line, BxConsolePipeline* p, const Root
     return true;
 }
 
+/* A `USE HEAPS` line (#715): the pipeline indexes the bound heaps directly and reads their counts.
+   True when `line` was one. */
+bool parse_heaps_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
+    if (line != "USE HEAPS") return false;
+    p->heap_param = root ? root->heap_param : UINT_MAX;
+    if (p->heap_param == UINT_MAX && why.empty()) {
+        why = "it indexes the descriptor heaps directly, whose counts need root constants its root signature has no room for";
+    }
+    return true;
+}
+
 /* Translates and compiles the pair, and builds the host input layout. Called once, locked. */
 void prepare(BxConsolePipeline* p) {
     p->state = BxConsolePipeline::State::Failed;
@@ -1058,7 +1103,8 @@ void prepare(BxConsolePipeline* p) {
                 e.AlignedByteOffset = d;
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
-            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why)) {
+            } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why) &&
+                       !parse_heaps_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
@@ -1254,6 +1300,12 @@ bool bx_console_pipeline_formats(BxConsolePipeline* p, const BxConsoleUse** form
     *count = p->formats.size();
     *param = p->format_param;
     return true;
+}
+
+UINT bx_console_pipeline_heap_param(BxConsolePipeline* p) {
+    if (!p) return UINT_MAX;
+    std::lock_guard<std::mutex> guard(p->lock);
+    return p->state == BxConsolePipeline::State::Ready ? p->heap_param : UINT_MAX;
 }
 
 UINT bx_console_array_ring_size() {
