@@ -906,7 +906,7 @@ std::shared_ptr<BxConsolePipeline> bx_console_pipeline_create(ID3D12Device* devi
     if (p->rt_at != SIZE_MAX) {
         D3D12_RT_FORMAT_ARRAY formats{};
         std::memcpy(&formats, &p->stream[p->rt_at], sizeof(formats));
-        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_format(f);
+        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_rt_format(f);
         std::memcpy(&p->stream[p->rt_at], &formats, sizeof(formats));
     }
     p->ds_at = bx_stream_payload(p->stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
