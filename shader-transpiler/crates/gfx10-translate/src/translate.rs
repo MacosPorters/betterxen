@@ -3674,6 +3674,14 @@ impl Translator {
                     "{d} = ({a} == 0u ? 0xffffffffu : 31u - firstbithigh({a}));"
                 ));
             }
+            "v_ffbh_i32_e32" | "v_ffbh_i32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                // RDNA counts from the MSB to the first bit differing from the sign bit; -1 for 0 and -1.
+                self.emit(format!(
+                    "{{ uint bx_x = {a}; {d} = (bx_x == 0u || bx_x == 0xffffffffu) ? 0xffffffffu : (31u - firstbithigh(asint(bx_x))); }}"
+                ));
+            }
             "v_ffbl_b32_e32" | "v_ffbl_b32_e64" => {
                 let a = self.source(inst, 0, false)?;
                 let d = self.dst(&ops[0])?;
@@ -3871,18 +3879,19 @@ impl Translator {
                 }
             }
             "v_readlane_b32" => {
-                if !self.wave64() {
-                    return refuse(format!("instruction '{inst}'"));
-                }
                 let a = self.source(inst, 0, false)?;
                 let lane = self.source(inst, 1, false)?;
                 if let Some((n, _)) = ops[0].sgpr() {
                     self.sprov.insert(n, Prov::Unknown);
                 }
                 let d = self.dst(&ops[0])?;
-                self.uses_wave64 = true;
-                self.uses_gi = true;
-                self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+                if self.wave64() {
+                    self.uses_wave64 = true;
+                    self.uses_gi = true;
+                    self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+                } else {
+                    self.emit(format!("{d} = WaveReadLaneAt({a}, ({lane}) & 31u);"));
+                }
             }
             "v_writelane_b32" => {
                 if !self.wave64() {
@@ -4087,6 +4096,7 @@ impl Translator {
             "image_load" | "image_load_mip" => self.image_load(inst)?,
             "image_store" | "image_store_mip" => self.image_store(inst)?,
             _ if name.starts_with("image_gather4") => self.image_gather(inst)?,
+            "image_get_lod" => self.image_get_lod(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
@@ -5291,6 +5301,60 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         Ok(())
     }
 
+    /// `image_get_lod` in a pixel shader: channel 0 is clamped LOD (`CalculateLevelOfDetail`),
+    /// channel 1 is unclamped LOD (`CalculateLevelOfDetailUnclamped`).
+    fn image_get_lod(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.stage != Stage::Pixel {
+            return refuse(format!("'{inst}': image_get_lod outside a pixel shader"));
+        }
+        let mut locals = String::new();
+        let tex = self.image_texture(inst, &[0, 1, 2, 3, 4, 5], &mut locals)?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if inst.mods.dmask == 0 || (inst.mods.dmask & !0x3) != 0 {
+            return refuse(format!("'{inst}'"));
+        }
+        let coord_regs: u16 = match inst.mods.dim {
+            0 | 4 => 1,
+            1 | 5 => 2,
+            2 | 3 => 3,
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let coords = self.float_addr(inst, 0, coord_regs)?;
+        let sampler = self.image_sampler(inst, &mut locals)?;
+        let clamped = if (inst.mods.dmask & 1) != 0 {
+            format!("{tex}.CalculateLevelOfDetail({sampler}, {coords})")
+        } else {
+            "0.0f".to_string()
+        };
+        let unclamped = if (inst.mods.dmask & 2) != 0 {
+            format!("{tex}.CalculateLevelOfDetailUnclamped({sampler}, {coords})")
+        } else {
+            "0.0f".to_string()
+        };
+        let read = self.image_read(
+            &locals,
+            &format!("float4({clamped}, {unclamped}, 0.0f, 0.0f)"),
+        );
+        self.emit(read);
+        let mut out = 0u16;
+        for bit in 0..2u8 {
+            if (inst.mods.dmask & (1 << bit)) != 0 {
+                if out >= u16::from(count) {
+                    return refuse(format!("'{inst}'"));
+                }
+                let comp = if bit == 0 { "x" } else { "y" };
+                let reg = d + out;
+                self.emit(format!("  v{reg} = asuint(r.{comp});"));
+                self.write_v(reg);
+                out += 1;
+            }
+        }
+        self.emit("}");
+        Ok(())
+    }
+
     fn export(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         if self.stage == Stage::Mesh {
             return self.mesh_export(inst);
@@ -5928,12 +5992,30 @@ pub fn translate_pair_rooted(
     ps: &[Inst],
     root: Option<&RootLayout>,
 ) -> Result<Translation, Unsupported> {
+    translate_pair_with_code(
+        vs,
+        ps,
+        root,
+        crate::shader_code::ShaderCode::default(),
+        crate::shader_code::ShaderCode::default(),
+    )
+}
+
+pub(crate) fn translate_pair_with_code(
+    vs: &[Inst],
+    ps: &[Inst],
+    root: Option<&RootLayout>,
+    vs_code: crate::shader_code::ShaderCode,
+    ps_code: crate::shader_code::ShaderCode,
+) -> Result<Translation, Unsupported> {
     let translator = |stage| match root {
         Some(layout) => Translator::with_root(stage, layout.clone()),
         None => Translator::new(stage),
     };
     let mut vt = translator(Stage::Vertex);
     let mut pt = translator(Stage::Pixel);
+    vt.shader_code = vs_code;
+    pt.shader_code = ps_code;
     vt.run(vs)?;
     pt.run(ps)?;
     share_graphics_format_slots(&mut vt, &mut pt)?;
@@ -6201,12 +6283,13 @@ pub fn translate_mesh_pair_rooted(
 ) -> Result<MeshTranslation, Unsupported> {
     let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
     mt.run(ms)?;
-    finish_mesh_pair(&mut mt, ps, root)
+    finish_mesh_pair(&mut mt, ps, crate::shader_code::ShaderCode::default(), root)
 }
 
 pub(crate) fn finish_mesh_pair(
     mt: &mut Translator,
     ps: Option<&[Inst]>,
+    ps_code: crate::shader_code::ShaderCode,
     root: Option<&RootLayout>,
 ) -> Result<MeshTranslation, Unsupported> {
     let Some(ps) = ps else {
@@ -6223,6 +6306,7 @@ pub(crate) fn finish_mesh_pair(
         Some(layout) => Translator::with_root(Stage::Pixel, layout.clone()),
         None => Translator::new(Stage::Pixel),
     };
+    pt.shader_code = ps_code;
     pt.run(ps)?;
     share_graphics_format_slots(mt, &mut pt)?;
     let (ms_hlsl, params) = build_ms_for_attrs(mt, Some(&pt.attrs))?;
