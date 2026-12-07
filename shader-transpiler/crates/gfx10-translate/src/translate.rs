@@ -966,7 +966,7 @@ pub struct Translator {
     dpp64_conds: Vec<String>,
     /// Mesh shader: the most vertices and primitives one group outputs (`PSV0`).
     pub(crate) ms_clip_distances: Option<u32>,
-    pub(crate) mesh_code: crate::mesh_code::MeshCode,
+    pub(crate) shader_code: crate::shader_code::ShaderCode,
     ms_max_vertices: u32,
     ms_max_primitives: u32,
     /// Mesh shader: reads `s3` (wave index in bits 27:24) or `v5` (group index above bit 7)
@@ -1031,7 +1031,7 @@ impl Translator {
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
             ms_clip_distances: None,
-            mesh_code: crate::mesh_code::MeshCode::default(),
+            shader_code: crate::shader_code::ShaderCode::default(),
             ms_max_vertices: 0,
             ms_max_primitives: 0,
             reads_entry_s3: false,
@@ -2538,13 +2538,13 @@ impl Translator {
     }
 
     fn smem_load(&mut self, inst: &Inst, ndw: u16) -> Result<(), Unsupported> {
-        if self.mesh_code.loads.contains(&inst.at) {
+        if self.shader_code.loads.contains(&inst.at) {
             let [lo, hi] = self.pair_words(&inst.ops[1])?;
             let d = self.dst(&inst.ops[0])?;
             if let Some((reg, _)) = inst.ops[0].sgpr() {
                 self.sprov.insert(reg, Prov::Unknown);
             }
-            let segment = crate::mesh_code::CODE_SEGMENT;
+            let segment = crate::shader_code::CODE_SEGMENT;
             self.emit(format!(
                 "{d} = {hi} == {segment}u ? bx_code_word({lo}) : 0u;"
             ));
@@ -3310,7 +3310,7 @@ impl Translator {
                 }
                 self.fetch_call = true;
             }
-            "s_getpc_b64" if self.mesh_code.relocations.contains(&inst.at) => {
+            "s_getpc_b64" if self.shader_code.relocations.contains(&inst.at) => {
                 let (reg, _) = ops[0]
                     .sgpr()
                     .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -3322,7 +3322,7 @@ impl Translator {
                 self.sprov.insert(reg, Prov::Unknown);
                 self.sprov.insert(reg + 1, Prov::Unknown);
                 let pc = (inst.at + inst.words.len()) * 4;
-                let segment = crate::mesh_code::CODE_SEGMENT;
+                let segment = crate::shader_code::CODE_SEGMENT;
                 self.emit(format!("{lo} = {pc}u; {hi} = {segment}u;"));
             }
             "s_addc_u32" => {
@@ -4253,7 +4253,7 @@ impl Translator {
         } else {
             (&inst.ops[0], &inst.ops[1], &inst.ops[2])
         };
-        if !store && self.mesh_code.loads.contains(&inst.at) {
+        if !store && self.shader_code.loads.contains(&inst.at) {
             let (reg, _) = vaddr_op
                 .vgpr()
                 .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -4267,7 +4267,7 @@ impl Translator {
                 false,
             )?;
             let d = self.dst(vdata_op)?;
-            let segment = crate::mesh_code::CODE_SEGMENT;
+            let segment = crate::shader_code::CODE_SEGMENT;
             self.emit(format!(
                 "{d} = {hi} == {segment}u ? bx_code_word({lo}) : 0u;"
             ));
@@ -5182,16 +5182,16 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
 
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if !self.mesh_code.loads.is_empty() {
+        if !self.shader_code.loads.is_empty() {
             let words = self
-                .mesh_code
+                .shader_code
                 .data
                 .iter()
                 .map(|w| format!("0x{w:08x}u"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let start = self.mesh_code.start * 4;
-            let len = self.mesh_code.data.len();
+            let start = self.shader_code.start * 4;
+            let len = self.shader_code.data.len();
             out.push(format!(
                 "static const uint bx_code_data[{len}] = {{ {words} }};"
             ));
@@ -5979,7 +5979,22 @@ pub fn translate_compute_rooted(
     numthreads: [u32; 3],
     root: Option<&RootLayout>,
 ) -> Result<ComputeTranslation, Unsupported> {
+    translate_compute_with_code(
+        cs,
+        numthreads,
+        root,
+        crate::shader_code::ShaderCode::default(),
+    )
+}
+
+pub(crate) fn translate_compute_with_code(
+    cs: &[Inst],
+    numthreads: [u32; 3],
+    root: Option<&RootLayout>,
+    code: crate::shader_code::ShaderCode,
+) -> Result<ComputeTranslation, Unsupported> {
     let mut ct = Translator::with_compute(numthreads, root.cloned());
+    ct.shader_code = code;
     ct.run(cs)?;
     let cs_hlsl = build_cs(&ct)?;
     let use_line = |kind: &str, (table, entry): (u32, u32)| {
