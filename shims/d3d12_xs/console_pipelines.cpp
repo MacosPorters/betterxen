@@ -48,6 +48,17 @@
  * dispatch, bound to that parameter and filled at submission (console_descriptors.cpp); a table
  * spanning more than kArrayEntries entries is read up to there (logged).
  *
+ * Constant samplers (#750). A shader that builds its sampler words from constants samples through
+ * the static sampler of the same state in a bank widen() adds to every root signature at space 800
+ * (register = filter index * 7 + address index, kBankFilters x kBankAddresses, the order of
+ * gfx10-translate's sampler.rs), named in a `USE ISMP <register>` layout line. A root signature is
+ * created before the pipelines that use it are translated, so the bank cannot be chosen per shader;
+ * it holds every filter with equal min/mag filters and every address mode shared by U, V and W,
+ * with no LOD bias and an unclamped LOD range. Constant samplers outside it, and sampler words the
+ * shader builds from values not known at translation, keep the fallback sampler (`SMP0 <reason>`
+ * lines, logged as console_sampler_fallback). BX_INLINE_SAMPLERS=0 leaves the bank out: such
+ * pipelines are then not drawn (logged). The bank costs Mullion 32 bytes per entry per draw.
+ *
  * Mesh-shader pipelines (#814). A refused pipeline of a console mesh shader and a pixel shader is
  * kept the same way, its mesh shader in the vertex shader's place. It is translated by
  * bx_shader_translate_mesh_pair_rooted, the mesh shader compiled with ms_6_5, and the host
@@ -75,6 +86,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -109,6 +121,33 @@ constexpr UINT kArraySpaceMeta = 700;
 constexpr UINT kArraySpace1d = 800;
 constexpr UINT kArrayEntries = 4096;
 constexpr UINT kArrayTables = 8;         // tables that may have a slice (console_descriptors.cpp kTables)
+/* The constant-sampler bank (#750; gfx10-translate sampler.rs INLINE_SAMPLER_SPACE, BANK_FILTERS,
+ * BANK_ADDRESSES, in the same order). */
+constexpr UINT kInlineSamplerSpace = 800;
+struct BankFilter {
+    D3D12_FILTER filter;
+    UINT anisotropy;
+};
+constexpr BankFilter kBankFilters[] = {
+    {D3D12_FILTER_MIN_MAG_MIP_POINT, 1},        {D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR, 1},
+    {D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT, 1}, {D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1},
+    {D3D12_FILTER_ANISOTROPIC, 2},              {D3D12_FILTER_ANISOTROPIC, 4},
+    {D3D12_FILTER_ANISOTROPIC, 8},              {D3D12_FILTER_ANISOTROPIC, 16},
+};
+struct BankAddress {
+    D3D12_TEXTURE_ADDRESS_MODE mode;
+    D3D12_STATIC_BORDER_COLOR border;
+};
+constexpr BankAddress kBankAddresses[] = {
+    {D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK},
+    {D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK},
+    {D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK},
+    {D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK},
+    {D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK},
+    {D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK},
+    {D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE},
+};
+constexpr UINT kBankEntries = static_cast<UINT>(std::size(kBankFilters) * std::size(kBankAddresses));
 
 bool env_is_one(const char* name) {
     char value[8] = {};
@@ -124,6 +163,18 @@ bool texture_arrays_enabled() {
     static const bool on = [] {
         char value[4] = {};
         const DWORD n = GetEnvironmentVariableA("BX_TEXTURE_ARRAYS", value, sizeof(value));
+        return !(n == 1 && value[0] == '0');
+    }();
+    return on;
+}
+
+/* BX_INLINE_SAMPLERS=0 leaves the constant-sampler bank (#750) out of widened root signatures, and
+ * pipelines that sample through it are not drawn (logged). On unless set to 0; for attributing a
+ * run (AGENTS.md Section 10). */
+bool inline_samplers_enabled() {
+    static const bool on = [] {
+        char value[4] = {};
+        const DWORD n = GetEnvironmentVariableA("BX_INLINE_SAMPLERS", value, sizeof(value));
         return !(n == 1 && value[0] == '0');
     }();
     return on;
@@ -398,6 +449,7 @@ struct RootLayout {
     UINT flags = 0;
     UINT format_param = UINT_MAX;   // the host root parameter of the format codes, if appended
     std::array<UINT, kArrayTables> array_params{};   // per title parameter: the host parameter of its slice, or UINT_MAX
+    bool inline_bank = false;       // the constant-sampler bank (#750) is in the host root signature
     UINT heap_param = UINT_MAX;     // the host root parameter of the heap counts, if appended
 };
 
@@ -457,13 +509,15 @@ std::shared_ptr<RootLayout> read_layout(const void* blob, size_t size) {
 /* The title's root signature with the translated shaders' ranges and sampler added, and the
    format-code constants when there is room for them (their parameter index in `*format_param`,
    UINT_MAX otherwise), then an array slice's table for each of the first kArrayTables tables while
-   there is room (`array_params[i]`, UINT_MAX otherwise), or nullptr. A signature that indexes a heap
-   directly also gets the heap counts when there is room (`*heap_param`), before the slices. */
+   there is room (`array_params[i]`, UINT_MAX otherwise), and the constant-sampler bank when enabled
+   (`*inline_bank`), or nullptr. A signature that indexes a heap directly also gets the heap counts
+   when there is room (`*heap_param`), before the slices. */
 ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UINT, kArrayTables>* array_params,
-                UINT* heap_param) {
+                UINT* heap_param, bool* inline_bank) {
     *format_param = UINT_MAX;
     array_params->fill(UINT_MAX);
     *heap_param = UINT_MAX;
+    *inline_bank = false;
     static const DeserializerFn deserialize = host_d3d12<DeserializerFn>("D3D12CreateVersionedRootSignatureDeserializer");
     static const SerializeFn serialize = host_d3d12<SerializeFn>("D3D12SerializeVersionedRootSignature");
     if (!deserialize || !serialize) return nullptr;
@@ -578,6 +632,25 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UI
         s.RegisterSpace = kFirstSpace;
         s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         samplers.push_back(s);
+        if (inline_samplers_enabled()) {
+            UINT reg = 0;
+            for (const BankFilter& f : kBankFilters) {
+                for (const BankAddress& a : kBankAddresses) {
+                    D3D12_STATIC_SAMPLER_DESC b{};
+                    b.Filter = f.filter;
+                    b.AddressU = b.AddressV = b.AddressW = a.mode;
+                    b.MaxAnisotropy = f.anisotropy;
+                    b.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                    b.BorderColor = a.border;
+                    b.MaxLOD = D3D12_FLOAT32_MAX;
+                    b.ShaderRegister = reg++;   // filter index * std::size(kBankAddresses) + address index
+                    b.RegisterSpace = kInlineSamplerSpace;
+                    b.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                    samplers.push_back(b);
+                }
+            }
+            *inline_bank = true;
+        }
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC wide{};
         wide.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
         wide.Desc_1_1 = src;
@@ -591,6 +664,7 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UI
             *format_param = UINT_MAX;
             array_params->fill(UINT_MAX);
             *heap_param = UINT_MAX;
+            *inline_bank = false;
         }
         if (errors) errors->Release();
     }
@@ -617,12 +691,13 @@ bool bx_console_shaders_enabled() {
 namespace {
 /* Keeps the layout of the title's blob with the host root signature just created from it. */
 void remember_layout(void* host_root, const void* blob, size_t size, UINT format_param,
-                     const std::array<UINT, kArrayTables>& array_params, UINT heap_param) {
+                     const std::array<UINT, kArrayTables>& array_params, UINT heap_param, bool inline_bank) {
     std::shared_ptr<RootLayout> layout = read_layout(blob, size);
     if (layout) {
         layout->format_param = format_param;
         layout->array_params = array_params;
         layout->heap_param = heap_param;
+        layout->inline_bank = inline_bank;
     }
     std::lock_guard<std::mutex> guard(g_root_lock);
     if (layout) {
@@ -639,12 +714,13 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
         static std::atomic<uint64_t> refused{0};
         UINT format_param = UINT_MAX, heap_param = UINT_MAX;
         std::array<UINT, kArrayTables> array_params{};
-        ID3DBlob* wide = widen(blob, size, &format_param, &array_params, &heap_param);
+        bool inline_bank = false;
+        ID3DBlob* wide = widen(blob, size, &format_param, &array_params, &heap_param, &inline_bank);
         if (wide) {
             const HRESULT hr = device->CreateRootSignature(node_mask, wide->GetBufferPointer(), wide->GetBufferSize(), riid, ppv);
             wide->Release();
             if (SUCCEEDED(hr)) {
-                remember_layout(*ppv, blob, size, format_param, array_params, heap_param);
+                remember_layout(*ppv, blob, size, format_param, array_params, heap_param, inline_bank);
                 return hr;
             }
         }
@@ -657,7 +733,7 @@ HRESULT bx_console_create_root_signature(ID3D12Device* device, UINT node_mask, c
         const HRESULT hr = device->CreateRootSignature(node_mask, blob, size, riid, ppv);
         std::array<UINT, kArrayTables> none{};
         none.fill(UINT_MAX);
-        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX, none, UINT_MAX);
+        if (SUCCEEDED(hr)) remember_layout(*ppv, blob, size, UINT_MAX, none, UINT_MAX, false);
         return hr;
     }
     return device->CreateRootSignature(node_mask, blob, size, riid, ppv);
@@ -1018,6 +1094,34 @@ bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootL
     return true;
 }
 
+/* A `USE ISMP <register>` line (a constant sampler of the bank) or a `SMP0 <reason>` line (a sample
+   that keeps the fallback sampler), #750. True when `line` was one. */
+bool parse_sampler_line(const std::string& line, const RootLayout* root, std::string& why) {
+    unsigned reg = 0;
+    if (std::sscanf(line.c_str(), "USE ISMP %u", &reg) == 1) {
+        if (reg >= kBankEntries) {
+            if (why.empty()) why = "it samples through a constant sampler beyond the bank";
+        } else if (!root || !root->inline_bank) {
+            if (why.empty()) {
+                why = inline_samplers_enabled()
+                          ? "it samples through constant samplers, and its root signature has no constant-sampler bank"
+                          : "it samples through constant samplers, whose bank BX_INLINE_SAMPLERS=0 turns off";
+            }
+        }
+        return true;
+    }
+    if (line.compare(0, 5, "SMP0 ") == 0) {
+        static std::atomic<uint64_t> fallbacks{0};
+        uint64_t total = 0;
+        if (sampled(fallbacks, &total)) {
+            log(BX_LOG_WARN, "console_sampler_fallback", "a translated shader samples through the fixed linear-wrap sampler: %.300s; total=%llu",
+                line.c_str() + 5, static_cast<unsigned long long>(total));
+        }
+        return true;
+    }
+    return false;
+}
+
 /* A `USE FMT <root parameter> <entry>` line (#822): the next format-code slot. True when `line` was one. */
 bool parse_format_line(const std::string& line, BxConsolePipeline* p, const RootLayout* root, std::string& why) {
     unsigned param = 0, entry = 0;
@@ -1104,7 +1208,7 @@ void prepare(BxConsolePipeline* p) {
                 e.InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
                 p->elements.push_back(e);
             } else if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why) &&
-                       !parse_heaps_line(line, p, root.get(), why)) {
+                       !parse_sampler_line(line, root.get(), why) && !parse_heaps_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }
@@ -1178,7 +1282,7 @@ void prepare_compute(BxConsolePipeline* p) {
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
             at = end == std::string::npos ? layout.size() : end + 1;
             if (!parse_format_line(line, p, root.get(), why) && !parse_array_line(line, p, root.get(), why) &&
-                !parse_heaps_line(line, p, root.get(), why)) {
+                !parse_sampler_line(line, root.get(), why) && !parse_heaps_line(line, p, root.get(), why)) {
                 parse_use_line(line, root.get(), p->uses, why);
             }
         }

@@ -20,6 +20,7 @@ pub mod decode;
 pub mod inflate;
 #[rustfmt::skip]
 pub mod opcodes;
+pub mod sampler;
 mod shader_code;
 pub mod translate;
 
