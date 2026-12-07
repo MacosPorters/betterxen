@@ -42,6 +42,50 @@ golden_case!(textured_pair_matches_the_prototype, "textured");
 golden_case!(alu_families_match_the_prototype, "alu");
 golden_case!(vertex_buffers_match_the_prototype, "buffers");
 
+#[test]
+fn converts_and_packs_half_words() {
+    // llvm-mc, gfx1030: convert v1, convert -v2, then pack the two low halves.
+    let insts = decode(&words(
+        "7e001501 d58a0003 22010102 d7110004 02020700 bf810000",
+    ))
+    .unwrap();
+    let hlsl = translate_compute_rooted(&insts, [32, 1, 1], None)
+        .unwrap()
+        .cs_hlsl;
+    assert!(hlsl.contains("v0 = f32tof16(asfloat(v1));"), "{hlsl}");
+    assert!(
+        hlsl.contains("v3 = f32tof16(asfloat((asuint(-asfloat(v2)))));"),
+        "{hlsl}"
+    );
+    assert!(hlsl.contains("v4 = (v0 & 0xffffu) | (v3 << 16);"), "{hlsl}");
+}
+
+#[test]
+fn preserves_vector_carry_inputs_and_scalar_xor_condition() {
+    // llvm-mc, gfx1030: e32 carry in/out, e64 reversed subtraction with carry,
+    // e64 add without carry-in, and XOR of a scalar pair with a sign-extended -1.
+    let insts = decode(&words(
+        "50060501 d52a0200 01aa0501 d70f0403 02020501 8986c108 bf810000",
+    ))
+    .unwrap();
+    let hlsl = translate_compute_rooted(&insts, [64, 1, 1], None)
+        .unwrap()
+        .cs_hlsl;
+    assert!(hlsl.contains("bool bx_ci = vcc;"), "{hlsl}");
+    assert!(hlsl.contains("uint bx_a = v2; uint bx_b = v1;"), "{hlsl}");
+    assert!(
+        hlsl.contains("m2 = exec && (bx_b > bx_a || (bx_ci && bx_a == bx_b));"),
+        "{hlsl}"
+    );
+    assert!(
+        hlsl.contains("m4 = exec && (bx_r < bx_a || (bx_ci && bx_r == 0xffffffffu));"),
+        "{hlsl}"
+    );
+    assert!(hlsl.contains("s6 = s8 ^ 4294967295u;"), "{hlsl}");
+    assert!(hlsl.contains("s7 = s9 ^ 4294967295u;"), "{hlsl}");
+    assert!(hlsl.contains("scc = (s6 | s7) != 0u;"), "{hlsl}");
+}
+
 /// Translates one stage given as instruction words, returning the refusal if any.
 fn refusal(stage: Stage, hex: &str) -> Option<String> {
     let insts = decode(&words(hex)).unwrap();
@@ -1551,7 +1595,7 @@ fn multi_wave_compute_barrier_swizzle_wqm_and_ternary_ops() {
 
 /// Descriptor indexing: an 8-dword texture descriptor loaded from a root table at a byte offset the
 /// shader computes (`s_load_dwordx8 s[12:19], s[8:9], s10`) is entry `s10 / 32` of that table (a
-/// console CBV/SRV/UAV descriptor is 32 bytes), read from the texture slots (2 + 2e) of the
+/// console CBV/SRV/UAV descriptor is 32 bytes), read from the texture slots (2 + 4e) of the
 /// table's array slice, with the entry clamped to the slice's trailing null entry, and named in a
 /// `USE TEXARR` layout line. Encodings from llvm-mc (gfx1030).
 #[test]
@@ -1595,7 +1639,7 @@ fn a_texture_at_a_computed_table_entry_is_read_from_an_array() {
         "ByteAddressBuffer bxarrmeta0 : register(t0, space700);",
         "uint bx_arre0(uint i) { uint n = bxarrmeta0.Load(0u); return min(i, n); }",
         "s12 = s10 >> 5;",
-        "texarr0_2d[bx_arre0(s12) * 2u].Load(",
+        "texarr0_2d[bx_arre0(s12) * 4u].Load(",
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
@@ -1654,14 +1698,14 @@ fn buffers_at_computed_table_entries_are_read_from_an_array() {
         "s20 = s11 >> 5;",
         "s12 = s10 >> 5;",
         // Buffer slot 3 + 2e is element 2e + 1 of the array, which starts at slot 2.
-        "bxbufarr0[bx_arre0(i) * 2u + 1u].Load(a & ~3u)",
+        "bxbufarr0[bx_arre0(i) * 4u].Load(a & ~3u)",
         // Entry e's format code and stride: metadata words 1 + 2e and 2 + 2e.
         "bxarrmeta0.Load(4u + 8u * bx_arre0(i))",
         "bxarrmeta0.Load(8u + 8u * bx_arre0(i))",
         "bx_arrfmt0(s20, (v3), (0u))",
         "bx_arrb0(s20, (0u) * bx_arrstride0(s20) + (v13 + 0u) + 0u)",
         "s26 = bx_arrw0(s20, ((0u) & ~3u) + 0u);",
-        "texarr0_2d[bx_arre0(s12) * 2u].Load(",
+        "texarr0_2d[bx_arre0(s12) * 4u].Load(",
     ] {
         assert!(h.contains(expected), "missing `{expected}` in:\n{h}");
     }
@@ -1883,10 +1927,50 @@ fn mesh_shader_without_pixel_shader() {
         None,
     )
     .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!t.ms_hlsl.contains("float4 param0 : PARAM0"));
+    assert!(with_ps.ms_hlsl.contains("float4 param0 : PARAM0"));
+    assert!(with_ps.ps_hlsl.contains("float4 attr0 : PARAM0"));
+}
+
+/// The mesh stage reads table entry 1 (s16); the pixel stage reads entry 0 (s8).
+/// Both use an unformatted descriptor and take the format from the pipeline's root constants.
+#[test]
+fn mesh_pipeline_shares_typed_buffer_format_slots() {
+    use gfx10_translate::translate_mesh_pair_rooted;
+    let load = |table, offset| {
+        format!("{table} be930380 f4080509 {offset} 7e280280 bf8cc07f e0002000 80051514 bf8c3f70")
+    };
+    let ms = decode(&words(&format!(
+        "{} {MESH_TRIANGLE}",
+        load("be920310", "fa000020")
+    )))
+    .unwrap();
+    let ps = decode(&words(&format!(
+        "{} f800180f 15151515 bf810000",
+        load("be920308", "fa000000")
+    )))
+    .unwrap();
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+        ..RootLayout::default()
+    };
+    let translate = |ps| translate_mesh_pair_rooted(&ms, ps, [128, 1, 1], 128, 128, Some(&root));
+    let linked = translate(Some(&ps)).unwrap();
     assert_eq!(
-        t.ms_hlsl, with_ps.ms_hlsl,
-        "the mesh shader does not depend on the pixel shader"
+        linked.layout,
+        "USE CB 0\nUSE CB 1\nUSE FMT 0 0\nUSE FMT 0 1\n"
     );
+    assert!(linked.ms_hlsl.contains("uint c = bx_fmt[0][1];"));
+    assert!(linked.ps_hlsl.contains("uint c = bx_fmt[0][0];"));
+    let depth = translate(None).unwrap();
+    assert_eq!(depth.layout, "USE CB 1\nUSE FMT 0 1\n");
+    assert!(depth.ms_hlsl.contains("uint c = bx_fmt[0][0];"));
 }
 
 #[test]
@@ -2058,7 +2142,6 @@ fn code_reached_only_by_a_branch_keeps_the_branch_provenance() {
     );
     assert_eq!(err, None);
 }
-
 /// SM 6.6 directly indexed heaps in a pixel shader (#715): the heap pointers follow the root values
 /// (docs/research/console-shader-abi.md). Encodings from llvm-mc -show-encoding (gfx1030):
 ///   s_mov_b32 s16, s10; s_mov_b32 s18, s11; s_mov_b32 s17, 0; s_mov_b32 s19, 0;
@@ -2163,4 +2246,51 @@ fn directly_indexed_pixel_heaps_use_the_captured_descriptor_indices() {
     );
     root.flags = 0x400;
     assert!(translate_pair_rooted(&vs, &ps, Some(&root)).is_err());
+}
+
+/// Typed UAV buffer stores (`buffer_store_format_x/xy/xyz/xyzw`) emit `bx_fmtstore` using the
+/// binding's `BXFMT` slot and declare the target as `RWByteAddressBuffer` without a `CB` helper.
+/// Non-table descriptors are refused.
+#[test]
+fn typed_buffer_stores_pack_by_the_format_code() {
+    let root = RootLayout {
+        parameters: vec![RootParameter {
+            kind: RootKind::Table,
+            values: 0,
+            register: 0,
+            space: 0,
+        }],
+        memory_based: false,
+        ..RootLayout::default()
+    };
+    // s_mov_b32 s20, s4; s_mov_b32 s21, 0; s_load_dwordx4 s[12:15], s[20:21], 0x0;
+    // s_waitcnt lgkmcnt(0); v_mov_b32 v4, 0x3f800000; v_mov_b32 v5, 0x3f000000;
+    // v_mov_b32 v6, 0x3e800000; v_mov_b32 v7, 0x3f800000;
+    // buffer_store_format_xyzw v[4:7], v0, s[12:15], 0 idxen; s_endpgm
+    let cs = decode(&words(
+        "be940304 be950380 f408030a fa000000 bf8cc07f 7e0802f2 7e0a02f0 7e0c02ff 3e800000 \
+         7e0e02f2 e01c2000 80030400 bf810000",
+    ))
+    .unwrap();
+    let t = translate_compute_rooted(&cs, [1, 1, 1], Some(&root)).unwrap_or_else(|e| panic!("{e}"));
+    let h = &t.cs_hlsl;
+    assert!(h.contains("cbuffer BXFMT"), "{h}");
+    assert!(h.contains("RWByteAddressBuffer uavbuf0"), "{h}");
+    assert!(h.contains("void bx_fmtstore0("), "{h}");
+    assert!(!h.contains("bx_fmtload0"), "{h}");
+    assert!(
+        h.contains("bx_fmtstore0(v0, 0u, uint4(v4, v5, v6, v7), 4u);"),
+        "{h}"
+    );
+    assert!(t.layout.contains("USE UAVBUF 0"), "{}", t.layout);
+    assert!(t.layout.contains("USE FMT 0 0"), "{}", t.layout);
+
+    // Non-table descriptor (s[12:15] never loaded from a descriptor table) must be refused.
+    let bad = decode(&words("e01c0000 80030400 bf810000")).unwrap();
+    let err = translate_compute_rooted(&bad, [1, 1, 1], Some(&root)).unwrap_err();
+    assert!(
+        err.0
+            .contains("only descriptor-table UAV buffers have a format code"),
+        "{err}"
+    );
 }
