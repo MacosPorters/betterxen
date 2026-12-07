@@ -45,6 +45,10 @@ std::shared_ptr<BxConsolePipeline> bx_console_compute_pipeline_create(ID3D12Devi
 /* True when `pipeline` is a compute pipeline (as opposed to a vertex/pixel graphics pair). */
 bool bx_console_pipeline_is_compute(const BxConsolePipeline* pipeline);
 
+/* Sanitizes rasterizer fields a console title may assume are always supported (conservative
+   rasterization, unsupported forced sample counts) against the host device's reported support. */
+void bx_host_rasterizer(ID3D12Device* device, D3D12_RASTERIZER_DESC& rasterizer, const char* where);
+
 /* The host pipeline for a draw on `list` with its bound render targets: translated, compiled and
    created on first use. nullptr when the pipeline cannot be translated or created (logged); the
    draw is then skipped by the caller. */
@@ -77,15 +81,25 @@ bool bx_console_pipeline_info(BxConsolePipeline* pipeline, ID3D12Device** device
    pipeline is translated. */
 bool bx_console_pipeline_formats(BxConsolePipeline* pipeline, const BxConsoleUse** formats, size_t* count, UINT* param);
 
+/* The host root parameter of the bound heaps' descriptor counts (resource, sampler) a translated
+   pipeline that indexes the heaps directly reads (#715), or UINT_MAX: none, or not translated yet. */
+UINT bx_console_pipeline_heap_param(BxConsolePipeline* pipeline);
+
 /* A table a translated pipeline reads at computed entries (descriptor indexing: `USE TEXARR <root
    parameter> <dim>` and `USE BUFARR <root parameter>` lines). Each draw or dispatch reads it through
    an array slice of `span` + 1 host entries (console_descriptors.cpp), bound to root parameter
    `host_param`, which widen() appended for the table. */
+inline constexpr UINT kBxSliceStride = 4;
+inline constexpr UINT kBxSliceMeta = 1;
+inline constexpr UINT kBxSlice2d = 2;
+inline constexpr UINT kBxSliceBuffer = 3;
+inline constexpr UINT kBxSlice1d = 4;
+inline constexpr UINT kBxSlice2dArray = 5;
 struct BxConsoleArray {
     UINT param;        // the title's root parameter of the table
     UINT span;         // entries of the table the slice holds (at most kArrayEntries)
     UINT host_param;   // the host root parameter of the slice
-    bool textures;     // read as textures
+    uint32_t texture_dims;  // bits indexed by the MIMG dimension field
     bool buffers;      // read as buffers
 };
 /* The tables a translated pipeline reads at computed entries. False before the pipeline is ready. */

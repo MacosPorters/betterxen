@@ -296,6 +296,8 @@ void bx_xbox_bound_memory_reset(IUnknown* host_list);
  * With `held`, the host buffer is also returned with a reference the caller releases. */
 bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D3D12_GPU_VIRTUAL_ADDRESS* host,
                                  ID3D12Resource** held = nullptr);
+// A referenced buffer and host-relative offset for a GPU read by title address.
+ID3D12Resource* bx_xbox_title_buffer_for_read(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, UINT64* offset);
 void bx_xbox_refresh_bound_memory(ID3D12CommandList* const* host_lists, UINT count);
 UINT bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE type);
 /* Command-allocator memory (pipelines.cpp, #806): which allocator a host list records with, and
@@ -368,6 +370,8 @@ void STDMETHODCALLTYPE bx_xbox_list_wait32_x(void* self, D3D12_GPU_VIRTUAL_ADDRE
                                               UINT reference, UINT mask, UINT flags);
 
 /* GPU value writes into title memory (gpu_writes.cpp). */
+// Retain recorded objects through list reset/release and any in-flight submissions.
+void bx_xbox_list_hold(ID3D12GraphicsCommandList* list, IUnknown* object);
 void bx_xbox_gpu_writes_reset(IUnknown* host_list);
 void STDMETHODCALLTYPE bx_xbox_list_write32_bop_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT value, UINT flush, UINT flags);
 void STDMETHODCALLTYPE bx_xbox_list_write64_bop_x(void* self, D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 value, UINT flush, UINT flags);
@@ -415,6 +419,11 @@ void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void*
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+/* descriptor_heaps.cpp: the bound heaps' descriptor counts are noted per list (#715), then bound.
+   bx_xbox_list_heap_counts gives the CBV/SRV/UAV and sampler counts, 0 for a type not bound. */
+void STDMETHODCALLTYPE bx_xbox_list_set_descriptor_heaps(void* self, UINT count, ID3D12DescriptorHeap* const* heaps);
+void bx_xbox_list_heap_counts(ID3D12GraphicsCommandList* list, UINT counts[2]);
+void bx_xbox_list_heaps_forget(ID3D12GraphicsCommandList* list);
 /* pipelines.cpp: the table handle is noted for translated console draws, then bound. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
 void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);

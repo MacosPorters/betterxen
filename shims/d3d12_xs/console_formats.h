@@ -141,6 +141,8 @@ inline D3D12_HEAP_FLAGS bx_host_heap_flags(D3D12_HEAP_FLAGS flags, const char* w
 inline D3D12_RESOURCE_STATES bx_host_state(D3D12_RESOURCE_STATES state, const char* where) {
     const D3D12_RESOURCE_STATES host = bx_host_state(state);
     bx_note_xbox_bits(BxXboxField::State, state, host, where);
+    // The shim can copy an indirect argument on the GPU before dispatching it.
+    if (host & D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) return host | D3D12_RESOURCE_STATE_COPY_SOURCE;
     return host;
 }
 inline D3D12_COMMAND_QUEUE_FLAGS bx_host_queue_flags(D3D12_COMMAND_QUEUE_FLAGS flags, const char* where) {

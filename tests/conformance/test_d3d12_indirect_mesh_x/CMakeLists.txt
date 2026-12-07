@@ -1,0 +1,3 @@
+add_executable(test_d3d12_indirect_mesh_x main.cpp)
+target_compile_definitions(test_d3d12_indirect_mesh_x PRIVATE WIDL_EXPLICIT_AGGREGATE_RETURNS)
+target_link_libraries(test_d3d12_indirect_mesh_x PRIVATE d3d12_xs kernel32 uuid)

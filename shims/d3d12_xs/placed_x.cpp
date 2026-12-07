@@ -1836,6 +1836,38 @@ bool bx_xbox_title_memory_gpu_va(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, D
     return true;
 }
 
+ID3D12Resource* bx_xbox_title_buffer_for_read(D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size, UINT64* offset) {
+    if (!title || !size || size > UINT64_MAX - title) return nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        const size_t i = buffer_holding_locked(title, size);
+        if (i != SIZE_MAX) {
+            const Shadow& s = g_shadows[i];
+            const UINT64 at = title - s.title_va;
+            // A committed allocation can contain padding past the logical buffer.
+            if (at > s.desc.Width || size > s.desc.Width - at) return nullptr;
+            *offset = s.host_bias + at;
+            s.host->AddRef();
+            return s.host;
+        }
+        bool truncated = false;
+        for_candidates_locked(title, title + 1, [&](size_t candidate) {
+            const Shadow& s = g_shadows[candidate];
+            if (s.buffer && title >= s.title_va && title - s.title_va < s.size) {
+                const UINT64 at = title - s.title_va;
+                truncated = at > s.desc.Width || size > s.desc.Width - at;
+            }
+            return truncated;
+        });
+        if (truncated) return nullptr;
+    }
+    ID3D12Resource* buffer = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS host_va = 0;
+    if (!bx_xbox_title_memory_gpu_va(title, size, &host_va, &buffer)) return nullptr;
+    *offset = host_va - buffer->GetGPUVirtualAddress();
+    return buffer;
+}
+
 bool bx_xbox_bind_title_memory(ID3D12GraphicsCommandList* list, D3D12_GPU_VIRTUAL_ADDRESS title, UINT64 size,
                                D3D12_GPU_VIRTUAL_ADDRESS* host) {
     if (!list || !title || !size || size > kMaxBoundBytes) return false;
