@@ -99,6 +99,7 @@ constexpr UINT kArraySpace2d = 400;
 constexpr UINT kArraySpace2dArray = 500;
 constexpr UINT kArraySpaceBuffer = 600;
 constexpr UINT kArraySpaceMeta = 700;
+constexpr UINT kArraySpace1d = 800;
 constexpr UINT kArrayEntries = 4096;
 constexpr UINT kArrayTables = 8;         // tables that may have a slice (console_descriptors.cpp kTables)
 
@@ -505,15 +506,16 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UI
             params.push_back(codes);
             values += kFormatSlots;
         }
-        // Array slices (descriptor indexing): slot 1 the metadata, then entry e as a texture at
-        // slot 2 + 2e and as a buffer at slot 3 + 2e, read by three arrays from slot 2.
-        static const D3D12_DESCRIPTOR_RANGE1 kSliceRanges[4] = {
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, kArraySpaceMeta, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 1},
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace2d, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 2},
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace2dArray, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 2},
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpaceBuffer, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, 2},
+        // Each texture dimension and the raw buffer range start at their own slice slot.
+        static const D3D12_DESCRIPTOR_RANGE1 kSliceRanges[] = {
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, kArraySpaceMeta, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSliceMeta},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace2d, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSlice2d},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace2dArray, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSlice2dArray},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpaceBuffer, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSliceBuffer},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, kArraySpace1d, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE, kBxSlice1d},
         };
-        std::vector<std::array<D3D12_DESCRIPTOR_RANGE1, 4>> slice_ranges(kArrayTables);
+        constexpr size_t slice_range_count = sizeof(kSliceRanges) / sizeof(kSliceRanges[0]);
+        std::vector<std::array<D3D12_DESCRIPTOR_RANGE1, slice_range_count>> slice_ranges(kArrayTables);
         const size_t title_params = src.NumParameters;
         for (size_t i = 0; i < title_params && i < kArrayTables && texture_arrays_enabled(); ++i) {
             const D3D12_ROOT_PARAMETER1& p = src.pParameters[i];
@@ -522,13 +524,13 @@ ID3DBlob* widen(const void* blob, size_t size, UINT* format_param, std::array<UI
                 continue;
             }
             if (values + 1 > kRootValueLimit) break;
-            for (size_t r = 0; r < 4; ++r) {
+            for (size_t r = 0; r < slice_range_count; ++r) {
                 slice_ranges[i][r] = kSliceRanges[r];
                 slice_ranges[i][r].RegisterSpace += static_cast<UINT>(i);
             }
             D3D12_ROOT_PARAMETER1 table{};
             table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            table.DescriptorTable.NumDescriptorRanges = 4;
+            table.DescriptorTable.NumDescriptorRanges = static_cast<UINT>(slice_range_count);
             table.DescriptorTable.pDescriptorRanges = slice_ranges[i].data();
             table.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             (*array_params)[i] = static_cast<UINT>(params.size());
@@ -938,6 +940,10 @@ bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootL
     } else {
         return false;
     }
+    if (!buffers && dim != 0 && dim != 1 && dim != 5) {
+        if (why.empty()) why = "it uses an unsupported dimension at a computed table entry";
+        return true;
+    }
     if (!texture_arrays_enabled()) {
         if (why.empty()) why = "it reads textures or buffers at computed table entries, which BX_TEXTURE_ARRAYS=0 turns off";
         return true;
@@ -967,12 +973,14 @@ bool parse_array_line(const std::string& line, BxConsolePipeline* p, const RootL
         }
         span = kArrayEntries;
     }
+    const uint32_t texture_dims = buffers ? 0 : 1u << dim;
     for (BxConsoleArray& a : p->arrays) {
         if (a.param != param) continue;
-        (buffers ? a.buffers : a.textures) = true;   // the 2D and 2D-array forms share the slice
+        a.buffers |= buffers;
+        a.texture_dims |= texture_dims;
         return true;
     }
-    p->arrays.push_back({param, span, host_param, !buffers, buffers});
+    p->arrays.push_back({param, span, host_param, texture_dims, buffers});
     return true;
 }
 
@@ -1249,9 +1257,8 @@ bool bx_console_pipeline_formats(BxConsolePipeline* p, const BxConsoleUse** form
 }
 
 UINT bx_console_array_ring_size() {
-    // A slice of a table of kArrayEntries entries is 2 + 2 * (kArrayEntries + 1) descriptors; the ring
-    // holds 16 of them, and many more of the smaller tables a title usually indexes.
-    static const UINT size = bx_console_shaders_enabled() && texture_arrays_enabled() ? 16 * (2 * kArrayEntries + 8) : 0;
+    // Hold sixteen maximum-size slices, including each slice's metadata, null entry and padding.
+    static const UINT size = bx_console_shaders_enabled() && texture_arrays_enabled() ? 16 * (kBxSliceStride * kArrayEntries + 8) : 0;
     return size;
 }
 
