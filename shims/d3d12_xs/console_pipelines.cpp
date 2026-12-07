@@ -88,9 +88,11 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -187,6 +189,13 @@ void log(bx_log_level_t level, const char* event, const char* fmt, ...) {
     std::vsnprintf(detail, sizeof(detail), fmt, args);
     va_end(args);
     bx_log_emit(level, "d3d12_xs", event, detail);
+}
+
+void log_compute_timing(uint64_t id, const char* phase, ULONGLONG started = 0) {
+    if (!id) return;
+    log(BX_LOG_INFO, "console_compute_timing", "id=%llu phase=%s elapsed_ms=%llu",
+        static_cast<unsigned long long>(id), phase,
+        static_cast<unsigned long long>(started ? GetTickCount64() - started : 0));
 }
 
 /* Logs the 1st, 2nd, 4th, ... occurrence, with the running total. */
@@ -330,7 +339,8 @@ std::atomic<uint64_t> g_from_cache{0};
 enum class CompileStage { Vertex, Pixel, Compute, Mesh };
 
 /* HLSL to DXIL (entry `main`), from the disk cache when this source was compiled before. */
-bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector<uint8_t>& out, std::string& why) {
+bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector<uint8_t>& out, std::string& why,
+             uint64_t compute_timing_id = 0, bool* cache_hit = nullptr) {
     const char* ext = stage == CompileStage::Compute ? "cs"
                       : stage == CompileStage::Pixel ? "ps"
                       : stage == CompileStage::Mesh  ? "ms"
@@ -348,11 +358,22 @@ bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector
                   : stage == CompileStage::Mesh  ? L"ms_6_6"
                                                  : L"vs_6_6";
     }
+    const auto source_hash = fnv1a64(source, size);
     char name[48];
-    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(fnv1a64(source, size)), ext);
+    std::snprintf(name, sizeof(name), "\\%016llx.%s.dxil", static_cast<unsigned long long>(source_hash), ext);
     const std::string cached = cache_folder().empty() ? std::string() : cache_folder() + name;
+    // Compute warmup workers and dispatch can request the same source concurrently. Serialize
+    // the cache read/compile/write for that source so a cold shader only pays for DXC once.
+    static std::array<std::mutex, 64> compute_cache_locks;
+    std::unique_lock<std::mutex> cache_lock;
+    if (stage == CompileStage::Compute && !cached.empty()) {
+        cache_lock = std::unique_lock<std::mutex>(compute_cache_locks[source_hash % compute_cache_locks.size()]);
+    }
+    if (cache_hit) *cache_hit = false;
     if (!cached.empty() && read_file(cached, out)) {
         ++g_from_cache;
+        if (cache_hit) *cache_hit = true;
+        log_compute_timing(compute_timing_id, "dxil_cache_hit");
         return true;
     }
     const Tools& t = tools();
@@ -369,7 +390,10 @@ bool compile(const uint8_t* source, size_t size, CompileStage stage, std::vector
     const DxcBuffer buffer{source, size, DXC_CP_UTF8};
     LPCWSTR arguments[] = {L"-T", profile, L"-E", L"main"};
     IDxcResult* result = nullptr;
+    const ULONGLONG dxc_started = compute_timing_id ? GetTickCount64() : 0;
+    log_compute_timing(compute_timing_id, "dxc_begin");
     hr = compiler->Compile(&buffer, arguments, 4, nullptr, __uuidof(IDxcResult), reinterpret_cast<void**>(&result));
+    log_compute_timing(compute_timing_id, "dxc_end", dxc_started);
     HRESULT status = hr;
     if (SUCCEEDED(hr) && result) result->GetStatus(&status);
     bool ok = false;
@@ -443,6 +467,7 @@ SamplerMask sampler_mask(const D3D12_ROOT_DESCRIPTOR_TABLE1& table) {
 }
 
 struct RootLayout {
+    uint64_t signature_key = 0;
     std::vector<SamplerMask> sampler_masks;
     std::vector<UINT> table_entries;   // per parameter: entries its table spans (UINT_MAX unbounded, 0 not a table)
     std::vector<bx_shader_root_parameter_t> parameters;
@@ -694,6 +719,7 @@ void remember_layout(void* host_root, const void* blob, size_t size, UINT format
                      const std::array<UINT, kArrayTables>& array_params, UINT heap_param, bool inline_bank) {
     std::shared_ptr<RootLayout> layout = read_layout(blob, size);
     if (layout) {
+        layout->signature_key = fnv1a64(blob, size);
         layout->format_param = format_param;
         layout->array_params = array_params;
         layout->heap_param = heap_param;
@@ -755,6 +781,8 @@ struct BxConsolePipeline {
 
     std::mutex lock;
     enum class State { Untried, Ready, Failed } state = State::Untried;
+    uint64_t compute_timing_id = 0;
+    std::atomic<bool> compute_first_dispatch{false};
     char key[40] = {};
     std::vector<uint8_t> vs_dxil, ps_dxil, cs_dxil;
     std::array<UINT, 3> numthreads = {};
@@ -776,6 +804,35 @@ struct BxConsolePipeline {
         if (device) device->Release();
     }
 };
+
+namespace {
+void queue_compute_prewarm(const std::shared_ptr<BxConsolePipeline>& pipeline, const std::string& key);
+
+const std::unordered_set<std::string>& compute_prewarm_keys() {
+    static const auto keys = [] {
+        std::unordered_set<std::string> result;
+        char path[MAX_PATH] = {};
+        const DWORD size = GetEnvironmentVariableA("BX_COMPUTE_PREWARM_FILE", path, sizeof(path));
+        if (!size) return result;
+        std::vector<uint8_t> data;
+        if (size >= sizeof(path) || !read_file(path, data)) {
+            log(BX_LOG_WARN, "console_compute_prewarm", "could not read BX_COMPUTE_PREWARM_FILE");
+            return result;
+        }
+        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        for (size_t start = 0; start < text.size();) {
+            const size_t end = text.find('\n', start);
+            const size_t stop = end == std::string_view::npos ? text.size() : end;
+            auto key = text.substr(start, stop - start);
+            if (key.ends_with('\r')) key.remove_suffix(1);
+            if (!key.empty()) result.emplace(key);
+            start = end == std::string_view::npos ? text.size() : end + 1;
+        }
+        return result;
+    }();
+    return keys;
+}
+} // namespace
 
 /* One element of a shader's input signature (DXBC ISGN or ISG1 chunk). */
 struct SignatureInput {
@@ -866,6 +923,29 @@ std::shared_ptr<BxConsolePipeline> bx_console_compute_pipeline_create(ID3D12Devi
     p->cs_code.assign(bytes, bytes + cs.BytecodeLength);
     std::snprintf(p->key, sizeof(p->key), "cs_%016llx",
                   static_cast<unsigned long long>(fnv1a64(p->cs_code.data(), p->cs_code.size())));
+    static const bool trace_timing = env_is_one("BX_TRACE_COMPUTE_TIMING");
+    const auto& prewarm = compute_prewarm_keys();
+    std::string prewarm_key;
+    if (trace_timing || !prewarm.empty()) {
+        std::lock_guard<std::mutex> guard(g_root_lock);
+        const auto root = g_root_layouts.find(host_root);
+        if (root != g_root_layouts.end()) {
+            char key[64];
+            std::snprintf(key, sizeof(key), "%s-rs_%016llx", p->key,
+                          static_cast<unsigned long long>(root->second->signature_key));
+            prewarm_key = key;
+        }
+    }
+    if (trace_timing) {
+        static std::atomic<uint64_t> next_id{0};
+        p->compute_timing_id = ++next_id;
+        log(BX_LOG_INFO, "console_compute_timing", "id=%llu phase=created elapsed_ms=0 key=%s",
+            static_cast<unsigned long long>(p->compute_timing_id), prewarm_key.empty() ? "unavailable" : prewarm_key.c_str());
+    }
+    if (!prewarm.empty() && !prewarm_key.empty() &&
+        (prewarm.contains(prewarm_key) || prewarm.contains(prewarm_key.substr(prewarm_key.find('-') + 1)))) {
+        queue_compute_prewarm(p, prewarm_key);
+    }
     return p;
 }
 
@@ -1265,18 +1345,22 @@ void prepare_compute(BxConsolePipeline* p) {
     }
     bx_shader_compute_translation_t out{};
     bx_shader_status_t status;
+    const ULONGLONG translation_started = p->compute_timing_id ? GetTickCount64() : 0;
+    log_compute_timing(p->compute_timing_id, "translate_begin");
     if (root) {
         const bx_shader_root_layout_t layout{root->parameters.data(), static_cast<uint32_t>(root->parameters.size()), root->flags};
         status = t.translate_compute_rooted(p->cs_code.data(), p->cs_code.size(), &layout, &out);
     } else {
         status = t.translate_compute_rooted(p->cs_code.data(), p->cs_code.size(), nullptr, &out);
     }
+    log_compute_timing(p->compute_timing_id, "translate_end", translation_started);
     std::string why;
     if (status == BX_SHADER_OK) {
         p->numthreads = {out.numthreads[0], out.numthreads[1], out.numthreads[2]};
         const std::string layout(reinterpret_cast<const char*>(out.layout), out.layout_len);
-        const uint64_t before = g_compiled.load();
-        const bool compiled = compile(out.cs_hlsl, out.cs_hlsl_len, CompileStage::Compute, p->cs_dxil, why);
+        bool cache_hit = false;
+        const bool compiled = compile(out.cs_hlsl, out.cs_hlsl_len, CompileStage::Compute, p->cs_dxil, why,
+                                      p->compute_timing_id, &cache_hit);
         for (size_t at = 0; compiled && at < layout.size();) {
             const size_t end = layout.find('\n', at);
             const std::string line = layout.substr(at, end == std::string::npos ? std::string::npos : end - at);
@@ -1291,8 +1375,11 @@ void prepare_compute(BxConsolePipeline* p) {
             desc.pRootSignature = p->root;
             desc.CS = {p->cs_dxil.data(), p->cs_dxil.size()};
             ID3D12PipelineState* host = nullptr;
+            const ULONGLONG host_started = p->compute_timing_id ? GetTickCount64() : 0;
+            log_compute_timing(p->compute_timing_id, "host_pso_begin");
             const HRESULT hr = p->device->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState),
                                                                      reinterpret_cast<void**>(&host));
+            log_compute_timing(p->compute_timing_id, "host_pso_end", host_started);
             if (SUCCEEDED(hr) && host) {
                 p->host_compute = host;
                 p->state = BxConsolePipeline::State::Ready;
@@ -1301,7 +1388,7 @@ void prepare_compute(BxConsolePipeline* p) {
                         "compute pipeline %s [%u,%u,%u] translated in %llu ms (%s); total=%llu, compiled=%llu, from cache=%llu",
                         p->key, p->numthreads[0], p->numthreads[1], p->numthreads[2],
                         static_cast<unsigned long long>(GetTickCount64() - started),
-                        g_compiled.load() == before ? "shaders from the disk cache" : "compiled",
+                        cache_hit ? "shaders from the disk cache" : "compiled",
                         static_cast<unsigned long long>(total), static_cast<unsigned long long>(g_compiled.load()),
                         static_cast<unsigned long long>(g_from_cache.load()));
                 }
@@ -1324,12 +1411,66 @@ void prepare_compute(BxConsolePipeline* p) {
     }
 }
 
+/* Preparation owns the same lock as first dispatch. If dispatch gets here first, it prepares the
+   pipeline itself. A pending warmup never changes which GPU commands the title records. */
+void prepare_compute_once(BxConsolePipeline* pipeline) {
+    prepare_compute(pipeline);
+    log_compute_timing(pipeline->compute_timing_id,
+                       pipeline->state == BxConsolePipeline::State::Ready ? "ready" : "failed");
+}
+
+std::atomic<unsigned> g_pending_compute_prewarm{0};
+
+void CALLBACK prewarm_compute(PTP_CALLBACK_INSTANCE, void* arg) {
+    std::unique_ptr<std::weak_ptr<BxConsolePipeline>> request(static_cast<std::weak_ptr<BxConsolePipeline>*>(arg));
+    if (auto pipeline = request->lock()) {
+        std::lock_guard<std::mutex> guard(pipeline->lock);
+        if (pipeline->state == BxConsolePipeline::State::Untried) {
+            log_compute_timing(pipeline->compute_timing_id, "prewarm_begin");
+            prepare_compute_once(pipeline.get());
+        }
+    }
+    --g_pending_compute_prewarm;
+}
+
+void queue_compute_prewarm(const std::shared_ptr<BxConsolePipeline>& pipeline, const std::string& key) {
+    static const PTP_POOL pool = [] {
+        PTP_POOL result = CreateThreadpool(nullptr);
+        if (result) SetThreadpoolThreadMaximum(result, 2);
+        return result;
+    }();
+    constexpr unsigned kMaxPending = 512;
+    if (!pool || g_pending_compute_prewarm.fetch_add(1) >= kMaxPending) {
+        if (pool) --g_pending_compute_prewarm;
+        log(BX_LOG_WARN, "console_compute_prewarm", "could not queue %s; prepare at first dispatch", key.c_str());
+        return;
+    }
+    auto* request = new (std::nothrow) std::weak_ptr<BxConsolePipeline>(pipeline);
+    TP_CALLBACK_ENVIRON environment;
+    InitializeThreadpoolEnvironment(&environment);
+    SetThreadpoolCallbackPool(&environment, pool);
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&g_pending_compute_prewarm), &module);
+    if (module) SetThreadpoolCallbackLibrary(&environment, module);
+    const bool queued = request && module && TrySubmitThreadpoolCallback(prewarm_compute, request, &environment);
+    DestroyThreadpoolEnvironment(&environment);
+    if (!queued) {
+        delete request;
+        --g_pending_compute_prewarm;
+        log(BX_LOG_WARN, "console_compute_prewarm", "could not submit %s; prepare at first dispatch", key.c_str());
+    }
+}
+
 } // namespace
 
 ID3D12PipelineState* bx_console_pipeline_for_dispatch(BxConsolePipeline* p, std::array<UINT, 3>* out_numthreads) {
     if (!p || !p->is_compute) return nullptr;
+    if (p->compute_timing_id && !p->compute_first_dispatch.exchange(true)) {
+        log_compute_timing(p->compute_timing_id, "first_dispatch");
+    }
     std::lock_guard<std::mutex> guard(p->lock);
-    if (p->state == BxConsolePipeline::State::Untried) prepare_compute(p);
+    if (p->state == BxConsolePipeline::State::Untried) prepare_compute_once(p);
     if (p->state != BxConsolePipeline::State::Ready || !p->host_compute) return nullptr;
     if (out_numthreads) *out_numthreads = p->numthreads;
     return p->host_compute;
