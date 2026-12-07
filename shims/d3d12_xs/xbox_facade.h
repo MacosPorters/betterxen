@@ -419,6 +419,11 @@ void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_shader_resource_view(void*
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_shader_resource_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
 void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_constant_buffer_view(void* self, UINT param, D3D12_GPU_VIRTUAL_ADDRESS address);
+/* descriptor_heaps.cpp: the bound heaps' descriptor counts are noted per list (#715), then bound.
+   bx_xbox_list_heap_counts gives the CBV/SRV/UAV and sampler counts, 0 for a type not bound. */
+void STDMETHODCALLTYPE bx_xbox_list_set_descriptor_heaps(void* self, UINT count, ID3D12DescriptorHeap* const* heaps);
+void bx_xbox_list_heap_counts(ID3D12GraphicsCommandList* list, UINT counts[2]);
+void bx_xbox_list_heaps_forget(ID3D12GraphicsCommandList* list);
 /* pipelines.cpp: the table handle is noted for translated console draws, then bound. */
 void STDMETHODCALLTYPE bx_xbox_list_set_graphics_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);
 void STDMETHODCALLTYPE bx_xbox_list_set_compute_root_descriptor_table(void* self, UINT param, D3D12_GPU_DESCRIPTOR_HANDLE base);

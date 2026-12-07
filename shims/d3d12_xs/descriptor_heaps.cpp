@@ -17,10 +17,12 @@
 #include "console_pipelines.h"
 #include "title_memory.h"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 
 extern "C" __declspec(dllimport) PVOID WINAPI XMemAlloc(SIZE_T size, ULONGLONG attributes);
 extern "C" __declspec(dllimport) VOID WINAPI XMemFree(PVOID address, ULONGLONG attributes);
@@ -61,6 +63,11 @@ bool add(const Heap& heap) {
     g_heaps[g_count++] = heap;
     return true;
 }
+
+// Per host command list: the descriptor counts of the CBV/SRV/UAV and sampler heaps it has bound
+// (0 when none), for translated shaders that index the heaps directly (#715).
+std::mutex g_bound_lock;
+std::unordered_map<const void*, std::array<UINT, 2>> g_bound;
 
 const Heap* find_locked(uintptr_t address) {
     for (size_t i = 0; i < g_count; ++i) {
@@ -124,6 +131,18 @@ D3D12_GPU_DESCRIPTOR_HANDLE bx_xbox_host_gpu_handle(D3D12_GPU_DESCRIPTOR_HANDLE 
     }
     log_untranslated("GPU descriptor handle", title.ptr);
     return title;
+}
+
+void bx_xbox_list_heap_counts(ID3D12GraphicsCommandList* list, UINT counts[2]) {
+    std::lock_guard<std::mutex> guard(g_bound_lock);
+    const auto it = g_bound.find(list);
+    counts[0] = it == g_bound.end() ? 0 : it->second[0];
+    counts[1] = it == g_bound.end() ? 0 : it->second[1];
+}
+
+void bx_xbox_list_heaps_forget(ID3D12GraphicsCommandList* list) {
+    std::lock_guard<std::mutex> guard(g_bound_lock);
+    g_bound.erase(list);
 }
 
 void bx_xbox_descriptor_heap_forget(IUnknown* host) {
@@ -201,6 +220,33 @@ HRESULT STDMETHODCALLTYPE bx_xbox_device_create_descriptor_heap(void* self, cons
     }
     *ppv = host;
     return bx_xbox_wrap_result(S_OK, riid, ppv);
+}
+
+void STDMETHODCALLTYPE bx_xbox_list_set_descriptor_heaps(void* self, UINT count, ID3D12DescriptorHeap* const* heaps) {
+    BX_D3D_TRACE("XboxGraphicsCommandList", "SetDescriptorHeaps");
+    BxXboxUnwrapArray<ID3D12DescriptorHeap> hosts(heaps, count);
+    if (!hosts.ok()) return;
+    auto* list = bx_xbox_host<ID3D12GraphicsCommandList>(self);
+    // A heap type left out of the call is no longer bound: its count is 0.
+    std::array<UINT, 2> counts{};
+    {
+        std::lock_guard<std::mutex> guard(g_lock);
+        for (UINT i = 0; i < count && hosts.data(); ++i) {
+            for (size_t j = 0; j < g_count; ++j) {
+                if (g_heaps[j].host != hosts.data()[i]) continue;
+                if (g_heaps[j].xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)) {
+                    counts[0] = g_heaps[j].count;
+                } else if (g_heaps[j].xbox_size == bx_xbox_descriptor_size(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) {
+                    counts[1] = g_heaps[j].count;
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_bound_lock);
+        g_bound[list] = counts;
+    }
+    list->SetDescriptorHeaps(count, hosts.data());
 }
 
 UINT STDMETHODCALLTYPE bx_xbox_device_get_descriptor_handle_increment_size(void*, D3D12_DESCRIPTOR_HEAP_TYPE type) {
@@ -468,6 +514,46 @@ struct XboxSamplerPrefix {
 };
 static_assert(sizeof(XboxSamplerPrefix) == 21 * 4, "D3D12XBOX_SAMPLER_DESC prefix layout");
 
+/* D3D12XBOX_SAMPLER_FLAGS (authorized GDK header). None has a D3D12_SAMPLER_DESC counterpart (#750):
+ * they set GFX10 sampler bits (coordinate truncation, degamma, LOD preclamp, cube wrap, the min-mip
+ * filter, the anisotropy override) that PC samplers do not expose. UNNORMALIZED_COORDINATES changes
+ * which texel a sample reads; a translated shader could divide its coordinates by the texture size,
+ * but a sampler taken from a descriptor table is only known at the draw, after the shader is
+ * compiled, so it stays a known limit. Each flag is logged the first time it is met. */
+struct SamplerFlagName {
+    UINT bit;
+    const char* name;
+};
+constexpr SamplerFlagName kSamplerFlags[] = {
+    {0x0001, "ENABLE_UNNORMALIZED_COORDINATES (texel coordinates are sampled as normalized ones)"},
+    {0x0002, "TRUNCATE_COORDINATES"},
+    {0x0004, "TRUNCATE_COORDINATES_MC"},
+    {0x0008, "ENABLE_DEGAMMA_OVERRIDE"},
+    {0x0010, "DISABLE_PRECLAMP_BIAS"},
+    {0x0020, "DISABLE_CUBEMAP_WRAP"},
+    {0x0100, "ENABLE_MINMIP_FILTER"},
+    {0x0200, "ENABLE_ANISO_OVERRIDE"},
+};
+
+void note_sampler_flags(UINT flags) {
+    static std::atomic<UINT> seen{0};
+    const UINT fresh = flags & ~seen.fetch_or(flags);
+    if (!fresh) return;
+    UINT known = 0;
+    for (const SamplerFlagName& f : kSamplerFlags) {
+        known |= f.bit;
+        if (!(fresh & f.bit)) continue;
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "CreateSamplerX: Xbox sampler flag %s has no PC sampler form and is ignored", f.name);
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
+    }
+    if (fresh & ~known) {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "CreateSamplerX ignores unknown Xbox sampler flags 0x%x", fresh & ~known);
+        bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
+    }
+}
+
 D3D12_FILTER_TYPE xy_type(UINT filter) { return (filter & 1) ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT; }
 
 } // namespace
@@ -485,14 +571,7 @@ extern "C" void STDMETHODCALLTYPE bx_xbox_device_create_sampler_x(void* self, co
     if (!xbox_desc) return;
     XboxSamplerPrefix x{};
     std::memcpy(&x, xbox_desc, sizeof(x));
-    if (x.flags && bx_console_shaders_enabled()) {
-        static std::atomic<bool> noted{false};
-        if (!noted.exchange(true)) {
-            char detail[96];
-            std::snprintf(detail, sizeof(detail), "CreateSamplerX ignores Xbox-only sampler flags 0x%x", x.flags);
-            bx_log_emit(BX_LOG_WARN, "d3d12_xs", "console_sampler_flags", detail);
-        }
-    }
+    if (x.flags && bx_console_shaders_enabled()) note_sampler_flags(x.flags);
     // A comparison function other than NEVER selects comparison filtering (inference: the console
     // description has no separate comparison filter, so the function is the only signal).
     const bool compare = x.comparison > D3D12_COMPARISON_FUNC_NEVER;

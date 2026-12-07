@@ -301,6 +301,12 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
             if (host && bx_console_dispatch_bound(list, console)) {
                 bx_console_record_dispatch(list, console);
                 bx_console_set_buffer_formats(list, console, true);
+                const UINT heap_param = bx_console_pipeline_heap_param(console.get());
+                if (heap_param != UINT_MAX) {
+                    UINT counts[2];
+                    bx_xbox_list_heap_counts(list, counts);
+                    list->SetComputeRoot32BitConstants(heap_param, 2, counts, 0);
+                }
                 list->SetPipelineState(host);
                 {
                     std::lock_guard<std::mutex> guard(g_threads_lock);
@@ -321,6 +327,12 @@ bool list_skips(ID3D12GraphicsCommandList* list, const char* what, bool draw = f
             if (ID3D12PipelineState* host = bx_console_pipeline_for_draw(console.get(), list)) {
                 bx_console_record_draw(list, console);
                 bx_console_set_buffer_formats(list, console, false);
+                const UINT heap_param = bx_console_pipeline_heap_param(console.get());
+                if (heap_param != UINT_MAX) {
+                    UINT counts[2];
+                    bx_xbox_list_heap_counts(list, counts);
+                    list->SetGraphicsRoot32BitConstants(heap_param, 2, counts, 0);
+                }
                 list->SetPipelineState(host);
                 bx_xbox_rect_note_pipeline(list, host);
                 static std::atomic<uint64_t> drawn{0};
@@ -471,7 +483,7 @@ void host_stream_formats(std::vector<uint8_t>& stream, std::vector<D3D12_INPUT_E
     if (rt_at != SIZE_MAX) {
         D3D12_RT_FORMAT_ARRAY formats{};
         std::memcpy(&formats, &stream[rt_at], sizeof(formats));
-        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_format(f, kWhere);
+        for (DXGI_FORMAT& f : formats.RTFormats) f = bx_host_rt_format(f);
         std::memcpy(&stream[rt_at], &formats, sizeof(formats));
     }
     const size_t ds_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
@@ -503,7 +515,8 @@ HRESULT create_graphics(void* self, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* de
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "HS", desc->HS, admitted.HS);
     if (SUCCEEDED(hr)) hr = gate.admit("graphics", "GS", desc->GS, admitted.GS);
     admitted.PrimitiveTopologyType = host_topology_type(desc->PrimitiveTopologyType);
-    for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_format(f, "CreateGraphicsPipelineState");
+    bx_host_rasterizer(device, admitted.RasterizerState, "CreateGraphicsPipelineState");
+    for (DXGI_FORMAT& f : admitted.RTVFormats) f = bx_host_rt_format(f);
     admitted.DSVFormat = bx_host_format(admitted.DSVFormat, "CreateGraphicsPipelineState");
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     host_input_layout(admitted.InputLayout, elements, "CreateGraphicsPipelineState");
@@ -553,6 +566,13 @@ HRESULT create_stream(void* self, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, 
     }
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;   // the host vertex input, when it had console formats
     host_stream_formats(stream, elements);
+    const size_t rast_at = bx_stream_payload(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER);
+    if (rast_at != SIZE_MAX) {
+        D3D12_RASTERIZER_DESC rast{};
+        std::memcpy(&rast, &stream[rast_at], sizeof(rast));
+        bx_host_rasterizer(device, rast, "CreatePipelineState");
+        std::memcpy(&stream[rast_at], &rast, sizeof(rast));
+    }
     // copy_stream renumbered the stream for the host and may have dropped Xbox-only records.
     const D3D12_PIPELINE_STATE_STREAM_DESC admitted{stream.size(), stream.data()};
     // The shader gate refused a stage: console code. The pair is kept for its first draw.
@@ -600,6 +620,7 @@ void bx_xbox_list_forget(IUnknown* host) {
     bx_xbox_rect_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_list_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     bx_console_descriptors_reset(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
+    bx_xbox_list_heaps_forget(static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
     std::lock_guard<std::mutex> guard(g_lock);
     g_list_console.erase(host);
     erase(g_lists, g_list_count, static_cast<ID3D12GraphicsCommandList*>(static_cast<void*>(host)));
@@ -678,6 +699,7 @@ HRESULT STDMETHODCALLTYPE bx_xbox_list_reset(void* self, ID3D12CommandAllocator*
     ID3D12PipelineState* host = host_pipeline(pso, &is_null, &console);
     set_list_null(list, is_null, std::move(console));
     bx_console_descriptors_reset(list);
+    bx_xbox_list_heaps_forget(list);
     bx_xbox_bound_memory_reset(list);
     bx_xbox_rect_list_reset(list, host);
     bx_xbox_list_note_allocator(list, bx_xbox_unwrap_as(allocator));

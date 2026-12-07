@@ -22,6 +22,7 @@
 
 use crate::decode::{Dpp8, Dpp16, Extension, Format, Inst, Operand, Sdwa};
 use crate::opcodes::BUF_FORMATS;
+use crate::sampler::{INLINE_SAMPLER_SPACE, bank_register, decode_sampler};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
@@ -69,6 +70,8 @@ enum Prov {
     /// A four-dword buffer descriptor at an index computed by the shader in root parameter `.0`'s
     /// table; SGPR `.1` holds the entry index. Read through [`BUFFER_ARRAY_SPACE`].
     BufferAt(u32, u16),
+    /// A descriptor whose heap index was captured at scalar load slot `.1`.
+    HeapDescriptor(HeapKind, usize),
     CbWord(u32, u32, u32),
     /// Root value `.0` (a 32-bit value of the packed root arguments), read from memory.
     Root(u32),
@@ -109,6 +112,8 @@ pub struct RootLayout {
     pub parameters: Vec<RootParameter>,
     /// D3D12XBOX_ROOT_SIGNATURE_FLAG_FORCE_MEMORY_BASED_ABI.
     pub memory_based: bool,
+    /// The D3D12 root signature flags passed by the caller.
+    pub flags: u32,
 }
 
 impl RootLayout {
@@ -125,6 +130,18 @@ impl RootLayout {
         self.parameters.iter().map(Self::size).sum()
     }
 
+    /// The directly indexed heap whose pointer follows the declared root values.
+    fn direct_heap(&self, d: u32) -> Option<HeapKind> {
+        let first: u32 = self.parameters.iter().map(Self::size).sum();
+        let resource = self.flags & RESOURCE_HEAP_DIRECTLY_INDEXED != 0;
+        let sampler = self.flags & SAMPLER_HEAP_DIRECTLY_INDEXED != 0;
+        match d.checked_sub(first)? {
+            0 if resource => Some(HeapKind::Resource),
+            i if sampler && i == u32::from(resource) => Some(HeapKind::Sampler),
+            _ => None,
+        }
+    }
+
     /// The parameter root value `d` belongs to, and which of its values it is.
     fn locate(&self, d: u32) -> Option<(usize, u32)> {
         let mut first = 0;
@@ -139,11 +156,31 @@ impl RootLayout {
     }
 }
 
+/// Directly indexed descriptor heaps, in ACO user-data order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeapKind {
+    Resource,
+    Sampler,
+}
+
+const RESOURCE_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
+const SAMPLER_HEAP_DIRECTLY_INDEXED: u32 = 0x800;
+
+impl HeapKind {
+    fn offset_shift(self) -> u32 {
+        match self {
+            Self::Resource => 5,
+            Self::Sampler => 4,
+        }
+    }
+}
+
 /// The table a descriptor is loaded from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TableRef {
     VertexBuffers,
     Root(u32),
+    Heap(HeapKind),
 }
 
 /// A vertex input element the host input layout provides.
@@ -198,6 +235,11 @@ pub const FORMAT_KIND_10_10_10_2_UNORM: u32 = 4;
 pub const FORMAT_SPACE: u32 = 300;
 /// Typed bindings one pipeline may read: the root constants `d3d12_xs` appends.
 pub const FORMAT_SLOTS: usize = 8;
+/// Register space of the descriptor counts of the bound heaps (`uint2 bx_heap_count`: resource,
+/// sampler), root constants `d3d12_xs` widen() appends to a root signature that indexes a heap
+/// directly. A pipeline that reads them has a `USE HEAPS` layout line. A heap read whose index is
+/// not below its heap's count reads zero and touches no descriptor.
+pub const HEAP_COUNT_SPACE: u32 = 301;
 
 /// Descriptor indexing: a descriptor the shader loads from a table entry it computes. `d3d12_xs`
 /// gives each such table of a draw or dispatch its own run of host descriptors (an "array slice"),
@@ -359,11 +401,20 @@ pub const VOP3_UINT3: &[(&str, &str)] = &[
         "v_bfe_u32",
         "((({c} & 31u) == 0u) ? 0u : (({b} & 31u) + ({c} & 31u) >= 32u ? ({a} >> ({b} & 31u)) : (({a} >> ({b} & 31u)) & ((1u << ({c} & 31u)) - 1u))))",
     ),
+    (
+        "v_alignbit_b32",
+        "((({c} & 31u) == 0u) ? ({b}) : (({a} << (32u - ({c} & 31u))) | ({b} >> ({c} & 31u))))",
+    ),
 ];
 
 /// Instructions with no HLSL counterpart (scheduling, waits, helper-lane bookkeeping).
 const IGNORED: &[&str] = &[
     "s_waitcnt",
+    "s_waitcnt_vscnt",
+    "s_waitcnt_vmcnt",
+    "s_waitcnt_lgkmcnt",
+    "s_waitcnt_expcnt",
+    "s_waitcnt_depctr",
     "s_clause",
     "s_inst_prefetch",
     "s_setprio",
@@ -446,6 +497,54 @@ if (comps < 4u) r.w = (c & 128u) != 0u ? 1u : 0x3f800000u; return r;",
         u8 = FORMAT_KIND_8_UNORM,
         u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
     )
+}
+
+/// HLSL for typed stores to table UAV buffer `uavbuf{n}` whose format code is in slot `k`:
+/// `bx_fmtstore{n}(index, byte offset, values, count)`. Packs into raw/32-bit, f16, 8-bit UNORM,
+/// or 10-10-10-2 UNORM matching `unpack_body` / `kBufferFormats`.
+fn typed_store_helpers(n: &str, k: usize) -> Vec<String> {
+    let code = format!("bx_fmt[{}][{}]", k / 4, k % 4);
+    vec![format!(
+        "void bx_fmtstore{n}(uint index, uint offset, uint4 v, uint count) {{ \
+uint c = {code}; uint kind = c & 15u; uint comps = (c >> 4) & 7u; \
+uint a = index * ((c >> 8) & 255u) + offset; \
+if (kind == {raw}u || kind == {f32}u) {{ \
+uint n = (kind == {f32}u && comps > 0u) ? min(count, comps) : count; \
+if (n >= 1u) uavbuf{n}.Store(a, v.x); \
+if (n >= 2u) uavbuf{n}.Store(a + 4u, v.y); \
+if (n >= 3u) uavbuf{n}.Store(a + 8u, v.z); \
+if (n >= 4u) uavbuf{n}.Store(a + 12u, v.w); return; }} \
+if (kind == {f16}u) {{ \
+uint h0 = f32tof16(asfloat(v.x)); \
+uint h1 = count >= 2u ? f32tof16(asfloat(v.y)) : 0u; \
+uint h2 = count >= 3u ? f32tof16(asfloat(v.z)) : 0u; \
+uint h3 = count >= 4u ? f32tof16(asfloat(v.w)) : 0u; \
+if (comps == 4u) {{ uavbuf{n}.Store(a, h0 | (h1 << 16u)); uavbuf{n}.Store(a + 4u, h2 | (h3 << 16u)); }} \
+else if (comps == 2u) {{ uavbuf{n}.Store(a, h0 | (h1 << 16u)); }} \
+else {{ uint s = (a & 2u) * 8u; uavbuf{n}.InterlockedAnd(a & ~3u, ~(0xffffu << s)); uavbuf{n}.InterlockedOr(a & ~3u, (h0 & 0xffffu) << s); }} \
+return; }} \
+if (kind == {u8}u) {{ \
+uint b0 = uint(round(saturate(asfloat(v.x)) * 255.0f)); \
+uint b1 = count >= 2u ? uint(round(saturate(asfloat(v.y)) * 255.0f)) : 0u; \
+uint b2 = count >= 3u ? uint(round(saturate(asfloat(v.z)) * 255.0f)) : 0u; \
+uint b3 = count >= 4u ? uint(round(saturate(asfloat(v.w)) * 255.0f)) : 0u; \
+if (comps == 4u) {{ uavbuf{n}.Store(a, b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u)); }} \
+else if (comps == 2u) {{ uint s = (a & 2u) * 8u; uavbuf{n}.InterlockedAnd(a & ~3u, ~(0xffffu << s)); uavbuf{n}.InterlockedOr(a & ~3u, (b0 | (b1 << 8u)) << s); }} \
+else {{ uint s = (a & 3u) * 8u; uavbuf{n}.InterlockedAnd(a & ~3u, ~(0xffu << s)); uavbuf{n}.InterlockedOr(a & ~3u, (b0 & 0xffu) << s); }} \
+return; }} \
+if (kind == {u1010102}u) {{ \
+uint r0 = uint(round(saturate(asfloat(v.x)) * 1023.0f)); \
+uint r1 = count >= 2u ? uint(round(saturate(asfloat(v.y)) * 1023.0f)) : 0u; \
+uint r2 = count >= 3u ? uint(round(saturate(asfloat(v.z)) * 1023.0f)) : 0u; \
+uint r3 = count >= 4u ? uint(round(saturate(asfloat(v.w)) * 3.0f)) : 0u; \
+uavbuf{n}.Store(a, r0 | (r1 << 10u) | (r2 << 20u) | (r3 << 30u)); return; }} \
+}}",
+        raw = FORMAT_KIND_RAW,
+        f32 = FORMAT_KIND_32,
+        f16 = FORMAT_KIND_16_FLOAT,
+        u8 = FORMAT_KIND_8_UNORM,
+        u1010102 = FORMAT_KIND_10_10_10_2_UNORM,
+    )]
 }
 
 fn texture_array_kind(dim: u8) -> Option<(&'static str, &'static str, u32)> {
@@ -895,6 +994,10 @@ pub struct Translator {
     pub cbs: BTreeSet<(u32, u32)>,
     pub textures: BTreeSet<(u32, u32)>,
     samplers: BTreeSet<(u32, u32)>,
+    /// Bank registers of constant samplers (crate::sampler, #750).
+    inline_samplers: BTreeSet<u32>,
+    /// Why samples used the fallback sampler `smp0` (`SMP0` layout lines).
+    smp0_reasons: BTreeSet<String>,
     /// The image dimension each texture is read with (MIMG `dim`: 1 = 2D, 2 = 3D, 5 = 2D array).
     texture_dims: BTreeMap<(u32, u32), u8>,
     /// (root parameter, MIMG dim) of every texture array read by a computed index.
@@ -955,8 +1058,13 @@ pub struct Translator {
     pub uav_textures: BTreeSet<(u32, u32)>,
     /// Image dimension of each table UAV texture (MIMG `dim`).
     uav_texture_dims: BTreeMap<(u32, u32), u8>,
-    /// (root parameter, table entry) of buffers read by typed loads (`buffer_load_format_*`).
+    /// (root parameter, table entry) of buffers with runtime format codes (`buffer_load_format_*` /
+    /// `buffer_store_format_*`).
     pub typed_buffers: BTreeSet<(u32, u32)>,
+    /// Subset of `typed_buffers` read by `buffer_load_format_*`.
+    typed_load_buffers: BTreeSet<(u32, u32)>,
+    /// Subset of `typed_buffers` written by `buffer_store_format_*`.
+    typed_store_buffers: BTreeSet<(u32, u32)>,
     /// The format-code slot of each typed buffer, in slot order: the pipeline's, when its stages
     /// share the codes; otherwise this stage's own `typed_buffers`.
     format_slots: Vec<(u32, u32)>,
@@ -966,7 +1074,7 @@ pub struct Translator {
     dpp64_conds: Vec<String>,
     /// Mesh shader: the most vertices and primitives one group outputs (`PSV0`).
     pub(crate) ms_clip_distances: Option<u32>,
-    pub(crate) mesh_code: crate::mesh_code::MeshCode,
+    pub(crate) shader_code: crate::shader_code::ShaderCode,
     ms_max_vertices: u32,
     ms_max_primitives: u32,
     /// Mesh shader: reads `s3` (wave index in bits 27:24) or `v5` (group index above bit 7)
@@ -979,6 +1087,11 @@ pub struct Translator {
     sends_alloc: bool,
     /// Whether the byte-permute helper (`bx_perm`) is needed.
     uses_perm: bool,
+    /// Directly indexed heap descriptor loads so far: `bx_heap_index<n>` slots.
+    heap_loads: usize,
+    /// Conditions of the heap reads of the image instruction being translated: each index is
+    /// below its heap's count.
+    heap_reads: Vec<String>,
 }
 
 impl Translator {
@@ -990,6 +1103,8 @@ impl Translator {
             cbs: BTreeSet::new(),
             textures: BTreeSet::new(),
             samplers: BTreeSet::new(),
+            inline_samplers: BTreeSet::new(),
+            smp0_reasons: BTreeSet::new(),
             texture_dims: BTreeMap::new(),
             texture_arrays: BTreeSet::new(),
             buffer_arrays: BTreeSet::new(),
@@ -1027,11 +1142,13 @@ impl Translator {
             uav_textures: BTreeSet::new(),
             uav_texture_dims: BTreeMap::new(),
             typed_buffers: BTreeSet::new(),
+            typed_load_buffers: BTreeSet::new(),
+            typed_store_buffers: BTreeSet::new(),
             format_slots: Vec::new(),
             dpp64_prelude: Vec::new(),
             dpp64_conds: Vec::new(),
             ms_clip_distances: None,
-            mesh_code: crate::mesh_code::MeshCode::default(),
+            shader_code: crate::shader_code::ShaderCode::default(),
             ms_max_vertices: 0,
             ms_max_primitives: 0,
             reads_entry_s3: false,
@@ -1039,6 +1156,8 @@ impl Translator {
             uses_m0: false,
             sends_alloc: false,
             uses_perm: false,
+            heap_loads: 0,
+            heap_reads: Vec::new(),
         }
     }
 
@@ -1430,18 +1549,19 @@ impl Translator {
         }
         for i in 0..ndw {
             let value = off / 4 + u32::from(i);
-            let Some((param, word)) = layout.locate(value) else {
+            let reg = d + i;
+            if let Some((param, word)) = layout.locate(value) {
+                if layout.parameters[param].kind == RootKind::Constants {
+                    self.root_constants.insert(param);
+                    self.used_s.insert(reg);
+                    self.emit(format!("s{reg} = rootc{param}_{word};"));
+                }
+            } else if self.stage != Stage::Pixel || layout.direct_heap(value).is_none() {
                 return refuse(format!(
                     "root value {value}, beyond the root signature, in '{inst}'"
                 ));
-            };
-            let reg = d + i;
-            self.sprov.insert(reg, Prov::Root(value));
-            if layout.parameters[param].kind == RootKind::Constants {
-                self.root_constants.insert(param);
-                self.used_s.insert(reg);
-                self.emit(format!("s{reg} = rootc{param}_{word};"));
             }
+            self.sprov.insert(reg, Prov::Root(value));
         }
         Ok(true)
     }
@@ -1495,12 +1615,50 @@ impl Translator {
         // Register provenance is followed in program order. A block that only forward branches
         // reach (the code before it ends in s_branch or s_endpgm) starts with the provenance those
         // branches carried, where they agree, rather than with that of the code before it.
+        // A block reached both by falling through and by forward branches keeps only the
+        // provenance every path agrees on; a register that differs is Unknown (#750: a sampler
+        // word set on one path only must not be taken as a constant). A loop head (a backward
+        // branch target) keeps no constant in an SGPR the loop's instructions name, since a later
+        // iteration may arrive with another value.
         let mut carried: HashMap<usize, HashMap<u16, Prov>> = HashMap::new();
+        let mut loop_regs: HashMap<usize, BTreeSet<u16>> = HashMap::new();
+        for back in insts {
+            if let Some(head) = branch_target(back).filter(|&t| t <= back.at) {
+                let regs = loop_regs.entry(head).or_default();
+                for i in insts.iter().filter(|i| i.at >= head && i.at <= back.at) {
+                    for op in &i.ops {
+                        if let Some((n, count)) = op.sgpr() {
+                            regs.extend(n..n + u16::from(count));
+                        }
+                    }
+                }
+            }
+        }
         for (k, inst) in insts.iter().enumerate() {
             let next = insts.get(k + 1).map(|i| i.at);
             if starts.contains(&inst.at) {
-                if !open && let Some(prov) = carried.remove(&inst.at) {
-                    self.sprov = prov;
+                if let Some(prov) = carried.remove(&inst.at) {
+                    if open {
+                        let at = |m: &HashMap<u16, Prov>, r: u16| {
+                            m.get(&r).cloned().unwrap_or(Prov::Sgpr(r))
+                        };
+                        let regs: BTreeSet<u16> =
+                            self.sprov.keys().chain(prov.keys()).copied().collect();
+                        for r in regs {
+                            if at(&self.sprov, r) != at(&prov, r) {
+                                self.sprov.insert(r, Prov::Unknown);
+                            }
+                        }
+                    } else {
+                        self.sprov = prov;
+                    }
+                }
+                if let Some(regs) = loop_regs.get(&inst.at) {
+                    for (r, p) in self.sprov.iter_mut() {
+                        if regs.contains(r) && matches!(p, Prov::Imm(_)) {
+                            *p = Prov::Unknown;
+                        }
+                    }
                 }
                 self.vconst.clear();
                 if open {
@@ -1750,7 +1908,9 @@ impl Translator {
                                     || t == "}"
                                     || (t.starts_with("float4 ") || t.starts_with("uint4 "))
                                         && !t.contains(" v")
-                                        && t.matches(" = ").count() == 1;
+                                        && t.matches(" = ").count() == 1
+                                    || t.starts_with("float4 r = 0.0f; if (")
+                                        && t.contains("bx_heap_count");
                                 ok &= local;
                                 l.to_string()
                             }
@@ -2523,9 +2683,17 @@ impl Translator {
                     Some((param, _)) => refuse(format!(
                         "descriptor load from '{base}': root value {d} belongs to root parameter {param}, which is not a table"
                     )),
-                    None => refuse(format!(
-                        "descriptor load from '{base}': root value {d} is beyond the root signature"
-                    )),
+                    None => {
+                        let heap =
+                            if matches!(self.stage, Stage::Pixel | Stage::Compute | Stage::Mesh) {
+                                layout.direct_heap(d)
+                            } else {
+                                None
+                            };
+                        heap.map(TableRef::Heap).ok_or_else(|| Unsupported(format!(
+                            "descriptor load from '{base}': root value {d} is beyond the root signature"
+                        )))
+                    }
                 };
             }
         } else if let Prov::Sgpr(r) = p
@@ -2538,13 +2706,13 @@ impl Translator {
     }
 
     fn smem_load(&mut self, inst: &Inst, ndw: u16) -> Result<(), Unsupported> {
-        if self.mesh_code.loads.contains(&inst.at) {
+        if self.shader_code.loads.contains(&inst.at) {
             let [lo, hi] = self.pair_words(&inst.ops[1])?;
             let d = self.dst(&inst.ops[0])?;
             if let Some((reg, _)) = inst.ops[0].sgpr() {
                 self.sprov.insert(reg, Prov::Unknown);
             }
-            let segment = crate::mesh_code::CODE_SEGMENT;
+            let segment = crate::shader_code::CODE_SEGMENT;
             self.emit(format!(
                 "{d} = {hi} == {segment}u ? bx_code_word({lo}) : 0u;"
             ));
@@ -2571,6 +2739,40 @@ impl Translator {
                 return Ok(());
             }
         };
+        if let TableRef::Heap(heap) = table {
+            let (base, count) = inst.ops[1].sgpr().expect("descriptor table base");
+            let shift = heap.offset_shift();
+            if count != 2
+                || self.prov_of(base + 1) != Prov::Imm(0)
+                || u32::from(ndw) * 4 != 1 << shift
+            {
+                return refuse(format!("direct heap descriptor load in '{inst}'"));
+            }
+            let index = match &inst.ops[2] {
+                Operand::Imm(off) if (*off as u32) & ((1 << shift) - 1) == 0 => {
+                    format!("{}u", (*off as u32) >> shift)
+                }
+                Operand::Special("null") => "0u".to_string(),
+                reg @ Operand::Sgpr { count: 1, .. } => {
+                    let reg = self.src(reg, false, false)?;
+                    if inst.mods.offset == 0 {
+                        format!("{reg} >> {shift}u")
+                    } else {
+                        format!("({reg} + {}u) >> {shift}u", inst.mods.offset)
+                    }
+                }
+                _ => return refuse(format!("direct heap offset in '{inst}'")),
+            };
+            // Capture the offset at the descriptor load: the shader may reuse its SGPR
+            // before sampling. Declarations are hoisted across structured blocks.
+            let slot = self.heap_loads;
+            self.heap_loads += 1;
+            self.emit(format!("bx_heap_index{slot} = {index};"));
+            for i in 0..ndw {
+                self.sprov.insert(d + i, Prov::HeapDescriptor(heap, slot));
+            }
+            return Ok(());
+        }
         let off = match inst.ops[2] {
             Operand::Imm(off) => off as u32,
             Operand::Special("null") => 0, // no offset
@@ -2628,6 +2830,7 @@ impl Translator {
         let root = match table {
             TableRef::Root(k) => k,
             TableRef::VertexBuffers => 0,
+            TableRef::Heap(_) => unreachable!("handled above"),
         };
         let prov = if table == TableRef::VertexBuffers {
             Prov::VertexBuffer(off / 16)
@@ -3116,6 +3319,7 @@ impl Translator {
         terms.push(format!("{}u", inst.mods.offset));
         self.cbs.insert((table, entry));
         self.typed_buffers.insert((table, entry));
+        self.typed_load_buffers.insert((table, entry));
         let n = res_suffix(table, entry);
         let t = self.ntmp;
         let lanes = ["x", "y", "z", "w"];
@@ -3310,7 +3514,7 @@ impl Translator {
                 }
                 self.fetch_call = true;
             }
-            "s_getpc_b64" if self.mesh_code.relocations.contains(&inst.at) => {
+            "s_getpc_b64" if self.shader_code.relocations.contains(&inst.at) => {
                 let (reg, _) = ops[0]
                     .sgpr()
                     .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -3322,7 +3526,7 @@ impl Translator {
                 self.sprov.insert(reg, Prov::Unknown);
                 self.sprov.insert(reg + 1, Prov::Unknown);
                 let pc = (inst.at + inst.words.len()) * 4;
-                let segment = crate::mesh_code::CODE_SEGMENT;
+                let segment = crate::shader_code::CODE_SEGMENT;
                 self.emit(format!("{lo} = {pc}u; {hi} = {segment}u;"));
             }
             "s_addc_u32" => {
@@ -3525,6 +3729,14 @@ impl Translator {
                     "{d} = ({a} == 0u ? 0xffffffffu : 31u - firstbithigh({a}));"
                 ));
             }
+            "v_ffbh_i32_e32" | "v_ffbh_i32_e64" => {
+                let a = self.source(inst, 0, false)?;
+                let d = self.dst(&ops[0])?;
+                // RDNA counts from the MSB to the first bit differing from the sign bit; -1 for 0 and -1.
+                self.emit(format!(
+                    "{{ uint bx_x = {a}; {d} = (bx_x == 0u || bx_x == 0xffffffffu) ? 0xffffffffu : (31u - firstbithigh(asint(bx_x))); }}"
+                ));
+            }
             "v_ffbl_b32_e32" | "v_ffbl_b32_e64" => {
                 let a = self.source(inst, 0, false)?;
                 let d = self.dst(&ops[0])?;
@@ -3647,8 +3859,11 @@ impl Translator {
                 }
             }
             "s_brev_b32" => {
+                // A constant source stays a known constant (sampler words built inline, #750).
+                let folded = self.const_operand(&ops[1]).map(u32::reverse_bits);
                 if let Some((n, _)) = ops[0].sgpr() {
-                    self.sprov.insert(n, Prov::Unknown);
+                    self.sprov
+                        .insert(n, folded.map_or(Prov::Unknown, Prov::Imm));
                 }
                 let a = self.source(inst, 0, false)?;
                 let d = self.dst(&ops[0])?;
@@ -3722,18 +3937,19 @@ impl Translator {
                 }
             }
             "v_readlane_b32" => {
-                if !self.wave64() {
-                    return refuse(format!("instruction '{inst}'"));
-                }
                 let a = self.source(inst, 0, false)?;
                 let lane = self.source(inst, 1, false)?;
                 if let Some((n, _)) = ops[0].sgpr() {
                     self.sprov.insert(n, Prov::Unknown);
                 }
                 let d = self.dst(&ops[0])?;
-                self.uses_wave64 = true;
-                self.uses_gi = true;
-                self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+                if self.wave64() {
+                    self.uses_wave64 = true;
+                    self.uses_gi = true;
+                    self.emit(format!("{d} = bx_readlane64({a}, {lane}, bx_gi);"));
+                } else {
+                    self.emit(format!("{d} = WaveReadLaneAt({a}, ({lane}) & 31u);"));
+                }
             }
             "v_writelane_b32" => {
                 if !self.wave64() {
@@ -3828,6 +4044,10 @@ impl Translator {
             "buffer_store_dwordx2" => self.buffer_store(inst, 2)?,
             "buffer_store_dwordx3" => self.buffer_store(inst, 3)?,
             "buffer_store_dwordx4" => self.buffer_store(inst, 4)?,
+            "buffer_store_format_x" => self.typed_store(inst, 1)?,
+            "buffer_store_format_xy" => self.typed_store(inst, 2)?,
+            "buffer_store_format_xyz" => self.typed_store(inst, 3)?,
+            "buffer_store_format_xyzw" => self.typed_store(inst, 4)?,
             _ if name.starts_with("buffer_atomic_") => self.buffer_atomic(inst)?,
             "global_load_dword" => self.global_mem(inst, 1, false)?,
             "global_load_dwordx2" => self.global_mem(inst, 2, false)?,
@@ -3930,10 +4150,14 @@ impl Translator {
             "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 self.fma_mix(inst, Some(name == "v_fma_mixhi_f16"))?
             }
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" | "v_pk_fma_f16" => {
+                self.pk_f16(inst, name)?
+            }
             _ if name.starts_with("image_sample") => self.image_sample(inst)?,
             "image_load" | "image_load_mip" => self.image_load(inst)?,
             "image_store" | "image_store_mip" => self.image_store(inst)?,
             _ if name.starts_with("image_gather4") => self.image_gather(inst)?,
+            "image_get_lod" => self.image_get_lod(inst)?,
             "exp" => self.export(inst)?,
             _ => return refuse(format!("instruction '{inst}'")),
         }
@@ -4186,6 +4410,72 @@ impl Translator {
         Ok(())
     }
 
+    /// `buffer_store_format_*` to a UAV buffer bound through a descriptor table: packs 1–4 lanes
+    /// according to the binding's runtime format code (`BXFMT`) and stores into `uavbuf{n}`.
+    fn typed_store(&mut self, inst: &Inst, count: u16) -> Result<(), Unsupported> {
+        let (v, _) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        let rsrc = inst.ops[2].sgpr().map(|(n, _)| n).unwrap_or(u16::MAX);
+        let (table, entry) = match self.sprov.get(&rsrc) {
+            Some(Prov::TableDescriptor(table, off)) if off % 32 == 0 => (*table, off / 32),
+            p => {
+                return refuse(format!(
+                    "'{inst}': a typed buffer store through {p:?}; only descriptor-table UAV buffers have a format code"
+                ));
+            }
+        };
+        if !self.typed_buffers.contains(&(table, entry)) && self.typed_buffers.len() >= FORMAT_SLOTS
+        {
+            return refuse(format!(
+                "'{inst}': more than {FORMAT_SLOTS} typed buffers in one shader"
+            ));
+        }
+        let (index, voffset) = match (inst.mods.idxen, inst.mods.offen, &inst.ops[1]) {
+            (true, false, Operand::Vgpr { n, count: 1 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                None,
+            ),
+            (false, true, Operand::Vgpr { n, count: 1 }) => (
+                "0u".to_string(),
+                Some(self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?),
+            ),
+            (true, true, Operand::Vgpr { n, count: 2 }) => (
+                self.src(&Operand::Vgpr { n: *n, count: 1 }, false, false)?,
+                Some(self.src(&Operand::Vgpr { n: n + 1, count: 1 }, false, false)?),
+            ),
+            (false, false, Operand::Off) => ("0u".to_string(), None),
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let mut terms: Vec<String> = voffset.into_iter().collect();
+        match inst.ops.get(3) {
+            None | Some(Operand::Int(0)) => {}
+            Some(op) => terms.push(self.src(&op.clone(), false, false)?),
+        }
+        terms.push(format!("{}u", inst.mods.offset));
+        let mut vals = Vec::with_capacity(4);
+        for i in 0..4u16 {
+            if i < count {
+                vals.push(self.src(&Operand::Vgpr { n: v + i, count: 1 }, false, false)?);
+            } else {
+                vals.push("0u".to_string());
+            }
+        }
+        self.uav_buffers.insert((table, entry));
+        self.typed_buffers.insert((table, entry));
+        self.typed_store_buffers.insert((table, entry));
+        let n = res_suffix(table, entry);
+        self.emit(format!(
+            "bx_fmtstore{n}({index}, {}, uint4({}, {}, {}, {}), {count}u);",
+            terms.join(" + "),
+            vals[0],
+            vals[1],
+            vals[2],
+            vals[3],
+        ));
+        Ok(())
+    }
+
     fn buffer_atomic(&mut self, inst: &Inst) -> Result<(), Unsupported> {
         let (v, _) = inst.ops[0]
             .vgpr()
@@ -4253,7 +4543,7 @@ impl Translator {
         } else {
             (&inst.ops[0], &inst.ops[1], &inst.ops[2])
         };
-        if !store && self.mesh_code.loads.contains(&inst.at) {
+        if !store && self.shader_code.loads.contains(&inst.at) {
             let (reg, _) = vaddr_op
                 .vgpr()
                 .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -4267,7 +4557,7 @@ impl Translator {
                 false,
             )?;
             let d = self.dst(vdata_op)?;
-            let segment = crate::mesh_code::CODE_SEGMENT;
+            let segment = crate::shader_code::CODE_SEGMENT;
             self.emit(format!(
                 "{d} = {hi} == {segment}u ? bx_code_word({lo}) : 0u;"
             ));
@@ -4623,6 +4913,58 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         Ok(())
     }
 
+    /// Packed 2xf16 VOP3P instructions (`v_pk_{add,mul,min,max,fma}_f16`): `op_sel` picks the
+    /// low/high half for the low output lane, `op_sel_hi` for the high output lane; `neg`/`neg_hi`
+    /// negate the respective lanes; `clamp` saturates both lanes before packing.
+    fn pk_f16(&mut self, inst: &Inst, name: &str) -> Result<(), Unsupported> {
+        let arity = if name == "v_pk_fma_f16" { 3 } else { 2 };
+        let mut lo_srcs = Vec::with_capacity(arity);
+        let mut hi_srcs = Vec::with_capacity(arity);
+        for i in 0..arity {
+            let op = &inst.ops[inst.first_src + i];
+            let e = self.src(&op.clone(), false, false)?;
+            let pick = |high: bool, neg: bool| -> String {
+                let mut f = if high {
+                    format!("f16tof32(({e} >> 16) & 0xffffu)")
+                } else {
+                    format!("f16tof32({e} & 0xffffu)")
+                };
+                if neg {
+                    f = format!("(-{f})");
+                }
+                f
+            };
+            lo_srcs.push(pick(
+                inst.mods.op_sel & (1 << i) != 0,
+                inst.mods.neg & (1 << i) != 0,
+            ));
+            hi_srcs.push(pick(
+                inst.mods.op_sel_hi & (1 << i) != 0,
+                inst.mods.neg_hi & (1 << i) != 0,
+            ));
+        }
+        let combine = |s: &[String]| -> String {
+            let expr = match name {
+                "v_pk_add_f16" => format!("({} + {})", s[0], s[1]),
+                "v_pk_mul_f16" => format!("({} * {})", s[0], s[1]),
+                "v_pk_min_f16" => format!("min({}, {})", s[0], s[1]),
+                "v_pk_max_f16" => format!("max({}, {})", s[0], s[1]),
+                "v_pk_fma_f16" => format!("mad({}, {}, {})", s[0], s[1], s[2]),
+                _ => unreachable!(),
+            };
+            if inst.mods.clamp {
+                format!("saturate({expr})")
+            } else {
+                expr
+            }
+        };
+        let lo = combine(&lo_srcs);
+        let hi = combine(&hi_srcs);
+        let d = self.dst(&inst.ops[0])?;
+        self.emit(format!("{d} = f32tof16({lo}) | (f32tof16({hi}) << 16);"));
+        Ok(())
+    }
+
     /// The VGPR at address position `pos` of an image instruction (contiguous, or listed by the
     /// NSA encoding), marked as read.
     fn areg(&mut self, inst: &Inst, pos: u16) -> Result<u16, Unsupported> {
@@ -4669,7 +5011,31 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         }
     }
 
-    fn image_sampler(&mut self, inst: &Inst) -> Result<String, Unsupported> {
+    /// The value of a scalar source known at translation time: an inline or literal constant,
+    /// or an SGPR last set from one.
+    fn const_operand(&self, op: &Operand) -> Option<u32> {
+        match *op {
+            Operand::Int(v) => Some(v as u32),
+            Operand::Literal(v) => Some(v),
+            Operand::Sgpr { n, count: 1 } => match self.sprov.get(&n) {
+                Some(&Prov::Imm(v)) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn image_sampler(&mut self, inst: &Inst, locals: &mut String) -> Result<String, Unsupported> {
+        if let Some((n, _)) = inst.ops.get(3).and_then(Operand::sgpr)
+            && let Some(&Prov::HeapDescriptor(HeapKind::Sampler, slot)) = self.sprov.get(&n)
+        {
+            locals.push_str(&format!(
+                "SamplerState bx_sampler = SamplerDescriptorHeap[NonUniformResourceIndex(bx_heap_index{slot})]; "
+            ));
+            self.heap_reads
+                .push(format!("bx_heap_index{slot} < bx_heap_count.y"));
+            return Ok("bx_sampler".into());
+        }
         if self.root.is_some()
             && let Some((n, _)) = inst.ops.get(3).and_then(Operand::sgpr)
             && let Some(&Prov::TableDescriptor(table, off)) = self.sprov.get(&n)
@@ -4680,9 +5046,48 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             let entry = off / 16;
             self.samplers.insert((table, entry));
             Ok(format!("smp_table{table}_{entry}"))
+        } else if let Some(words) = self.const_sampler_words(inst) {
+            // Sampler words built from constants (#750): the bank's static sampler of the same
+            // state, or the fallback with the reason in a `SMP0` layout line.
+            match decode_sampler(words).and_then(|s| bank_register(&s)) {
+                Ok(reg) => {
+                    self.inline_samplers.insert(reg);
+                    Ok(format!("smp_inline{reg}"))
+                }
+                Err(why) => {
+                    self.smp0_reasons
+                        .insert(format!("constant sampler outside the bank: {why}"));
+                    Ok("smp0".into())
+                }
+            }
         } else {
+            // Words the shader builds itself, not all of them constants: logged once by d3d12_xs.
+            // (Words loaded from memory of unmodelled origin are a different case.)
+            if let Some((n, _)) = inst.ops.get(3).and_then(Operand::sgpr)
+                && (0..4)
+                    .any(|i| matches!(self.sprov.get(&(n + i)), Some(Prov::Imm(_) | Prov::Unknown)))
+            {
+                self.smp0_reasons
+                    .insert("sampler words built from values not known at translation".into());
+            }
             Ok("smp0".into())
         }
+    }
+
+    /// The four sampler words of an image instruction when each is a constant.
+    fn const_sampler_words(&self, inst: &Inst) -> Option<[u32; 4]> {
+        let (n, count) = inst.ops.get(3).and_then(Operand::sgpr)?;
+        if count != 4 {
+            return None;
+        }
+        let mut words = [0u32; 4];
+        for (i, w) in words.iter_mut().enumerate() {
+            match self.sprov.get(&(n + i as u16)) {
+                Some(&Prov::Imm(v)) => *w = v,
+                _ => return None,
+            }
+        }
+        Some(words)
     }
 
     /// image_sample* on 1D, 2D, 3D, 1D-array and 2D-array textures (MIMG `dim` 0, 1, 2, 4, 5), with
@@ -4699,7 +5104,8 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         if comps.is_empty() || comps.len() != usize::from(count) {
             return refuse(format!("dmask and destination size differ: '{inst}'"));
         }
-        let tex = self.image_texture(inst, &[0, 1, 2, 4, 5])?;
+        let mut locals = String::new();
+        let tex = self.image_texture(inst, &[0, 1, 2, 4, 5], &mut locals)?;
         let parts: Vec<&str> = inst
             .name
             .trim_start_matches("image_sample")
@@ -4783,7 +5189,7 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             }
         };
 
-        let sampler = self.image_sampler(inst)?;
+        let sampler = self.image_sampler(inst, &mut locals)?;
         let call = if has_lz {
             if has_b || has_l || has_d || has_cl {
                 return refuse(format!("'{inst}'"));
@@ -4819,13 +5225,13 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             format!("Sample({})", args.join(", "))
         };
 
-        if has_c {
-            self.emit(format!(
-                "{{ float4 r = float4(tex{tex}.{call}, 0.0f, 0.0f, 0.0f);"
-            ));
+        let value = if has_c {
+            format!("float4({tex}.{call}, 0.0f, 0.0f, 0.0f)")
         } else {
-            self.emit(format!("{{ float4 r = tex{tex}.{call};"));
-        }
+            format!("{tex}.{call}")
+        };
+        let read = self.image_read(&locals, &value);
+        self.emit(read);
         for (i, comp) in comps.iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
@@ -4866,6 +5272,27 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         }
     }
 
+    /// The opening of an image read into `float4 r`. A read through a directly indexed heap
+    /// (`locals` declares its descriptors) runs only when its indices are below the bound heaps'
+    /// counts and, in structured code, a lane of the quad has `exec` set: a console wave with no
+    /// active lane touches no descriptor, and the index of such a wave need not be valid. A quad
+    /// takes one path, so implicit derivatives stay defined. Otherwise `r` is zero.
+    fn image_read(&mut self, locals: &str, value: &str) -> String {
+        let reads = std::mem::take(&mut self.heap_reads);
+        if locals.is_empty() {
+            return format!("{{ float4 r = {value};");
+        }
+        let mut guard = Vec::new();
+        if self.structured {
+            guard.push("bx_quad_any(exec)".to_string());
+        }
+        guard.extend(reads);
+        format!(
+            "{{ float4 r = 0.0f; if ({}) {{ {locals}r = {value}; }}",
+            guard.join(" && ")
+        )
+    }
+
     /// The texture an image instruction reads, recorded with its dimension. A texture read with
     /// two different dimensions, and unsupported 16-bit addresses/data, are refused.
     fn image_texture_opts(
@@ -4873,6 +5300,7 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         inst: &Inst,
         dims: &[u8],
         allow_a16: bool,
+        locals: &mut String,
     ) -> Result<String, Unsupported> {
         if (!allow_a16 && inst.mods.a16)
             || inst.mods.d16
@@ -4897,8 +5325,17 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
                 self.texture_arrays.insert((table, inst.mods.dim));
                 self.used_s.insert(index);
                 return Ok(format!(
-                    "arr{table}_{tag}[bx_arre{table}(s{index}) * {ARRAY_DESCRIPTOR_STRIDE}u]"
+                    "texarr{table}_{tag}[bx_arre{table}(s{index}) * {ARRAY_DESCRIPTOR_STRIDE}u]"
                 ));
+            }
+            Some(Prov::HeapDescriptor(HeapKind::Resource, slot)) => {
+                let kind = texture_kind(inst.mods.dim);
+                locals.push_str(&format!(
+                    "{kind}<float4> bx_texture = ResourceDescriptorHeap[NonUniformResourceIndex(bx_heap_index{slot})]; "
+                ));
+                self.heap_reads
+                    .push(format!("bx_heap_index{slot} < bx_heap_count.x"));
+                return Ok("bx_texture".into());
             }
             other => return refuse(format!("image read through {other:?} in '{inst}'")),
         };
@@ -4906,17 +5343,23 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             return refuse(format!("texture read with two dimensions: '{inst}'"));
         }
         self.textures.insert(tex);
-        Ok(res_suffix(tex.0, tex.1))
+        Ok(format!("tex{}", res_suffix(tex.0, tex.1)))
     }
 
-    fn image_texture(&mut self, inst: &Inst, dims: &[u8]) -> Result<String, Unsupported> {
-        self.image_texture_opts(inst, dims, false)
+    fn image_texture(
+        &mut self,
+        inst: &Inst,
+        dims: &[u8],
+        locals: &mut String,
+    ) -> Result<String, Unsupported> {
+        self.image_texture_opts(inst, dims, false, locals)
     }
 
     /// image_load and image_load_mip: texels at integer coordinates (`Load`).
     /// 1D: x; 2D / 1D array: x, y; 3D / 2D array: x, y, z/slice.
     fn image_load(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        let tex = self.image_texture_opts(inst, &[0, 1, 2, 4, 5], true)?;
+        let mut locals = String::new();
+        let tex = self.image_texture_opts(inst, &[0, 1, 2, 4, 5], true, &mut locals)?;
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -4946,7 +5389,8 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             1 | 4 => format!("int3({}, {}, {mip})", a[0], a[1]),
             _ => format!("int4({}, {}, {}, {mip})", a[0], a[1], a[2]),
         };
-        self.emit(format!("{{ float4 r = tex{tex}.Load({coords});"));
+        let read = self.image_read(&locals, &format!("{tex}.Load({coords})"));
+        self.emit(read);
         for (i, comp) in comps.iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
@@ -4959,7 +5403,8 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
     /// image_gather4* on 2D and 2D-array textures: the four texels around the coordinates, one
     /// component (the single dmask bit) each, in Direct3D's Gather order.
     fn image_gather(&mut self, inst: &Inst) -> Result<(), Unsupported> {
-        let tex = self.image_texture(inst, &[1, 5])?;
+        let mut locals = String::new();
+        let tex = self.image_texture(inst, &[1, 5], &mut locals)?;
         let (d, count) = inst.ops[0]
             .vgpr()
             .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
@@ -5005,17 +5450,72 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         let coord_regs = if inst.mods.dim == 5 { 3 } else { 2 };
         let coords = self.float_addr(inst, idx, coord_regs)?;
 
-        let sampler = self.image_sampler(inst)?;
+        let sampler = self.image_sampler(inst, &mut locals)?;
         let mut args = vec![sampler, coords];
         if let Some(o) = offset {
             args.push(o);
         }
         let call = format!("Gather{comp}({})", args.join(", "));
-        self.emit(format!("{{ float4 r = tex{tex}.{call};"));
+        let read = self.image_read(&locals, &format!("{tex}.{call}"));
+        self.emit(read);
         for (i, comp) in ["x", "y", "z", "w"].iter().enumerate() {
             let reg = d + i as u16;
             self.emit(format!("  v{reg} = asuint(r.{comp});"));
             self.write_v(reg);
+        }
+        self.emit("}");
+        Ok(())
+    }
+
+    /// `image_get_lod` in a pixel shader: channel 0 is clamped LOD (`CalculateLevelOfDetail`),
+    /// channel 1 is unclamped LOD (`CalculateLevelOfDetailUnclamped`).
+    fn image_get_lod(&mut self, inst: &Inst) -> Result<(), Unsupported> {
+        if self.stage != Stage::Pixel {
+            return refuse(format!("'{inst}': image_get_lod outside a pixel shader"));
+        }
+        let mut locals = String::new();
+        let tex = self.image_texture(inst, &[0, 1, 2, 3, 4, 5], &mut locals)?;
+        let (d, count) = inst.ops[0]
+            .vgpr()
+            .ok_or_else(|| Unsupported(format!("'{inst}'")))?;
+        if inst.mods.dmask == 0 || (inst.mods.dmask & !0x3) != 0 {
+            return refuse(format!("'{inst}'"));
+        }
+        let coord_regs: u16 = match inst.mods.dim {
+            0 | 4 => 1,
+            1 | 5 => 2,
+            2 | 3 => 3,
+            _ => return refuse(format!("'{inst}'")),
+        };
+        let coords = self.float_addr(inst, 0, coord_regs)?;
+        let sampler = self.image_sampler(inst, &mut locals)?;
+        let clamped = if (inst.mods.dmask & 1) != 0 {
+            format!("{tex}.CalculateLevelOfDetail({sampler}, {coords})")
+        } else {
+            "0.0f".to_string()
+        };
+        let unclamped = if (inst.mods.dmask & 2) != 0 {
+            format!("{tex}.CalculateLevelOfDetailUnclamped({sampler}, {coords})")
+        } else {
+            "0.0f".to_string()
+        };
+        let read = self.image_read(
+            &locals,
+            &format!("float4({clamped}, {unclamped}, 0.0f, 0.0f)"),
+        );
+        self.emit(read);
+        let mut out = 0u16;
+        for bit in 0..2u8 {
+            if (inst.mods.dmask & (1 << bit)) != 0 {
+                if out >= u16::from(count) {
+                    return refuse(format!("'{inst}'"));
+                }
+                let comp = if bit == 0 { "x" } else { "y" };
+                let reg = d + out;
+                self.emit(format!("  v{reg} = asuint(r.{comp});"));
+                self.write_v(reg);
+                out += 1;
+            }
         }
         self.emit("}");
         Ok(())
@@ -5182,16 +5682,16 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
 
     fn resources(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if !self.mesh_code.loads.is_empty() {
+        if !self.shader_code.loads.is_empty() {
             let words = self
-                .mesh_code
+                .shader_code
                 .data
                 .iter()
                 .map(|w| format!("0x{w:08x}u"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let start = self.mesh_code.start * 4;
-            let len = self.mesh_code.data.len();
+            let start = self.shader_code.start * 4;
+            let len = self.shader_code.data.len();
             out.push(format!(
                 "static const uint bx_code_data[{len}] = {{ {words} }};"
             ));
@@ -5254,7 +5754,7 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
                 FORMAT_SLOTS / 4
             ));
         }
-        for &(table, entry) in &self.typed_buffers {
+        for &(table, entry) in &self.typed_load_buffers {
             let n = res_suffix(table, entry);
             let k = slots.iter().position(|&s| s == (table, entry)).unwrap_or(0);
             out.extend(typed_load_helpers(&n, k));
@@ -5262,13 +5762,7 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
         for &(table, entry) in &self.textures {
             let n = res_suffix(table, entry);
             let space = 100 + table;
-            let kind = match self.texture_dims.get(&(table, entry)) {
-                Some(0) => "Texture1D",
-                Some(2) => "Texture3D",
-                Some(4) => "Texture1DArray",
-                Some(5) => "Texture2DArray",
-                _ => "Texture2D",
-            };
+            let kind = texture_kind(*self.texture_dims.get(&(table, entry)).unwrap_or(&1));
             out.push(format!(
                 "{kind}<float4> tex{n} : register(t{entry}, space{space});"
             ));
@@ -5292,6 +5786,11 @@ bool bx_sv = (((bx_sl < 32u) ? (bx_se.x >> bx_sl) : (bx_se.y >> (bx_sl - 32u))) 
             out.push(format!(
                 "RWByteAddressBuffer uavbuf{n} : register(u{entry}, space{space});"
             ));
+        }
+        for &(table, entry) in &self.typed_store_buffers {
+            let n = res_suffix(table, entry);
+            let k = slots.iter().position(|&s| s == (table, entry)).unwrap_or(0);
+            out.extend(typed_store_helpers(&n, k));
         }
         for &(table, entry) in &self.uav_textures {
             let n = res_suffix(table, entry);
@@ -5411,6 +5910,11 @@ uint f = u & 0x7fffffu; uint c = e == 0xffu ? (f != 0u ? ((f & 0x400000u) != 0u 
                 "SamplerState smp_table{table}_{entry} : register(s{entry}, space{space});"
             ));
         }
+        for &reg in &self.inline_samplers {
+            out.push(format!(
+                "SamplerState smp_inline{reg} : register(s{reg}, space{INLINE_SAMPLER_SPACE});"
+            ));
+        }
         if self.uses_class_f16 {
             out.push(
                 "bool bx_class_f16(uint u, uint m) { uint h = u & 0xffffu; bool n = (h >> 15) != 0u; uint e = (h >> 10) & 0x1fu; \
@@ -5419,7 +5923,17 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
                     .into(),
             );
         }
-        if !self.textures.is_empty() || !self.texture_arrays.is_empty() {
+        if self.heap_loads != 0 {
+            out.push(format!(
+                "cbuffer BXHEAP : register(b0, space{HEAP_COUNT_SPACE}) {{ uint2 bx_heap_count; }};"
+            ));
+            out.push(
+                "bool bx_quad_any(bool e) { uint a = e ? 1u : 0u; \
+return (a | QuadReadAcrossX(a) | QuadReadAcrossY(a) | QuadReadAcrossDiagonal(a)) != 0u; }"
+                    .into(),
+            );
+        }
+        if !self.textures.is_empty() || !self.texture_arrays.is_empty() || self.heap_loads != 0 {
             // `d3d12_xs` widen() only binds one static sampler at s0, space100. Comparison
             // samplers (`_c`) are refused above until an [ABI] update adds a comparison sampler
             // slot (its comparison function is unmeasured and would otherwise be a guess).
@@ -5448,6 +5962,7 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
                 decl.push(format!("uint v{n} = 0;"));
             }
         }
+        decl.extend((0..self.heap_loads).map(|slot| format!("uint bx_heap_index{slot} = 0;")));
         let constants = self.register_constants();
         let gid_base = self.group_id_base();
         decl.extend(self.used_s.iter().map(|n| {
@@ -5491,6 +6006,16 @@ uint f = h & 0x3ffu; uint c = e == 0x1fu ? (f != 0u ? ((f & 0x200u) != 0u ? 1u :
             decl.push("bool bx_ms_has_prim = false;".into());
         }
         decl.into_iter().map(|d| format!("    {d}")).collect()
+    }
+}
+
+fn texture_kind(dim: u8) -> &'static str {
+    match dim {
+        0 => "Texture1D",
+        2 => "Texture3D",
+        4 => "Texture1DArray",
+        5 => "Texture2DArray",
+        _ => "Texture2D",
     }
 }
 
@@ -5638,12 +6163,30 @@ pub fn translate_pair_rooted(
     ps: &[Inst],
     root: Option<&RootLayout>,
 ) -> Result<Translation, Unsupported> {
+    translate_pair_with_code(
+        vs,
+        ps,
+        root,
+        crate::shader_code::ShaderCode::default(),
+        crate::shader_code::ShaderCode::default(),
+    )
+}
+
+pub(crate) fn translate_pair_with_code(
+    vs: &[Inst],
+    ps: &[Inst],
+    root: Option<&RootLayout>,
+    vs_code: crate::shader_code::ShaderCode,
+    ps_code: crate::shader_code::ShaderCode,
+) -> Result<Translation, Unsupported> {
     let translator = |stage| match root {
         Some(layout) => Translator::with_root(stage, layout.clone()),
         None => Translator::new(stage),
     };
     let mut vt = translator(Stage::Vertex);
     let mut pt = translator(Stage::Pixel);
+    vt.shader_code = vs_code;
+    pt.shader_code = ps_code;
     vt.run(vs)?;
     pt.run(ps)?;
     share_graphics_format_slots(&mut vt, &mut pt)?;
@@ -5681,6 +6224,7 @@ pub fn translate_pair_rooted(
     for &(table, entry) in vt.samplers.union(&pt.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
+    layout.push_str(&inline_sampler_lines(&[&vt, &pt]));
     for &(table, dim) in vt.texture_arrays.union(&pt.texture_arrays) {
         layout.push_str(&format!("USE TEXARR {table} {dim}\n"));
     }
@@ -5691,6 +6235,9 @@ pub fn translate_pair_rooted(
     // Root descriptors and constants a stage reads, declared at the title's own registers.
     for param in vt.root_uses().union(&pt.root_uses()) {
         layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    if vt.heap_loads != 0 || pt.heap_loads != 0 {
+        layout.push_str("USE HEAPS\n");
     }
     Ok(Translation {
         vs_hlsl,
@@ -5842,6 +6389,24 @@ fn build_ms_for_attrs(
     Ok((src.join("\n") + "\n", params))
 }
 
+/// `USE ISMP <register>` for each inline-sampler bank entry the stages sample through, and
+/// `SMP0 <reason>` for each reason a sample used the fallback sampler instead (#750).
+fn inline_sampler_lines(stages: &[&Translator]) -> String {
+    let regs: BTreeSet<u32> = stages
+        .iter()
+        .flat_map(|t| t.inline_samplers.iter().copied())
+        .collect();
+    let reasons: BTreeSet<&String> = stages.iter().flat_map(|t| t.smp0_reasons.iter()).collect();
+    let mut lines = String::new();
+    for reg in regs {
+        lines.push_str(&format!("USE ISMP {reg}\n"));
+    }
+    for why in reasons {
+        lines.push_str(&format!("SMP0 {why}\n"));
+    }
+    lines
+}
+
 /// The host layout lines of a translation's stages: `USE CB`, `USE TEX`, `USE SMP`, `USE TEXARR`,
 /// `USE UAVBUF`, `USE UAVTEX`, `USE ROOT`.
 fn use_lines(stages: &[&Translator]) -> String {
@@ -5865,6 +6430,7 @@ fn use_lines(stages: &[&Translator]) -> String {
     for (table, entry) in union(|t| &t.samplers) {
         layout.push_str(&format!("USE SMP {table} {entry}\n"));
     }
+    layout.push_str(&inline_sampler_lines(stages));
     let arrays: BTreeSet<(u32, u8)> = stages
         .iter()
         .flat_map(|t| t.texture_arrays.iter().copied())
@@ -5889,6 +6455,9 @@ fn use_lines(stages: &[&Translator]) -> String {
     for param in roots {
         layout.push_str(&format!("USE ROOT {param}\n"));
     }
+    if stages.iter().any(|t| t.heap_loads != 0) {
+        layout.push_str("USE HEAPS\n");
+    }
     layout
 }
 
@@ -5905,12 +6474,13 @@ pub fn translate_mesh_pair_rooted(
 ) -> Result<MeshTranslation, Unsupported> {
     let mut mt = Translator::with_mesh(numthreads, max_vertices, max_primitives, root.cloned());
     mt.run(ms)?;
-    finish_mesh_pair(&mut mt, ps, root)
+    finish_mesh_pair(&mut mt, ps, crate::shader_code::ShaderCode::default(), root)
 }
 
 pub(crate) fn finish_mesh_pair(
     mt: &mut Translator,
     ps: Option<&[Inst]>,
+    ps_code: crate::shader_code::ShaderCode,
     root: Option<&RootLayout>,
 ) -> Result<MeshTranslation, Unsupported> {
     let Some(ps) = ps else {
@@ -5927,6 +6497,7 @@ pub(crate) fn finish_mesh_pair(
         Some(layout) => Translator::with_root(Stage::Pixel, layout.clone()),
         None => Translator::new(Stage::Pixel),
     };
+    pt.shader_code = ps_code;
     pt.run(ps)?;
     share_graphics_format_slots(mt, &mut pt)?;
     let (ms_hlsl, params) = build_ms_for_attrs(mt, Some(&pt.attrs))?;
@@ -5979,7 +6550,22 @@ pub fn translate_compute_rooted(
     numthreads: [u32; 3],
     root: Option<&RootLayout>,
 ) -> Result<ComputeTranslation, Unsupported> {
+    translate_compute_with_code(
+        cs,
+        numthreads,
+        root,
+        crate::shader_code::ShaderCode::default(),
+    )
+}
+
+pub(crate) fn translate_compute_with_code(
+    cs: &[Inst],
+    numthreads: [u32; 3],
+    root: Option<&RootLayout>,
+    code: crate::shader_code::ShaderCode,
+) -> Result<ComputeTranslation, Unsupported> {
     let mut ct = Translator::with_compute(numthreads, root.cloned());
+    ct.shader_code = code;
     ct.run(cs)?;
     let cs_hlsl = build_cs(&ct)?;
     let use_line = |kind: &str, (table, entry): (u32, u32)| {
@@ -6011,8 +6597,12 @@ pub fn translate_compute_rooted(
     for &(table, entry) in &ct.typed_buffers {
         layout.push_str(&format!("USE FMT {table} {entry}\n"));
     }
+    layout.push_str(&inline_sampler_lines(&[&ct]));
     for param in ct.root_uses() {
         layout.push_str(&format!("USE ROOT {param}\n"));
+    }
+    if ct.heap_loads != 0 {
+        layout.push_str("USE HEAPS\n");
     }
     Ok(ComputeTranslation {
         cs_hlsl,

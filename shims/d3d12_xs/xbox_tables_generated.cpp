@@ -1208,12 +1208,6 @@ static void STDMETHODCALLTYPE x_GraphicsCommandList_29(void* self, ID3D12QueryHe
     BX_D3D_TRACE("XboxGraphicsCommandList", "EndQuery");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->EndQuery(bx_xbox_unwrap_as<ID3D12QueryHeap>(a0), a1, a2);
 }
-static void STDMETHODCALLTYPE x_GraphicsCommandList_32(void* self, UINT a0, ID3D12DescriptorHeap *const * a1) {
-    BX_D3D_TRACE("XboxGraphicsCommandList", "SetDescriptorHeaps");
-    BxXboxUnwrapArray<ID3D12DescriptorHeap> u1(a1, a0);
-    if (!u1.ok()) return ;
-    bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetDescriptorHeaps(a0, u1.data());
-}
 static void STDMETHODCALLTYPE x_GraphicsCommandList_33(void* self, ID3D12RootSignature * a0) {
     BX_D3D_TRACE("XboxGraphicsCommandList", "SetComputeRootSignature");
     bx_xbox_host<ID3D12GraphicsCommandList>(self)->SetComputeRootSignature(bx_xbox_unwrap_as<ID3D12RootSignature>(a0));
@@ -1470,7 +1464,7 @@ const void* const kGraphicsCommandListTable[] = {
     reinterpret_cast<const void*>(&x_GraphicsCommandList_29),
     reinterpret_cast<const void*>(&bx_xbox_list_resolve_query_data),
     reinterpret_cast<const void*>(&bx_xbox_list_set_predication),
-    reinterpret_cast<const void*>(&x_GraphicsCommandList_32),
+    reinterpret_cast<const void*>(&bx_xbox_list_set_descriptor_heaps),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_33),
     reinterpret_cast<const void*>(&x_GraphicsCommandList_34),
     reinterpret_cast<const void*>(&bx_xbox_list_set_compute_root_descriptor_table),
@@ -1605,7 +1599,7 @@ const IID kGraphicsCommandListIids[] = {
     {0xc4fec28f, 0x7966, 0x4e95, {0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8}}, /* ID3D12Object */
 };
 
-/* ID3D12GraphicsCommandList8: 150 slots (44 forwarded, 51 shared, 55 stubs); hosted on ID3D12GraphicsCommandList7. */
+/* ID3D12GraphicsCommandList8: 150 slots (43 forwarded, 52 shared, 55 stubs); hosted on ID3D12GraphicsCommandList7. */
 const IID kHostGraphicsCommandList = __uuidof(ID3D12GraphicsCommandList7);
 
 } // namespace

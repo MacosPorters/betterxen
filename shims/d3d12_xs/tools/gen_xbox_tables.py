@@ -149,6 +149,7 @@ CUSTOM = {
                             "OMSetRenderTargets": "bx_xbox_list_om_set_render_targets",
                             "IASetVertexBuffers": "bx_xbox_list_ia_set_vertex_buffers",
                             "IASetPrimitiveTopology": "bx_xbox_list_ia_set_primitive_topology",
+                            "SetDescriptorHeaps": "bx_xbox_list_set_descriptor_heaps",
                             "SetGraphicsRootDescriptorTable": "bx_xbox_list_set_graphics_root_descriptor_table",
                             "SetComputeRootDescriptorTable": "bx_xbox_list_set_compute_root_descriptor_table",
                             "SetGraphicsRootShaderResourceView": "bx_xbox_list_set_graphics_root_shader_resource_view",
